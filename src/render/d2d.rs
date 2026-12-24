@@ -6,6 +6,7 @@
 //!   - 100% click-through (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`)
 //!   - True ClearType / DirectWrite crisp text + gradient glass cards + Bezier arrows + sonar pulse
 
+use crate::audio::AudioService;
 use crate::config::VisualConfig;
 use crate::http::spawn_http_server;
 use crate::layout::{compute_leader_points, Rect};
@@ -1098,6 +1099,7 @@ pub fn run_windows_overlay(port: u16) -> Result<(), String> {
         )
     };
     let sense = SenseService::new(init_sense_mode);
+    let audio = AudioService::new();
     apply_capture_affinity(hwnd, last_exclude);
     let tray_nid = add_tray_icon(hwnd);
     unsafe {
@@ -1120,12 +1122,14 @@ pub fn run_windows_overlay(port: u16) -> Result<(), String> {
 
     let plat_dyn: Arc<dyn Platform> = plat.clone();
     sense.spawn_windows_sensor(Arc::clone(&plat_dyn), hwnd.0 as isize as i64);
+    audio.spawn_worker();
     let addr = spawn_http_server(
         "127.0.0.1",
         port,
         Arc::clone(&state),
         plat_dyn,
         Arc::clone(&sense),
+        Arc::clone(&audio),
         on_dirty,
         on_shutdown,
     )
@@ -1232,6 +1236,7 @@ pub fn run_windows_overlay(port: u16) -> Result<(), String> {
         }
     }
 
+    audio.shutdown();
     sense.shutdown();
     unsafe {
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_CLEAR_ID);

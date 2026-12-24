@@ -1,6 +1,7 @@
 //! Zero-dependency HTTP/1.1 loopback server & client for `127.0.0.1:<port>`.
 //! Handles REST endpoints + embedded `/settings` interactive web UI.
 
+use crate::audio::{AudioConfigPatch, AudioService};
 use crate::config::ConfigPatch;
 use crate::mcp::DaemonTransport;
 use crate::platform::Platform;
@@ -67,12 +68,14 @@ impl DaemonTransport for LoopbackClient {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_http_server(
     host: &str,
     port: u16,
     state: Arc<Mutex<OverlayState>>,
     plat: Arc<dyn Platform>,
     sense: Arc<SenseService>,
+    audio: Arc<AudioService>,
     on_dirty: Arc<dyn Fn() + Send + Sync>,
     on_shutdown: Arc<dyn Fn() + Send + Sync>,
 ) -> std::io::Result<std::net::SocketAddr> {
@@ -83,21 +86,24 @@ pub fn spawn_http_server(
             let st = Arc::clone(&state);
             let pl = Arc::clone(&plat);
             let sn = Arc::clone(&sense);
+            let au = Arc::clone(&audio);
             let dirty = Arc::clone(&on_dirty);
             let shut = Arc::clone(&on_shutdown);
             std::thread::spawn(move || {
-                let _ = handle_conn(stream, st, pl, sn, dirty, shut);
+                let _ = handle_conn(stream, st, pl, sn, au, dirty, shut);
             });
         }
     });
     Ok(addr)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_conn(
     mut stream: TcpStream,
     state: Arc<Mutex<OverlayState>>,
     plat: Arc<dyn Platform>,
     sense: Arc<SenseService>,
+    audio: Arc<AudioService>,
     on_dirty: Arc<dyn Fn() + Send + Sync>,
     on_shutdown: Arc<dyn Fn() + Send + Sync>,
 ) -> std::io::Result<()> {
@@ -142,7 +148,7 @@ fn handle_conn(
         return write_resp(&mut stream, 200, "text/html; charset=utf-8", SETTINGS_HTML.as_bytes());
     }
 
-    let (status, val) = route_api(method, path, query, &body, &state, plat.as_ref(), &sense, &on_dirty, &on_shutdown);
+    let (status, val) = route_api(method, path, query, &body, &state, plat.as_ref(), &sense, &audio, &on_dirty, &on_shutdown);
     let out = serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec());
     write_resp(&mut stream, status, "application/json", &out)
 }
@@ -156,6 +162,7 @@ fn route_api(
     state: &Arc<Mutex<OverlayState>>,
     plat: &dyn Platform,
     sense: &Arc<SenseService>,
+    audio: &Arc<AudioService>,
     on_dirty: &Arc<dyn Fn() + Send + Sync>,
     on_shutdown: &Arc<dyn Fn() + Send + Sync>,
 ) -> (u16, Value) {
@@ -191,7 +198,34 @@ fn route_api(
         ("POST", "/sense/wipe") => {
             let req = serde_json::from_slice::<SenseWipeRequest>(body)
                 .unwrap_or(SenseWipeRequest { last_seconds: None });
-            (200, sense.wipe(req))
+            let audio_wiped = audio.wipe_transcripts(req.last_seconds);
+            let mut v = sense.wipe(req);
+            v["audio_wiped"] = json!(audio_wiped);
+            (200, v)
+        }
+        ("GET", "/audio/status") => (200, json!({ "ok": true, "audio": audio.status() })),
+        ("POST", "/audio/config") => match serde_json::from_slice::<AudioConfigPatch>(body) {
+            Ok(patch) => (200, audio.apply_config(patch)),
+            Err(e) => (400, json!({ "error": format!("invalid json: {e}") })),
+        },
+        ("POST", "/audio/barge_in") => {
+            audio.barge_in();
+            (200, json!({ "ok": true }))
+        }
+        ("GET", "/audio/transcript") => (
+            200,
+            json!({
+                "ok": true,
+                "transcript_text": audio.recent_transcript_prompt(6000),
+                "count": audio.status().transcript_count,
+            }),
+        ),
+        ("POST", "/audio/test_utterance") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+            let speaker = v.get("speaker").and_then(Value::as_str).unwrap_or("You");
+            let text = v.get("text").and_then(Value::as_str).unwrap_or("");
+            let matched = audio.handle_transcribed_text(speaker, text);
+            (200, json!({ "ok": true, "matched_query": matched, "audio": audio.status() }))
         }
         ("GET", "/context/recent") => (200, sense.recent_context_json(6000)),
         ("GET", "/context/frame") => {

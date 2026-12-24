@@ -1,6 +1,7 @@
 //! `sideline`: Compact click-through spatial companion overlay daemon,
 //! zero-dep MCP server, CLI, and embedded `/settings` lab.
 
+mod audio;
 mod config;
 mod http;
 mod layout;
@@ -261,6 +262,7 @@ fn cmd_serve(port: u16, args: &[String]) -> Result<(), String> {
     let state = Arc::new(Mutex::new(state::OverlayState::new(VisualConfig::default_path())));
     let init_mode = sense::memory::SenseMode::from_str_lossy(&state.lock().unwrap().cfg.sense_mode);
     let sense_svc = sense::SenseService::new(init_mode);
+    let audio_svc = audio::AudioService::new();
     let plat: Arc<dyn platform::Platform> = Arc::new(platform::mac::StubPlatform);
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let tx_shut = Arc::new(Mutex::new(Some(tx)));
@@ -270,6 +272,7 @@ fn cmd_serve(port: u16, args: &[String]) -> Result<(), String> {
         Arc::clone(&state),
         Arc::clone(&plat),
         Arc::clone(&sense_svc),
+        Arc::clone(&audio_svc),
         Arc::new(|| {}),
         Arc::new(move || {
             if let Some(t) = tx_shut.lock().unwrap().take() {
