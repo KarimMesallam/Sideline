@@ -14,8 +14,9 @@ Sideline renders click-through glass overlays directly on the user's desktop (`0
 
 ## 1. Pick the Right Primitive (`say` vs `point`)
 
-- **Unanchored conversational replies, summaries, or status updates → `say` (NO arrow):**
+- **Unanchored conversational replies, summaries, or status updates → `say` (NO arrow, NO title by default):**
   - Never draw a pointer arrow when you are simply answering a question or explaining something.
+  - Omit `title` on conversational bubbles (clean body-only bubbles look calmer and less noisy); only add `title` for explicit alerts or step labels.
   - Break multi-part answers into **2–3 short, scannable bubbles** (`messages: [...]`, 1–2 concise sentences per bubble) so Sideline streams Bubble 1 at reading speed, pauses naturally (`pause_ms: 520`), and glides Bubble 2 right underneath at identical width in the quietest blank zone of the screen.
   - Reuse the same `thread` name (e.g. `"reply"`) to continue stacking under an active conversation; call `clear({thread: "reply"})` before starting a new topic.
 - **Referring to something specific on screen → `point`:**

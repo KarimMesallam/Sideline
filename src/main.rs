@@ -25,12 +25,14 @@ fn main() {
         .unwrap_or_else(|| VisualConfig::load_from(&VisualConfig::default_path()).port);
 
     let res = match cmd {
-        "serve" => cmd_serve(port),
+        "serve" => cmd_serve(port, &args[1..]),
         "mcp" => cmd_mcp(port),
         "say" => cmd_say(port, &args[1..]),
         "point" => cmd_point(port, &args[1..]),
+        "status" => cmd_status(port, &args[1..]),
         "stream" => cmd_stream(port, &args[1..]),
         "clear" => cmd_clear(port, &args[1..]),
+        "fonts" => print_json(LoopbackClient::new(port).request("GET", "/fonts", None)),
         "windows" => print_json(LoopbackClient::new(port).request("GET", "/windows", None)),
         "scene" => print_json(LoopbackClient::new(port).request("GET", "/debug/scene", None)),
         "health" => print_json(LoopbackClient::new(port).request("GET", "/health", None)),
@@ -50,7 +52,7 @@ fn main() {
 
 fn print_help() {
     println!(
-        "sideline {}\n\nUsage:\n  sideline serve [--port 18901]               Run click-through overlay daemon + /settings UI\n  sideline mcp [--port 18901]                 Run stdio JSON-RPC 2.0 MCP server for LLMs\n  sideline say --text <msg> [--thread ID] [--title T] [--position auto|top-right|...] [--style info|action|warn|danger]\n  sideline point --text <msg> [--title T] [--window active|name] [--focal x,y] [--rel u,v] [--rel-rect u1,v1,u2,v2] [--target-style auto|beacon|ring|underline|none]\n  sideline stream --id <id> --append <chunk>\n  sideline clear [--id <id> | --thread <name>]\n  sideline windows | scene | health | settings | shutdown",
+        "sideline {}\n\nUsage:\n  sideline serve [--port 18901] [--open]      Run click-through overlay daemon + tray + /settings UI\n  sideline mcp [--port 18901]                 Run stdio JSON-RPC 2.0 MCP server for LLMs\n  sideline say --text <msg> [--thread ID] [--title T] [--position auto|top-right|...] [--style info|action|warn|danger]\n  sideline point --text <msg> [--title T] [--window active|name] [--focal x,y] [--rel u,v] [--rel-rect u1,v1,u2,v2] [--target-style auto|beacon|ring|underline|none]\n  sideline status --state idle|listening|thinking|speaking|paused [--mode ambient] [--text msg] [--level 0.6]\n  sideline stream --id <id> --append <chunk>\n  sideline clear [--id <id> | --thread <name>]\n  sideline windows | fonts | scene | health | settings | shutdown",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -155,6 +157,23 @@ fn cmd_point(port: u16, args: &[String]) -> Result<(), String> {
     print_json(LoopbackClient::new(port).request("POST", "/point", Some(&obj)))
 }
 
+fn cmd_status(port: u16, args: &[String]) -> Result<(), String> {
+    let mut obj = json!({});
+    if let Some(s) = parse_flag(args, "--state") {
+        obj["state"] = json!(s);
+    }
+    if let Some(m) = parse_flag(args, "--mode") {
+        obj["mode"] = json!(m);
+    }
+    if let Some(t) = parse_flag(args, "--text") {
+        obj["text"] = json!(t);
+    }
+    if let Some(lv) = parse_flag(args, "--level").and_then(|s| s.parse::<f32>().ok()) {
+        obj["level"] = json!(lv);
+    }
+    print_json(LoopbackClient::new(port).request("POST", "/status", Some(&obj)))
+}
+
 fn cmd_stream(port: u16, args: &[String]) -> Result<(), String> {
     let id = parse_flag(args, "--id").ok_or("missing --id")?;
     let append = parse_flag(args, "--append").ok_or("missing --append")?;
@@ -194,12 +213,28 @@ fn cmd_open_settings(port: u16) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn cmd_serve(port: u16) -> Result<(), String> {
+fn cmd_serve(port: u16, args: &[String]) -> Result<(), String> {
+    // Single-instance guard: if already running on this port, open /settings if requested and exit cleanly
+    if LoopbackClient::new(port).request("GET", "/health", None).is_ok() {
+        println!("[sideline] already running on http://127.0.0.1:{port}");
+        if args.iter().any(|a| a == "--open") {
+            let _ = cmd_open_settings(port);
+        }
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--open") {
+        let _ = cmd_open_settings(port);
+    }
     render::d2d::run_windows_overlay(port)
 }
 
 #[cfg(not(windows))]
-fn cmd_serve(port: u16) -> Result<(), String> {
+fn cmd_serve(port: u16, args: &[String]) -> Result<(), String> {
+    if LoopbackClient::new(port).request("GET", "/health", None).is_ok() {
+        println!("[sideline] already running on http://127.0.0.1:{port}");
+        return Ok(());
+    }
+    let _ = args;
     use std::sync::{Arc, Mutex};
     let state = Arc::new(Mutex::new(state::OverlayState::new(VisualConfig::default_path())));
     let plat: Arc<dyn platform::Platform> = Arc::new(platform::mac::StubPlatform);

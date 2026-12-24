@@ -13,10 +13,10 @@ use crate::platform::win::{
     enable_dpi_awareness, WinEventHooks, WinPlatform, WM_OVERLAY_DIRTY, WM_OVERLAY_QUIT,
 };
 use crate::platform::Platform;
-use crate::state::{OverlayState, SolvedItem};
+use crate::state::{OverlayState, SolvedItem, StatusPill};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use windows::core::{w, PCWSTR};
@@ -49,17 +49,81 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
+};
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, TranslateMessage,
-    UpdateLayeredWindow, MSG, ULW_ALPHA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, LoadIconW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity,
+    SetWindowPos, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, IDI_APPLICATION,
+    MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOZORDER, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RETURNCMD, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_DISPLAYCHANGE, WM_HOTKEY,
+    WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
 const TIMER_ANIM_ID: usize = 1;
 const TIMER_HOUSEKEEPING_ID: usize = 2;
+const HOTKEY_CLEAR_ID: i32 = 1;
+const WM_TRAY_ICON: u32 = 0x0403;
+const TRAY_CMD_SETTINGS: u32 = 1001;
+const TRAY_CMD_CLEAR: u32 = 1002;
+const TRAY_CMD_PRIVACY: u32 = 1003;
+const TRAY_CMD_QUIT: u32 = 1004;
 
 static DIRTY_FLAG: AtomicBool = AtomicBool::new(true);
+static DISPLAY_CHANGED_FLAG: AtomicBool = AtomicBool::new(false);
+static PENDING_ACTION: AtomicU32 = AtomicU32::new(0);
+
+struct ThemeColors {
+    bg_top: (u8, u8, u8),
+    bg_bot: (u8, u8, u8),
+    fg: (u8, u8, u8),
+    rim_alpha: f32,
+    border_w: f32,
+    border_alpha: f32,
+}
+
+fn theme_colors(theme: &str) -> ThemeColors {
+    match theme {
+        "frost" => ThemeColors {
+            bg_top: (246, 250, 255),
+            bg_bot: (226, 234, 246),
+            fg: (15, 23, 42),
+            rim_alpha: 0.45,
+            border_w: 1.5,
+            border_alpha: 0.85,
+        },
+        "minimal" => ThemeColors {
+            bg_top: (20, 22, 27),
+            bg_bot: (15, 17, 21),
+            fg: (240, 244, 248),
+            rim_alpha: 0.05,
+            border_w: 1.0,
+            border_alpha: 0.42,
+        },
+        "contrast" => ThemeColors {
+            bg_top: (4, 6, 10),
+            bg_bot: (0, 0, 0),
+            fg: (255, 255, 255),
+            rim_alpha: 0.16,
+            border_w: 2.2,
+            border_alpha: 0.96,
+        },
+        _ => ThemeColors {
+            bg_top: (24, 31, 44),
+            bg_bot: (12, 17, 25),
+            fg: (244, 247, 251),
+            rim_alpha: 0.10,
+            border_w: 1.5,
+            border_alpha: 0.72,
+        },
+    }
+}
 
 fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
@@ -172,6 +236,34 @@ impl D2DRenderer {
         }
     }
 
+    fn resize(&mut self, new_vrect: Rect) -> Result<(), String> {
+        if new_vrect == self.vrect || new_vrect.w <= 0 || new_vrect.h <= 0 {
+            return Ok(());
+        }
+        unsafe {
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: new_vrect.w,
+                    biHeight: -new_vrect.h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let new_hbmp = CreateDIBSection(Some(self.mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                .map_err(|e| format!("resize CreateDIBSection: {e}"))?;
+            let prev = SelectObject(self.mem_dc, new_hbmp.into());
+            let _ = DeleteObject(prev);
+            self.hbmp = new_hbmp;
+            self.vrect = new_vrect;
+        }
+        Ok(())
+    }
+
     fn get_fonts(&mut self, family: &str, sz: f32) -> Option<FontTriple> {
         let key = (family.to_string(), (sz * 2.0).round() as u32);
         if let Some(t) = self.font_cache.get(&key) {
@@ -236,7 +328,14 @@ impl D2DRenderer {
         }
     }
 
-    fn render(&mut self, hwnd: HWND, items: &[SolvedItem], cfg: &VisualConfig) {
+    fn render(
+        &mut self,
+        hwnd: HWND,
+        items: &[SolvedItem],
+        status: &StatusPill,
+        primary_wa: Rect,
+        cfg: &VisualConfig,
+    ) {
         let bind_rc = RECT {
             left: 0,
             top: 0,
@@ -247,11 +346,16 @@ impl D2DRenderer {
         let ox = self.vrect.x as f32;
         let oy = self.vrect.y as f32;
 
-        // Pre-warm font cache entries for all items before BeginDraw
+        // Pre-warm font cache entries for all items + status pill before BeginDraw
         let item_fonts: Vec<Option<FontTriple>> = items
             .iter()
             .map(|s| self.get_fonts(&cfg.font_family, s.effective_font_size))
             .collect();
+        let pill_fonts = if status.state != "idle" {
+            self.get_fonts(&cfg.font_family, 15.0)
+        } else {
+            None
+        };
 
         unsafe {
             if self.target.BindDC(self.mem_dc, &bind_rc).is_err() {
@@ -366,6 +470,7 @@ impl D2DRenderer {
                         &s.title,
                         &display_txt,
                         (ar, ag, ab),
+                        &cfg.theme,
                         cfg.card_opacity as f32 / 255.0,
                         s.effective_font_size,
                         title_fmt,
@@ -374,6 +479,18 @@ impl D2DRenderer {
                     );
                 }
             }
+
+            if status.state != "idle"
+                && let Some((ref pill_body, ref pill_title, _)) = pill_fonts {
+                    self.draw_status_pill(
+                        status,
+                        primary_wa,
+                        &cfg.theme,
+                        cfg.card_opacity as f32 / 255.0,
+                        pill_title,
+                        pill_body,
+                    );
+                }
 
             let _ = self.target.EndDraw(None, None);
 
@@ -625,12 +742,14 @@ impl D2DRenderer {
         title: &str,
         body: &str,
         rgb: (u8, u8, u8),
+        theme: &str,
         card_alpha: f32,
         eff_font: f32,
         title_fmt: &IDWriteTextFormat,
         body_fmt: &IDWriteTextFormat,
         fade: f32,
     ) {
+        let th = theme_colors(theme);
         let a = card_alpha * fade;
         // 2-pass soft ambient shadow
         if let Ok(sh1) = unsafe { self.target.CreateSolidColorBrush(&rgba(0, 0, 0, 0.24 * fade), None) } {
@@ -651,10 +770,9 @@ impl D2DRenderer {
         }
 
         let main_rr = D2D1_ROUNDED_RECT { rect: rc, radiusX: 16.0, radiusY: 16.0 };
-        // Vertical dark-obsidian gradient fill
         let stops = [
-            D2D1_GRADIENT_STOP { position: 0.0, color: rgba(24, 31, 44, a) },
-            D2D1_GRADIENT_STOP { position: 1.0, color: rgba(12, 17, 25, a) },
+            D2D1_GRADIENT_STOP { position: 0.0, color: rgba(th.bg_top.0, th.bg_top.1, th.bg_top.2, a) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: rgba(th.bg_bot.0, th.bg_bot.1, th.bg_bot.2, a) },
         ];
         if let Ok(stop_col) = unsafe { self.target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) } {
             let grad_props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
@@ -667,8 +785,8 @@ impl D2DRenderer {
         }
 
         // Accent hairline border
-        if let Ok(border) = unsafe { self.target.CreateSolidColorBrush(&rgba(rgb.0, rgb.1, rgb.2, 0.72 * fade), None) } {
-            unsafe { self.target.DrawRoundedRectangle(&main_rr, &border, 1.5, None) };
+        if let Ok(border) = unsafe { self.target.CreateSolidColorBrush(&rgba(rgb.0, rgb.1, rgb.2, th.border_alpha * fade), None) } {
+            unsafe { self.target.DrawRoundedRectangle(&main_rr, &border, th.border_w, None) };
         }
 
         // Subtle glass specular inner rim
@@ -677,7 +795,7 @@ impl D2DRenderer {
             radiusX: 14.5,
             radiusY: 14.5,
         };
-        if let Ok(rim) = unsafe { self.target.CreateSolidColorBrush(&rgba(255, 255, 255, 0.10 * fade), None) } {
+        if let Ok(rim) = unsafe { self.target.CreateSolidColorBrush(&rgba(255, 255, 255, th.rim_alpha * fade), None) } {
             unsafe { self.target.DrawRoundedRectangle(&rim_rr, &rim, 1.0, None) };
         }
 
@@ -691,14 +809,14 @@ impl D2DRenderer {
             let up = title.to_uppercase();
             let wide: Vec<u16> = up.encode_utf16().collect();
             let t_sz = (eff_font * 0.62).clamp(11.0, 28.0);
-            let th = (t_sz * 1.35).ceil();
-            let trc = D2D_RECT_F { left: tx, top: y, right: tx + tw + 4.0, bottom: y + th + 2.0 };
+            let t_h = (t_sz * 1.35).ceil();
+            let trc = D2D_RECT_F { left: tx, top: y, right: tx + tw + 4.0, bottom: y + t_h + 2.0 };
             if let Ok(tb) = unsafe { self.target.CreateSolidColorBrush(&rgba(rgb.0, rgb.1, rgb.2, 0.94 * fade), None) } {
                 unsafe {
                     self.target.DrawText(&wide, title_fmt, &trc, &tb, D2D1_DRAW_TEXT_OPTIONS_CLIP, Default::default());
                 }
             }
-            y += th + 8.0;
+            y += t_h + 8.0;
         }
 
         // Keep top alignment steady while streaming so line 1 never jumps upward as line 2 appears
@@ -709,10 +827,128 @@ impl D2DRenderer {
             right: tx + tw + 6.0,
             bottom: (rc.bottom - pad + 6.0).max(y + eff_font),
         };
-        if let Ok(fg) = unsafe { self.target.CreateSolidColorBrush(&rgba(244, 247, 251, fade), None) } {
+        if let Ok(fg) = unsafe { self.target.CreateSolidColorBrush(&rgba(th.fg.0, th.fg.1, th.fg.2, fade), None) } {
             let wide: Vec<u16> = body.encode_utf16().collect();
             unsafe {
                 self.target.DrawText(&wide, body_fmt, &brc, &fg, D2D1_DRAW_TEXT_OPTIONS_CLIP, Default::default());
+            }
+        }
+    }
+
+    unsafe fn draw_status_pill(
+        &self,
+        status: &StatusPill,
+        primary_wa: Rect,
+        theme: &str,
+        card_alpha: f32,
+        title_fmt: &IDWriteTextFormat,
+        body_fmt: &IDWriteTextFormat,
+    ) {
+        let th = theme_colors(theme);
+        let rgb = match status.state.as_str() {
+            "listening" => (56, 189, 248),  // sky
+            "thinking" => (251, 191, 36),   // amber
+            "speaking" => (52, 211, 153),   // emerald
+            "paused" => (248, 113, 113),    // rose
+            _ => return,
+        };
+        let label = if !status.text.is_empty() {
+            status.text.clone()
+        } else {
+            match status.state.as_str() {
+                "listening" => "Listening...".into(),
+                "thinking" => "Thinking...".into(),
+                "speaking" => "Speaking...".into(),
+                "paused" => "Sideline Paused".into(),
+                _ => String::new(),
+            }
+        };
+        let mode_up = status.mode.to_uppercase();
+        let text_w = (label.chars().count() as f32 * 8.2).clamp(80.0, 320.0);
+        let mode_w = (mode_up.chars().count() as f32 * 7.2 + 16.0).clamp(52.0, 120.0);
+        let pill_w = 56.0 + mode_w + text_w + 26.0;
+        let pill_h = 44.0;
+        let cx = (primary_wa.cx() - self.vrect.x) as f32;
+        let top = (primary_wa.y + 18 - self.vrect.y) as f32;
+        let rc = D2D_RECT_F {
+            left: cx - pill_w * 0.5,
+            top,
+            right: cx + pill_w * 0.5,
+            bottom: top + pill_h,
+        };
+
+        // Soft drop shadow
+        if let Ok(sh) = unsafe { self.target.CreateSolidColorBrush(&rgba(0, 0, 0, 0.36), None) } {
+            let srr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: rc.left, top: rc.top + 4.0, right: rc.right, bottom: rc.bottom + 6.0 },
+                radiusX: 22.0,
+                radiusY: 22.0,
+            };
+            unsafe { self.target.FillRoundedRectangle(&srr, &sh) };
+        }
+        let rr = D2D1_ROUNDED_RECT { rect: rc, radiusX: 22.0, radiusY: 22.0 };
+        if let Ok(bg) = unsafe { self.target.CreateSolidColorBrush(&rgba(th.bg_top.0, th.bg_top.1, th.bg_top.2, card_alpha), None) } {
+            unsafe { self.target.FillRoundedRectangle(&rr, &bg) };
+        }
+        if let Ok(border) = unsafe { self.target.CreateSolidColorBrush(&rgba(rgb.0, rgb.1, rgb.2, 0.85), None) } {
+            unsafe { self.target.DrawRoundedRectangle(&rr, &border, 1.5, None) };
+        }
+
+        // Animated 5-bar waveform (or static dot when paused)
+        let t = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as f32)
+            / 120.0;
+        let base_amp = status.level.clamp(0.18, 1.0);
+        if let Ok(acc) = unsafe { self.target.CreateSolidColorBrush(&rgba(rgb.0, rgb.1, rgb.2, 0.96), None) } {
+            let bx0 = rc.left + 18.0;
+            let mid_y = (rc.top + rc.bottom) * 0.5;
+            for i in 0..5 {
+                let h = if status.state == "paused" {
+                    4.0
+                } else {
+                    let wave = ((t + i as f32 * 0.9).sin() * 0.5 + 0.5) * base_amp;
+                    (5.0 + wave * 16.0).clamp(4.0, 22.0)
+                };
+                let bar = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: bx0 + i as f32 * 6.0,
+                        top: mid_y - h * 0.5,
+                        right: bx0 + i as f32 * 6.0 + 3.4,
+                        bottom: mid_y + h * 0.5,
+                    },
+                    radiusX: 1.7,
+                    radiusY: 1.7,
+                };
+                unsafe { self.target.FillRoundedRectangle(&bar, &acc) };
+            }
+
+            // Mode badge text
+            let mrc = D2D_RECT_F {
+                left: rc.left + 56.0,
+                top: rc.top + 13.0,
+                right: rc.left + 56.0 + mode_w,
+                bottom: rc.bottom - 10.0,
+            };
+            let mwide: Vec<u16> = mode_up.encode_utf16().collect();
+            unsafe {
+                self.target.DrawText(&mwide, title_fmt, &mrc, &acc, D2D1_DRAW_TEXT_OPTIONS_CLIP, Default::default());
+            }
+        }
+
+        // Status / live transcript text
+        let _ = unsafe { body_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER) };
+        let lrc = D2D_RECT_F {
+            left: rc.left + 56.0 + mode_w,
+            top: rc.top + 2.0,
+            right: rc.right - 16.0,
+            bottom: rc.bottom - 2.0,
+        };
+        if let Ok(fg) = unsafe { self.target.CreateSolidColorBrush(&rgba(th.fg.0, th.fg.1, th.fg.2, 0.95), None) } {
+            let lwide: Vec<u16> = label.encode_utf16().collect();
+            unsafe {
+                self.target.DrawText(&lwide, body_fmt, &lrc, &fg, D2D1_DRAW_TEXT_OPTIONS_CLIP, Default::default());
             }
         }
     }
@@ -738,7 +974,80 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
+        WM_DISPLAYCHANGE => {
+            DISPLAY_CHANGED_FLAG.store(true, Ordering::Relaxed);
+            DIRTY_FLAG.store(true, Ordering::Relaxed);
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            if wparam.0 as i32 == HOTKEY_CLEAR_ID {
+                PENDING_ACTION.store(TRAY_CMD_CLEAR, Ordering::Relaxed);
+                DIRTY_FLAG.store(true, Ordering::Relaxed);
+            }
+            LRESULT(0)
+        }
+        WM_TRAY_ICON => {
+            let ev = (lparam.0 & 0xFFFF) as u32;
+            if ev == WM_LBUTTONDBLCLK {
+                PENDING_ACTION.store(TRAY_CMD_SETTINGS, Ordering::Relaxed);
+            } else if ev == WM_RBUTTONUP {
+                unsafe {
+                    if let Ok(menu) = CreatePopupMenu() {
+                        let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_SETTINGS as usize, w!("Open Settings & Lab"));
+                        let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_CLEAR as usize, w!("Clear Screen (Ctrl+Alt+X)"));
+                        let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_PRIVACY as usize, w!("Toggle Capture Privacy"));
+                        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+                        let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_QUIT as usize, w!("Quit Sideline"));
+                        let mut pt = POINT::default();
+                        let _ = GetCursorPos(&mut pt);
+                        let _ = SetForegroundWindow(hwnd);
+                        let cmd = TrackPopupMenu(
+                            menu,
+                            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
+                            pt.x,
+                            pt.y,
+                            Some(0),
+                            hwnd,
+                            None,
+                        );
+                        let _ = DestroyMenu(menu);
+                        if cmd.0 > 0 {
+                            PENDING_ACTION.store(cmd.0 as u32, Ordering::Relaxed);
+                            DIRTY_FLAG.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn add_tray_icon(hwnd: HWND) -> NOTIFYICONDATAW {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_TRAY_ICON,
+        hIcon: unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() },
+        ..Default::default()
+    };
+    let tip = "Sideline — Spatial Companion (Ctrl+Alt+X to clear)";
+    for (i, ch) in tip.encode_utf16().take(127).enumerate() {
+        nid.szTip[i] = ch;
+    }
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    }
+    nid
+}
+
+fn apply_capture_affinity(hwnd: HWND, exclude: bool) {
+    let flag = if exclude { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+    unsafe {
+        let _ = SetWindowDisplayAffinity(hwnd, flag);
     }
 }
 
@@ -777,10 +1086,16 @@ pub fn run_windows_overlay(port: u16) -> Result<(), String> {
     .map_err(|e| format!("CreateWindowExW: {e}"))?;
 
     state.lock().unwrap().self_hwnd = hwnd.0 as isize as i64;
-    let (init_fam, init_font) = {
+    let (init_fam, init_font, mut last_exclude) = {
         let st = state.lock().unwrap();
-        (st.cfg.font_family.clone(), st.cfg.font_size)
+        (st.cfg.font_family.clone(), st.cfg.font_size, st.cfg.exclude_from_capture)
     };
+    apply_capture_affinity(hwnd, last_exclude);
+    let tray_nid = add_tray_icon(hwnd);
+    unsafe {
+        // Global clear-screen hotkey: Ctrl+Alt+X
+        let _ = RegisterHotKey(Some(hwnd), HOTKEY_CLEAR_ID, HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0), 0x58);
+    }
     let mut renderer = D2DRenderer::new(vrect, &init_fam, init_font)?;
     let _hooks = WinEventHooks::install(hwnd);
 
@@ -810,14 +1125,61 @@ pub fn run_windows_overlay(port: u16) -> Result<(), String> {
     }
 
     let mut msg = MSG::default();
-    let mut last_had_items = false;
+    let mut last_had_content = false;
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+        let act = PENDING_ACTION.swap(0, Ordering::Relaxed);
+        if act != 0 {
+            match act {
+                TRAY_CMD_SETTINGS => {
+                    let url = format!("http://127.0.0.1:{port}/settings");
+                    let _ = std::process::Command::new("cmd").args(["/C", "start", "", &url]).spawn();
+                }
+                TRAY_CMD_CLEAR => {
+                    let mut st = state.lock().unwrap();
+                    st.clear();
+                    st.status.state = "idle".into();
+                    st.status.text.clear();
+                    DIRTY_FLAG.store(true, Ordering::Relaxed);
+                }
+                TRAY_CMD_PRIVACY => {
+                    let mut st = state.lock().unwrap();
+                    st.cfg.exclude_from_capture = !st.cfg.exclude_from_capture;
+                    let _ = st.cfg.save_to(&st.cfg_path);
+                    DIRTY_FLAG.store(true, Ordering::Relaxed);
+                }
+                TRAY_CMD_QUIT => {
+                    unsafe { PostQuitMessage(0) };
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        if DISPLAY_CHANGED_FLAG.swap(false, Ordering::Relaxed) {
+            let new_vr = plat.virtual_screen_rect();
+            if new_vr.w > 0 && new_vr.h > 0 {
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        new_vr.x,
+                        new_vr.y,
+                        new_vr.w,
+                        new_vr.h,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                let _ = renderer.resize(new_vr);
+                DIRTY_FLAG.store(true, Ordering::Relaxed);
+            }
+        }
+
         if msg.message == 0x0113 {
             // WM_TIMER
             let timer_id = msg.wParam.0;
             if timer_id == TIMER_HOUSEKEEPING_ID {
-                let has_anns = !state.lock().unwrap().annotations.is_empty();
-                if has_anns {
+                let st = state.lock().unwrap();
+                if !st.annotations.is_empty() || st.status.state != "idle" {
                     DIRTY_FLAG.store(true, Ordering::Relaxed);
                 }
                 continue;
@@ -826,16 +1188,23 @@ pub fn run_windows_overlay(port: u16) -> Result<(), String> {
                 let is_dirty = DIRTY_FLAG.swap(false, Ordering::Relaxed);
                 let now = Instant::now();
                 let mut st = state.lock().unwrap();
+                if st.cfg.exclude_from_capture != last_exclude {
+                    last_exclude = st.cfg.exclude_from_capture;
+                    apply_capture_affinity(hwnd, last_exclude);
+                }
                 let animating = st.has_active_animations(now);
-                if is_dirty || animating || (last_had_items && st.annotations.is_empty()) {
+                let has_content = !st.annotations.is_empty() || st.status.state != "idle";
+                if is_dirty || animating || (last_had_content && !has_content) {
                     if is_dirty || st.step_animations(now) {
                         st.recompute_scene(plat.as_ref());
                     }
                     let items = st.solved.clone();
+                    let status = st.status.clone();
                     let cfg = st.cfg.clone();
-                    last_had_items = !items.is_empty();
+                    last_had_content = !items.is_empty() || status.state != "idle";
                     drop(st);
-                    renderer.render(hwnd, &items, &cfg);
+                    let primary_wa = plat.monitor_work_area(Rect::new(100, 100, 100, 100));
+                    renderer.render(hwnd, &items, &status, primary_wa, &cfg);
                 }
                 continue;
             }
@@ -847,6 +1216,8 @@ pub fn run_windows_overlay(port: u16) -> Result<(), String> {
     }
 
     unsafe {
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_CLEAR_ID);
+        let _ = Shell_NotifyIconW(NIM_DELETE, &tray_nid);
         let _ = KillTimer(Some(hwnd), TIMER_ANIM_ID);
         let _ = KillTimer(Some(hwnd), TIMER_HOUSEKEEPING_ID);
         let _ = DestroyWindow(hwnd);

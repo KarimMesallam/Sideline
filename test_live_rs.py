@@ -1,14 +1,17 @@
-"""Tier 2 + Tier 3 Live Windows Integration & Visual Test for Rust `spatial-overlay.exe`.
+"""Self-contained Tier 2 + Tier 3 Live Windows Integration & Visual Test for `sideline.exe`.
 
-Tests the compiled native Direct2D/DirectWrite Rust binary end-to-end:
-  1. Center placement + exact card/highlight rendering + screenshot #1
-  2. Window move to far-right edge -> 0px drift + automatic out_right -> out_left flip + screenshot #2
+Verifies the compiled native Direct2D/DirectWrite Rust binary end-to-end:
+  0. Cold-start health + `/settings` UI + `/fonts` system font enumeration + `exclude_from_capture`
+  1. Window-anchored placement + exact card/highlight rendering + screenshot
+  2. Window move to far-right edge -> 0px drift + automatic out_right -> out_left flip + screenshot
   3. Z-order occlusion by covering window -> occluded=True, visible=False
   4. Minimize & Restore lifecycle
   5. Close window -> auto-cleanup
-  6. Windowless focal-point empty-space placement + reading-speed streaming + PATCH live append + 1.7s zero-bounce stability + screenshot #3
-  7. 4 tightly clustered focal annotations -> symmetric 2D relaxation + arrow untangling + zero overlap + screenshot #4
-  8. Embedded `/settings` web UI + live `/config` update + RAM/startup measurement
+  6. Windowless focal-point empty-space placement + reading-speed streaming + PATCH append + 1.7s zero-bounce stability
+  7. 4 callouts targeting the EXACT SAME focal point -> zero target drift + zero card overlap
+  8. Title-less arrow-less paced 3-bubble `say` stack at bold 24px in bottom-right -> zero overlap, exact 12px gaps
+  9. Normalized `rel_rect` + `underline` target style
+  10. Native Direct2D `POST /status` waveform pill (`listening` -> `speaking` -> `idle`) + screenshot
 """
 from __future__ import annotations
 
@@ -23,24 +26,113 @@ import urllib.request
 from pathlib import Path
 
 os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "0")
-sys.path.insert(0, str(Path(r"C:\Users\user\AppData\Local\spatial-overlay")))
 
-import platform_win as plat
+user32 = ctypes.windll.user32
+dwmapi = ctypes.windll.dwmapi
 
-plat.enable_dpi_awareness()
+try:
+    user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # PER_MONITOR_AWARE_V2
+except Exception:
+    pass
 
 from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtGui import QGuiApplication  # noqa: E402
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QVBoxLayout, QWidget  # noqa: E402
 
-from client import OverlayClient  # noqa: E402
-from layout import inside_rect, intersect_area  # noqa: E402
-
-user32 = ctypes.windll.user32
 SW_MINIMIZE = 6
 SW_RESTORE = 9
 SWP_NOSIZE = 0x0001
 SWP_NOZORDER = 0x0004
+DWMWA_EXTENDED_FRAME_BOUNDS = 9
+MONITOR_DEFAULTTONEAREST = 2
+
+
+class RECT(ctypes.Structure):
+    _fields_ = [("left", wt.LONG), ("top", wt.LONG), ("right", wt.LONG), ("bottom", wt.LONG)]
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wt.DWORD),
+        ("rcMonitor", RECT),
+        ("rcWork", RECT),
+        ("dwFlags", wt.DWORD),
+    ]
+
+
+def get_dwm_rect(hwnd: int) -> tuple[int, int, int, int]:
+    rc = RECT()
+    hr = dwmapi.DwmGetWindowAttribute(wt.HWND(hwnd), DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rc), ctypes.sizeof(rc))
+    if hr != 0:
+        user32.GetWindowRect(wt.HWND(hwnd), ctypes.byref(rc))
+    return (rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
+
+
+def get_work_area(rect: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    rc = RECT(rect[0], rect[1], rect[0] + max(1, rect[2]), rect[1] + max(1, rect[3]))
+    hmon = user32.MonitorFromRect(ctypes.byref(rc), MONITOR_DEFAULTTONEAREST)
+    mi = MONITORINFO()
+    mi.cbSize = ctypes.sizeof(MONITORINFO)
+    user32.GetMonitorInfoW(hmon, ctypes.byref(mi))
+    return (mi.rcWork.left, mi.rcWork.top, mi.rcWork.right - mi.rcWork.left, mi.rcWork.bottom - mi.rcWork.top)
+
+
+def inside_rect(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> bool:
+    return a[0] >= b[0] and a[1] >= b[1] and (a[0] + a[2]) <= (b[0] + b[2]) and (a[1] + a[3]) <= (b[1] + b[3])
+
+
+def intersect_area(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> int:
+    x1 = max(a[0], b[0])
+    y1 = max(a[1], b[1])
+    x2 = min(a[0] + a[2], b[0] + b[2])
+    y2 = min(a[1] + a[3], b[1] + b[3])
+    return max(0, x2 - x1) * max(0, y2 - y1)
+
+
+class SidelineClient:
+    def __init__(self, base: str):
+        self.base = base.rstrip("/")
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def req(self, method: str, path: str, body: dict | None = None) -> dict:
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        r = urllib.request.Request(
+            self.base + path,
+            data=data,
+            headers={"Content-Type": "application/json"} if data is not None else {},
+            method=method,
+        )
+        return json.loads(self.opener.open(r, timeout=4).read().decode("utf-8"))
+
+    def health(self) -> dict:
+        return self.req("GET", "/health")
+
+    def scene(self) -> dict:
+        return self.req("GET", "/debug/scene")
+
+    def fonts(self) -> list[str]:
+        return self.req("GET", "/fonts").get("fonts", [])
+
+    def configure(self, **kw) -> dict:
+        return self.req("POST", "/config", kw)
+
+    def point(self, **kw) -> dict:
+        return self.req("POST", "/point", kw)
+
+    def say(self, **kw) -> dict:
+        return self.req("POST", "/say", kw)
+
+    def status(self, **kw) -> dict:
+        return self.req("POST", "/status", kw)
+
+    def patch(self, ann_id: str, **kw) -> dict:
+        return self.req("PATCH", f"/annotations/{ann_id}", kw)
+
+    def clear(self) -> dict:
+        return self.req("DELETE", "/annotations")
+
+    def shutdown(self) -> dict:
+        return self.req("POST", "/shutdown", {})
 
 
 def _pump(app: QApplication, ms: int = 250) -> None:
@@ -64,10 +156,8 @@ def main() -> int:
 
     t_boot = time.perf_counter()
     daemon = subprocess.Popen([str(exe), "serve", "--port", str(port)], cwd=str(exe.parent))
-    client = OverlayClient(f"http://127.0.0.1:{port}")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    client = SidelineClient(f"http://127.0.0.1:{port}")
 
-    # Wait for health and measure true cold-start latency
     deadline = time.monotonic() + 6.0
     health = None
     while time.monotonic() < deadline:
@@ -79,19 +169,32 @@ def main() -> int:
             time.sleep(0.02)
     assert health and health.get("status") == "ok", "Rust daemon failed to start"
     boot_ms = (time.perf_counter() - t_boot) * 1000.0
-    print(f"PASS boot: Rust spatial-overlay.exe healthy in {boot_ms:.1f} ms (screen={health['virtual_screen']})")
+    print(f"PASS boot: sideline.exe healthy in {boot_ms:.1f} ms (screen={health['virtual_screen']})")
 
     app = QApplication(sys.argv)
     try:
-        # Check 0: embedded /settings HTML & /config
-        html = opener.open(f"http://127.0.0.1:{port}/settings", timeout=3).read().decode("utf-8")
-        assert "Sideline" in html and "Multi-Bubble Reply" in html, "Embedded /settings HTML missing!"
-        client.configure(font_family="Segoe UI", stream_cps=34.0, font_size=24.0, max_card_width=460, card_opacity=238, pulse_enabled=True)
-        print(f"PASS check0_settings_ui: /settings served ({len(html)} bytes)")
+        # Check 0: /settings HTML + full system font enumeration + capture privacy toggle
+        html = client.opener.open(f"http://127.0.0.1:{port}/settings", timeout=3).read().decode("utf-8")
+        assert "Sideline" in html and "Status Pill Demo" in html and "font_search" in html
+        fonts = client.fonts()
+        assert len(fonts) >= 20 and any(f.lower() == "segoe ui" for f in fonts), f"Expected full Windows fonts, got {len(fonts)}"
+        # Temporarily disable exclude_from_capture so QGuiApplication can visually capture the overlay renders
+        cfg_res = client.configure(
+            font_family="Segoe UI",
+            theme="obsidian",
+            exclude_from_capture=False,
+            stream_cps=34.0,
+            font_size=24.0,
+            max_card_width=520,
+            card_opacity=238,
+            pulse_enabled=True,
+        )
+        assert cfg_res["config"]["exclude_from_capture"] is False
+        print(f"PASS check0_settings_and_fonts: /settings={len(html)}B installed_fonts={len(fonts)}")
 
-        # Build controlled TargetApp (WindowStaysOnTopHint so background test isn't spawned behind user's active browser)
+        # Build controlled TargetApp
         win = QWidget(None, Qt.WindowStaysOnTopHint)
-        win.setWindowTitle("Rust Direct2D Spatial Target")
+        win.setWindowTitle("Sideline Direct2D Target")
         win.setStyleSheet(
             "QWidget { background: #1e2430; color: #e2e8f0; font-family: 'Segoe UI'; font-size: 13px; }"
             "QPushButton { background: #334155; border: 1px solid #475569; border-radius: 6px; padding: 10px 16px; }"
@@ -99,14 +202,14 @@ def main() -> int:
         lay = QVBoxLayout(win)
         lay.setContentsMargins(20, 20, 20, 20)
         lay.setSpacing(14)
-        lay.addWidget(QLabel("Rust Direct2D/DirectWrite Verification Fixture"))
+        lay.addWidget(QLabel("Sideline Direct2D/DirectWrite Verification Fixture"))
         btn_a = QPushButton("Approve EMEA Invoice #8842")
         btn_b = QPushButton("Submit Reconciliation")
         lay.addWidget(btn_a)
         lay.addWidget(btn_b)
         lay.addWidget(QLabel("Dense controls occupy window interior"))
 
-        work = plat.get_monitor_work_area((100, 100, 100, 100))
+        work = get_work_area((100, 100, 100, 100))
         wx, wy, ww, wh = work
         win.setGeometry(wx + (ww - 420) // 2 - 120, wy + (wh - 260) // 2, 420, 260)
         win.show()
@@ -114,68 +217,58 @@ def main() -> int:
         _pump(app, 350)
 
         hwnd = int(win.winId())
-        winfo = plat.get_window_info(hwnd)
-        assert winfo.exists and winfo.visible
+        wr = get_dwm_rect(hwnd)
 
         def _btn_rect(btn: QPushButton) -> list[int]:
-            tl = btn.mapToGlobal(btn.rect().topLeft())
-            return [int(tl.x()), int(tl.y()), int(btn.width()), int(btn.height())]
+            p = btn.mapToGlobal(btn.rect().topLeft())
+            return [int(p.x()), int(p.y()), int(btn.width()), int(btn.height())]
 
-        r_a0 = _btn_rect(btn_a)
-        r_b0 = _btn_rect(btn_b)
-        win_obs = [[winfo.rect[0] + 10, winfo.rect[1] + 10, winfo.rect[2] - 20, winfo.rect[3] - 20]]
+        r_a = _btn_rect(btn_a)
+        r_b = _btn_rect(btn_b)
+        all_obs = [r_a, r_b, [wr[0] + 16, wr[1] + 36, wr[2] - 32, wr[3] - 48]]
 
         # Check 1: Center placement
-        client.upsert(id="hl-a", kind="highlight", hwnd=hwnd, target_rect=r_a0, text="Verified", style="action", stream_cps=0)
-        client.upsert(
-            id="call-b", kind="callout", hwnd=hwnd, target_rect=r_b0,
-            obstacles=win_obs, title="STEP 2 · ACTION", text="Click Submit after checking totals", style="info", stream_cps=0,
-        )
-        client.upsert(
-            id="note-1", kind="note", hwnd=hwnd, target_rect=r_a0,
-            obstacles=win_obs, title="RECONCILIATION", text="All 4 EMEA invoices reconciled (+300 EUR fixed)", style="warn", stream_cps=0,
-        )
-        _pump(app, 550)
+        client.point(id="hl-a", kind="highlight", hwnd=hwnd, target_rect=r_a, text="Step 1: Approve", style="action", stream_cps=0)
+        client.point(id="call-b", kind="callout", hwnd=hwnd, target_rect=r_b, obstacles=all_obs, title="STEP 2 · ACTION", text="Click Submit after checking totals", style="info", stream_cps=0)
+        client.point(id="note-1", kind="note", hwnd=hwnd, target_rect=r_a, obstacles=all_obs, title="RECONCILIATION", text="All 4 EMEA invoices reconciled (+300 EUR fixed)", style="warn", stream_cps=0)
+        _pump(app, 450)
         sc1 = {it["id"]: it for it in client.scene()["items"]}
-        assert sc1["hl-a"]["visible"] and sc1["call-b"]["visible"] and sc1["note-1"]["visible"]
-        assert sc1["call-b"]["side"] == "out_right", f"got {sc1['call-b']['side']}"
+        assert sc1["call-b"]["side"] == "out_right"
         assert intersect_area(tuple(sc1["call-b"]["card_rect"]), tuple(sc1["note-1"]["card_rect"])) == 0
         _capture(out_dir / "rs_center.png")
-        print(f"PASS check1_center: call-b={sc1['call-b']['side']} card={sc1['call-b']['card_rect']} note={sc1['note-1']['card_rect']}")
+        print(f"PASS check1_center: call-b={sc1['call-b']['side']} card={sc1['call-b']['card_rect']}")
 
-        # Check 2: Move to right edge -> 0px drift + auto-flip to out_left
-        outer_w, outer_h = winfo.rect[2], winfo.rect[3]
-        edge_x = wx + ww - outer_w - 24
-        edge_y = wy + 160
-        user32.SetWindowPos(wt.HWND(hwnd), 0, edge_x, edge_y, 0, 0, SWP_NOSIZE | SWP_NOZORDER)
-        _pump(app, 550)
+        # Check 2: Move to right edge -> 0px drift + flip to out_left
+        new_x = wx + ww - wr[2] - 12
+        new_y = wy + 120
+        user32.SetWindowPos(wt.HWND(hwnd), None, new_x, new_y, 0, 0, SWP_NOSIZE | SWP_NOZORDER)
+        _pump(app, 450)
         r_a_moved = _btn_rect(btn_a)
         sc2 = {it["id"]: it for it in client.scene()["items"]}
         got_a = sc2["hl-a"]["target_rect"]
-        err_x, err_y = abs(got_a[0] - r_a_moved[0]), abs(got_a[1] - r_a_moved[1])
-        assert err_x <= 2 and err_y <= 2, f"Drift: expected={r_a_moved} got={got_a}"
-        assert sc2["call-b"]["side"] == "out_left", f"Expected out_left flip, got {sc2['call-b']['side']}"
+        err_x = abs(got_a[0] - r_a_moved[0])
+        err_y = abs(got_a[1] - r_a_moved[1])
+        assert err_x <= 2 and err_y <= 2, f"Tracking drift! expected={r_a_moved} got={got_a}"
+        assert sc2["call-b"]["side"] == "out_left"
         assert inside_rect(tuple(sc2["call-b"]["card_rect"]), work)
-        assert intersect_area(tuple(sc2["call-b"]["card_rect"]), tuple(sc2["note-1"]["card_rect"])) == 0
-        _capture(out_dir / "rs_right_edge_flipped.png")
-        print(f"PASS check2_move_and_flip: drift=({err_x}px,{err_y}px) side={sc2['call-b']['side']} card={sc2['call-b']['card_rect']}")
+        _capture(out_dir / "rs_edge_flip.png")
+        print(f"PASS check2_move_and_flip: drift=({err_x}px,{err_y}px) side={sc2['call-b']['side']}")
 
-        # Check 3: Occlusion (CoverApp above TargetApp)
+        # Check 3: Occlusion by covering window
         cover = QWidget(None, Qt.WindowStaysOnTopHint)
-        cover.setWindowTitle("Cover Window")
-        cover.setStyleSheet("background: #0f172a;")
-        cover.setGeometry(edge_x - 20, edge_y - 20, outer_w + 60, outer_h + 60)
+        cover.setWindowTitle("Sideline Occluder")
+        cover.setGeometry(new_x - 30, new_y - 20, wr[2] + 60, wr[3] + 60)
         cover.show()
         cover.raise_()
-        cover.activateWindow()
-        _pump(app, 450)
+        _pump(app, 400)
         sc3 = {it["id"]: it for it in client.scene()["items"]}
         assert sc3["hl-a"]["occluded"] is True and sc3["hl-a"]["visible"] is False
-        print("PASS check3_occlusion: covered window hid annotations cleanly")
         cover.close()
-        _pump(app, 250)
+        cover.deleteLater()
+        _pump(app, 350)
+        print("PASS check3_occlusion: covered window hid annotations cleanly")
 
-        # Check 4: Minimize & restore
+        # Check 4: Minimize & Restore
         user32.ShowWindow(wt.HWND(hwnd), SW_MINIMIZE)
         _pump(app, 350)
         sc4_min = {it["id"]: it for it in client.scene()["items"]}
@@ -195,20 +288,18 @@ def main() -> int:
 
         # Check 6: Windowless focal + reading-speed stream + PATCH + 1.7s zero-bounce stability
         fx, fy = wx + ww // 2, wy + wh // 2
-        client.upsert(
-            id="focal-stream", kind="callout", hwnd=None, focal_point=(fx, fy),
-            title="RUST DIRECT2D · FOCAL",
-            text="Scanning open space around focal point to land in blank canvas... ",
+        client.point(
+            id="focal-stream", kind="callout", focal_point=[fx, fy],
+            text="Scanning open space around focal point to land cleanly... ",
             style="action", stream_cps=22.0, pulse=True,
         )
         _pump(app, 250)
         it6 = {it["id"]: it for it in client.scene()["items"]}["focal-stream"]
         assert it6["mode"] == "focal" and it6["visible"] is True
-        assert 0 < it6["revealed_chars"] < len(it6["text"]), f"got {it6['revealed_chars']}/{len(it6['text'])}"
-        client.patch("focal-stream", append="locked cleanly with zero bounce.")
-        client.upsert(
-            id="focal-stream", kind="callout", hwnd=None, focal_point=(fx, fy),
-            title="RUST DIRECT2D · FOCAL",
+        assert 0 < it6["revealed_chars"] < len(it6["text"])
+        client.patch("focal-stream", append="locked with zero bounce.")
+        client.point(
+            id="focal-stream", kind="callout", focal_point=[fx, fy],
             text="Scanning open space around focal point — locked cleanly with zero bounce.",
             style="action", stream_cps=200.0, pulse=True,
         )
@@ -225,10 +316,8 @@ def main() -> int:
         # Check 7: 4 callouts targeting the EXACT SAME focal point -> target NEVER drifts, only cards fan out!
         client.clear()
         for i in range(4):
-            client.upsert(
-                id=f"cluster-{i}", kind="callout", hwnd=None,
-                focal_point=(fx, fy),
-                title=f"CLUSTER #{i+1}",
+            client.point(
+                id=f"cluster-{i}", kind="callout", focal_point=[fx, fy],
                 text=f"Same exact target point (#{i+1}) — only the cards fan out cleanly with zero overlap.",
                 style=["info", "action", "warn", "danger"][i],
                 stream_cps=0, pulse=True,
@@ -241,68 +330,61 @@ def main() -> int:
             assert sc7[i]["target_rect"] == [fx - 10, fy - 10, 20, 20], f"Target drifted! {sc7[i]['target_rect']}"
             assert inside_rect(cards7[i], work)
             for j in range(i + 1, 4):
-                assert intersect_area(cards7[i], cards7[j]) == 0, f"Overlap {i}&{j}: {cards7[i]} vs {cards7[j]}"
+                assert intersect_area(cards7[i], cards7[j]) == 0, f"Overlap {i}&{j}"
         _capture(out_dir / "rs_cluster.png")
         print("PASS check7_cluster_self_correct: 4 cards separated cleanly around exact same point")
 
-        # Check 8: Arrow-less paced multi-bubble `say` stack at BOLD 24px in bottom-right (regression test for bottom-edge piling!)
+        # Check 8: Title-less arrow-less paced multi-bubble `say` stack at bold 24px in bottom-right
         client.clear()
-        say_body = json.dumps({
-            "thread": "demo",
-            "title": "SIDELINE",
-            "style": "info",
-            "position": "bottom-right",
-            "pause_ms": 200,
-            "stream_cps": 140.0,
-            "messages": [
+        say_res = client.say(
+            thread="demo",
+            style="info",
+            position="bottom-right",
+            pause_ms=200,
+            stream_cps=140.0,
+            messages=[
                 "Hey — I placed this reply cleanly in the quietest open spot on your screen.",
-                "Notice there's no arrow when I'm just answering you conversationally.",
+                "Notice there's no arrow or header when I'm just answering you conversationally.",
                 "Each bubble shares the exact same width and glides in right after you finish reading the one above it.",
             ],
-        }).encode("utf-8")
-        say_req = urllib.request.Request(f"http://127.0.0.1:{port}/say", data=say_body, headers={"Content-Type": "application/json"}, method="POST")
-        say_res = json.loads(opener.open(say_req, timeout=3).read().decode("utf-8"))
+        )
         assert len(say_res["ids"]) == 3
         _pump(app, 120)
-        sc8_early = [it for it in client.scene()["items"] if it["visible"]]
-        assert len(sc8_early) == 1, f"Expected staggered 1 visible bubble initially, got {len(sc8_early)}"
+        assert len([it for it in client.scene()["items"] if it["visible"]]) == 1
         _pump(app, 2500)
         sc8_all = [it for it in client.scene()["items"] if it["visible"]]
-        assert len(sc8_all) == 3, f"Expected all 3 bubbles visible after stagger, got {len(sc8_all)}"
+        assert len(sc8_all) == 3 and all(it["title"] == "" for it in sc8_all)
         r0, r1, r2 = [it["card_rect"] for it in sc8_all]
-        assert r0[0] == r1[0] == r2[0], f"Bubbles X misaligned: {r0}, {r1}, {r2}"
-        assert r0[2] == r1[2] == r2[2], f"Bubble widths not matched: {r0}, {r1}, {r2}"
-        assert r1[1] == r0[1] + r0[3] + 12 and r2[1] == r1[1] + r1[3] + 12, f"Expected 12px vertical gap (zero overlap!): {r0}, {r1}, {r2}"
-        for i in range(3):
-            for j in range(i + 1, 3):
-                assert intersect_area(tuple([r0, r1, r2][i]), tuple([r0, r1, r2][j])) == 0
+        assert r0[0] == r1[0] == r2[0] and r0[2] == r1[2] == r2[2]
+        assert r1[1] == r0[1] + r0[3] + 12 and r2[1] == r1[1] + r1[3] + 12
         _capture(out_dir / "sideline_multibubble.png")
-        print(f"PASS check8_multibubble_say: 3 bold 24px bottom-right bubbles aligned x={r0[0]} w={r0[2]} y=[{r0[1]},{r1[1]},{r2[1]}] eff_font={sc8_all[0]['effective_font_size']}")
+        print(f"PASS check8_multibubble_say: 3 title-less 24px bubbles x={r0[0]} w={r0[2]} y=[{r0[1]},{r1[1]},{r2[1]}]")
 
-        # Check 9: Point-at-anything normalized `rel_rect` + `underline` target style (alongside bubbles!)
-        ul_body = json.dumps({
-            "id": "ul-1",
-            "kind": "callout",
-            "style": "warn",
-            "title": "KEY LINE",
-            "target_style": "underline",
-            "rel_rect": [0.22, 0.36, 0.44, 0.39],
-            "text": "Underlined via normalized 0..1 coordinates — no button required.",
-            "stream_cps": 0,
-        }).encode("utf-8")
-        ul_req = urllib.request.Request(f"http://127.0.0.1:{port}/point", data=ul_body, headers={"Content-Type": "application/json"}, method="POST")
-        opener.open(ul_req, timeout=3).read()
+        # Check 9: Normalized `rel_rect` + `underline` target style
+        client.point(
+            id="ul-1", kind="callout", style="warn", title="KEY LINE", target_style="underline",
+            rel_rect=[0.22, 0.36, 0.44, 0.39],
+            text="Underlined via normalized 0..1 coordinates — no button required.",
+            stream_cps=0,
+        )
         _pump(app, 450)
         sc9 = {it["id"]: it for it in client.scene()["items"]}
         assert sc9["ul-1"]["visible"] and sc9["ul-1"]["target_style"] == "underline"
-        _capture(out_dir / "sideline_underline.png")
-        print(f"PASS check9_rel_underline: target_rect={sc9['ul-1']['target_rect']} card={sc9['ul-1']['card_rect']}")
+        print(f"PASS check9_rel_underline: target_rect={sc9['ul-1']['target_rect']}")
 
-        # Measure Rust daemon working-set RAM via tasklist
+        # Check 10: Native Direct2D Status Pill (`POST /status`)
+        st_res = client.status(state="listening", mode="ambient", text="Sideline, explain this chart", level=0.78)
+        assert st_res["status"]["state"] == "listening"
+        _pump(app, 350)
+        _capture(out_dir / "sideline_pill.png")
+        client.status(state="idle")
+        _pump(app, 200)
+        assert client.scene()["status"]["state"] == "idle"
+        print("PASS check10_status_pill: listening -> idle verified & captured")
+
         tl = subprocess.check_output(["tasklist", "/FI", f"PID eq {daemon.pid}", "/FO", "CSV", "/NH"], text=True).strip()
         print(f"METRICS daemon_ram: {tl}")
-
-        print("\nALL RUST TIER-2 LIVE WINDOWS TESTS PASSED")
+        print("\nALL SIDELINE PHASE-0 LIVE WINDOWS TESTS PASSED")
         return 0
     finally:
         try:

@@ -10,10 +10,10 @@ use std::time::Instant;
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
-    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
-    DWRITE_WORD_WRAPPING_WRAP,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
@@ -138,6 +138,40 @@ impl DWriteMeasurer {
             metrics.widthIncludingTrailingWhitespace.max(metrics.width),
             metrics.height,
         ))
+    }
+
+    fn list_fonts(&self) -> Vec<String> {
+        let mut col: Option<IDWriteFontCollection> = None;
+        if unsafe { self.factory.GetSystemFontCollection(&mut col, false) }.is_err() {
+            return Vec::new();
+        }
+        let Some(col) = col else { return Vec::new() };
+        let count = unsafe { col.GetFontFamilyCount() };
+        let mut names: Vec<String> = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let Ok(fam) = (unsafe { col.GetFontFamily(i) }) else { continue };
+            let Ok(loc) = (unsafe { fam.GetFamilyNames() }) else { continue };
+            let mut idx = 0u32;
+            let mut exists = BOOL(0);
+            let _ = unsafe { loc.FindLocaleName(w!("en-us"), &mut idx, &mut exists) };
+            if !exists.as_bool() {
+                idx = 0;
+            }
+            let Ok(len) = (unsafe { loc.GetStringLength(idx) }) else { continue };
+            if len == 0 || len > 256 {
+                continue;
+            }
+            let mut buf = vec![0u16; len as usize + 1];
+            if unsafe { loc.GetString(idx, &mut buf) }.is_ok() {
+                let name = String::from_utf16_lossy(&buf[..len as usize]).trim().to_string();
+                if !name.is_empty() && !name.starts_with('@') {
+                    names.push(name);
+                }
+            }
+        }
+        names.sort_by_key(|a| a.to_ascii_lowercase());
+        names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        names
     }
 }
 
@@ -432,6 +466,17 @@ impl Platform for WinPlatform {
         let mut guard = self.dwrite.lock().ok()?;
         let measurer = guard.as_mut()?;
         measurer.measure(font_family, font_size, bold, text, max_width)
+    }
+
+    fn list_fonts(&self) -> Vec<String> {
+        if let Ok(guard) = self.dwrite.lock()
+            && let Some(ref m) = *guard {
+                let fonts = m.list_fonts();
+                if !fonts.is_empty() {
+                    return fonts;
+                }
+            }
+        vec!["Segoe UI".into(), "Consolas".into(), "Arial".into()]
     }
 }
 

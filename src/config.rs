@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 pub struct VisualConfig {
     pub font_family: String,
     pub font_size: f32,
+    pub theme: String,
+    pub exclude_from_capture: bool,
     pub card_opacity: u8,
     pub curve_strength: f32,
     pub entrance_ms: u32,
@@ -26,6 +28,8 @@ impl Default for VisualConfig {
         Self {
             font_family: "Segoe UI".into(),
             font_size: 24.0,
+            theme: "obsidian".into(),
+            exclude_from_capture: true,
             card_opacity: 238,
             curve_strength: 0.16,
             entrance_ms: 240,
@@ -42,6 +46,8 @@ impl Default for VisualConfig {
 pub struct ConfigPatch {
     pub font_family: Option<String>,
     pub font_size: Option<f32>,
+    pub theme: Option<String>,
+    pub exclude_from_capture: Option<bool>,
     pub card_opacity: Option<u8>,
     pub curve_strength: Option<f32>,
     pub entrance_ms: Option<u32>,
@@ -56,6 +62,10 @@ impl VisualConfig {
     pub fn clamp(mut self) -> Self {
         let fam = self.font_family.trim().to_string();
         self.font_family = if fam.is_empty() { "Segoe UI".into() } else { fam };
+        self.theme = match self.theme.trim().to_ascii_lowercase().as_str() {
+            "frost" | "minimal" | "contrast" => self.theme.trim().to_ascii_lowercase(),
+            _ => "obsidian".into(),
+        };
         self.font_size = self.font_size.clamp(12.0, 72.0);
         self.card_opacity = self.card_opacity.clamp(110, 255);
         self.curve_strength = self.curve_strength.clamp(0.0, 0.40);
@@ -72,6 +82,12 @@ impl VisualConfig {
         }
         if let Some(v) = patch.font_size {
             self.font_size = v;
+        }
+        if let Some(ref v) = patch.theme {
+            self.theme = v.clone();
+        }
+        if let Some(v) = patch.exclude_from_capture {
+            self.exclude_from_capture = v;
         }
         if let Some(v) = patch.card_opacity {
             self.card_opacity = v;

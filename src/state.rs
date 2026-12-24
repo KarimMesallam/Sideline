@@ -132,6 +132,33 @@ pub struct DebugSceneItem {
     pub arrow_to: Option<[i32; 2]>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct StatusRequest {
+    pub state: Option<String>, // "idle" | "listening" | "thinking" | "speaking" | "paused"
+    pub mode: Option<String>,  // "ambient" | "meeting" | "copilot" | "tutor" | "watch" | custom
+    pub text: Option<String>,  // optional partial transcript / short status label
+    pub level: Option<f32>,    // 0.0..1.0 audio level for live waveform bars
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StatusPill {
+    pub state: String,
+    pub mode: String,
+    pub text: String,
+    pub level: f32,
+}
+
+impl Default for StatusPill {
+    fn default() -> Self {
+        Self {
+            state: "idle".into(),
+            mode: "ambient".into(),
+            text: String::new(),
+            level: 0.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ThreadAnchor {
     pub origin_x: i32,
@@ -147,6 +174,7 @@ pub struct OverlayState {
     pub annotations: Vec<Annotation>, // preserves insertion order deterministically
     pub threads: HashMap<String, ThreadAnchor>,
     pub solved: Vec<SolvedItem>,
+    pub status: StatusPill,
     pub self_hwnd: i64,
     next_id: u64,
 }
@@ -160,9 +188,36 @@ impl OverlayState {
             annotations: Vec::new(),
             threads: HashMap::new(),
             solved: Vec::new(),
+            status: StatusPill::default(),
             self_hwnd: 0,
             next_id: 1,
         }
+    }
+
+    pub fn update_status(&mut self, req: StatusRequest) -> StatusPill {
+        if let Some(s) = req.state {
+            self.status.state = match s.trim().to_ascii_lowercase().as_str() {
+                "listening" | "thinking" | "speaking" | "paused" => s.trim().to_ascii_lowercase(),
+                _ => "idle".into(),
+            };
+        }
+        if let Some(m) = req.mode {
+            let clean = m.trim().to_string();
+            if !clean.is_empty() {
+                self.status.mode = clean;
+            }
+        }
+        if let Some(t) = req.text {
+            self.status.text = t;
+        }
+        if let Some(lv) = req.level {
+            self.status.level = lv.clamp(0.0, 1.0);
+        }
+        if self.status.state == "idle" {
+            self.status.text.clear();
+            self.status.level = 0.0;
+        }
+        self.status.clone()
     }
 
     pub fn update_config(&mut self, patch: &ConfigPatch) -> Result<VisualConfig, String> {
@@ -666,6 +721,10 @@ impl OverlayState {
 
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn has_active_animations(&self, now: Instant) -> bool {
+        // Keep 60Hz animation alive when the status pill is actively listening/thinking/speaking!
+        if matches!(self.status.state.as_str(), "listening" | "thinking" | "speaking") {
+            return true;
+        }
         // Keep 60Hz animation timer alive while any staggered bubble is waiting to appear!
         if self.annotations.iter().any(|a| now < a.appear_at) {
             return true;
@@ -1275,6 +1334,7 @@ impl OverlayState {
             "virtual_screen": plat.virtual_screen_rect().to_arr(),
             "count": items.len(),
             "config": self.cfg,
+            "status": self.status,
             "items": items,
         })
     }
@@ -1765,5 +1825,47 @@ mod tests {
         assert_eq!(it["target_style"], "underline");
         // x = 100 + 0.2*1000 = 300, y = 50 + 0.4*500 = 250, w = 300, h = 50
         assert_eq!(it["target_rect"], json!([300, 250, 300, 50]));
+    }
+
+    #[test]
+    fn status_pill_transitions_and_config_privacy_theme() {
+        let plat = MockPlatform::new(Rect::new(100, 100, 800, 600));
+        let mut st = fresh_state();
+        assert_eq!(st.status.state, "idle");
+        assert!(st.cfg.exclude_from_capture);
+        assert_eq!(st.cfg.theme, "obsidian");
+
+        let p = st.update_status(StatusRequest {
+            state: Some("listening".into()),
+            mode: Some("meeting".into()),
+            text: Some("Capturing call...".into()),
+            level: Some(1.5),
+        });
+        assert_eq!(p.state, "listening");
+        assert_eq!(p.mode, "meeting");
+        assert_eq!(p.level, 1.0);
+        assert!(st.has_active_animations(Instant::now()));
+
+        let p2 = st.update_status(StatusRequest {
+            state: Some("idle".into()),
+            mode: None,
+            text: None,
+            level: None,
+        });
+        assert_eq!(p2.state, "idle");
+        assert!(p2.text.is_empty());
+        assert_eq!(p2.level, 0.0);
+
+        let cfg = st
+            .update_config(&ConfigPatch {
+                theme: Some("frost".into()),
+                exclude_from_capture: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(cfg.theme, "frost");
+        assert!(!cfg.exclude_from_capture);
+        let sc = st.debug_scene(&plat);
+        assert_eq!(sc["status"]["state"], "idle");
     }
 }

@@ -4,7 +4,7 @@
 use crate::config::ConfigPatch;
 use crate::mcp::DaemonTransport;
 use crate::platform::Platform;
-use crate::state::{OverlayState, PatchRequest, PointRequest, SayRequest};
+use crate::state::{OverlayState, PatchRequest, PointRequest, SayRequest, StatusRequest};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -170,6 +170,21 @@ fn route_api(
             let self_hwnd = state.lock().unwrap().self_hwnd;
             (200, json!({ "windows": plat.list_visible_windows(self_hwnd) }))
         }
+        ("GET", "/fonts") => (200, json!({ "fonts": plat.list_fonts() })),
+        ("GET", "/status") => {
+            let st = state.lock().unwrap();
+            (200, json!({ "ok": true, "status": st.status }))
+        }
+        ("POST", "/status") => match serde_json::from_slice::<StatusRequest>(body) {
+            Ok(req) => {
+                let mut st = state.lock().unwrap();
+                let pill = st.update_status(req);
+                drop(st);
+                on_dirty();
+                (200, json!({ "ok": true, "status": pill }))
+            }
+            Err(e) => (400, json!({ "error": format!("invalid json: {e}") })),
+        },
         ("GET", "/debug/scene") => {
             let mut st = state.lock().unwrap();
             (200, st.debug_scene(plat))

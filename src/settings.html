@@ -45,19 +45,18 @@
     <section>
       <h2>User Visual Settings (Live)</h2>
       <div class="field">
-        <label>Font Family</label>
-        <div style="display:flex;gap:6px">
-          <select id="font_preset" onchange="pickFontPreset()">
-            <option value="Segoe UI">Segoe UI (Default)</option>
-            <option value="Segoe UI Variable Display">Segoe UI Variable Display</option>
-            <option value="Inter">Inter</option>
-            <option value="Cascadia Code">Cascadia Code</option>
-            <option value="Consolas">Consolas</option>
-            <option value="Georgia">Georgia</option>
-            <option value="Arial">Arial</option>
-          </select>
-          <input id="font_family" type="text" placeholder="Custom font..." />
-        </div>
+        <label>Font Family <span id="font_count" style="color:var(--sky)"></span></label>
+        <input id="font_search" type="text" placeholder="Search all installed fonts..." oninput="filterFonts()" style="margin-bottom:6px" />
+        <select id="font_select" onchange="pickFont()" size="5" style="height:112px"></select>
+      </div>
+      <div class="field">
+        <label>Theme Preset</label>
+        <select id="theme" onchange="saveConfig(false)">
+          <option value="obsidian">Obsidian Glass (Default)</option>
+          <option value="frost">Translucent Frost (Light)</option>
+          <option value="minimal">Minimal Matte</option>
+          <option value="contrast">High Contrast</option>
+        </select>
       </div>
       <div class="row"><label>Font Size</label><input id="font_size" type="range" min="12" max="72" step="1" /><span class="val" id="v_font_size"></span></div>
       <div class="row"><label>Max Card Width</label><input id="max_card_width" type="range" min="260" max="1400" step="20" /><span class="val" id="v_max_card_width"></span></div>
@@ -67,6 +66,7 @@
       <div class="row"><label>Entrance Speed</label><input id="entrance_ms" type="range" min="0" max="600" step="20" /><span class="val" id="v_entrance_ms"></span></div>
       <div class="row"><label>Card Gutter</label><input id="gutter" type="range" min="6" max="60" step="2" /><span class="val" id="v_gutter"></span></div>
       <label class="check"><input id="pulse_enabled" type="checkbox" /> Expanding sonar attention pulse</label>
+      <label class="check"><input id="exclude_from_capture" type="checkbox" /> Hide overlay from screenshots &amp; screen sharing</label>
       <div class="btns">
         <button class="primary" onclick="saveConfig(true)">Save Defaults</button>
         <button onclick="resetConfig()">Reset Defaults</button>
@@ -93,6 +93,7 @@
       <div class="btns">
         <button class="primary" onclick="showOne()">Show Pointer</button>
         <button class="primary" onclick="demoMultiBubble()">Multi-Bubble Reply</button>
+        <button onclick="demoStatusPill()">Status Pill Demo</button>
         <button onclick="demoUnderline()">Underline Text</button>
         <button onclick="demoStream()">Live LLM Stream</button>
         <button onclick="demoCluster()">4-Cluster Self-Correct</button>
@@ -117,14 +118,49 @@ function syncLabels() {
   $("v_max_card_width").textContent = $("max_card_width").value + " px";
 }
 
-function pickFontPreset() {
-  $("font_family").value = $("font_preset").value;
-  saveConfig(false);
+let allFonts = [];
+let selectedFont = "Segoe UI";
+
+function renderFontList(filter = "") {
+  const q = filter.trim().toLowerCase();
+  const sel = $("font_select");
+  sel.innerHTML = "";
+  const shown = q ? allFonts.filter(f => f.toLowerCase().includes(q)) : allFonts;
+  for (const f of shown) {
+    const opt = document.createElement("option");
+    opt.value = f;
+    opt.textContent = f;
+    opt.style.fontFamily = '"' + f.replace(/"/g, '') + '", sans-serif';
+    if (f.toLowerCase() === selectedFont.toLowerCase()) opt.selected = true;
+    sel.appendChild(opt);
+  }
+  $("font_count").textContent = "(" + shown.length + " / " + allFonts.length + " installed)";
+}
+
+function filterFonts() {
+  renderFontList($("font_search").value);
+}
+
+function pickFont() {
+  const v = $("font_select").value;
+  if (v) {
+    selectedFont = v;
+    saveConfig(false);
+  }
+}
+
+async function loadFonts() {
+  const r = await fetch("/fonts");
+  const j = await r.json();
+  allFonts = j.fonts || ["Segoe UI"];
+  renderFontList($("font_search").value);
 }
 
 function readFormConfig(persist) {
   return {
-    font_family: $("font_family").value.trim() || "Segoe UI",
+    font_family: selectedFont || "Segoe UI",
+    theme: $("theme").value || "obsidian",
+    exclude_from_capture: $("exclude_from_capture").checked,
     stream_cps: Number($("stream_cps").value),
     font_size: Number($("font_size").value),
     card_opacity: Number($("card_opacity").value),
@@ -154,13 +190,11 @@ async function resetConfig() {
 
 function applyConfig(c) {
   if (c.font_family) {
-    $("font_family").value = c.font_family;
-    for (const opt of $("font_preset").options) {
-      if (opt.value.toLowerCase() === c.font_family.toLowerCase()) {
-        $("font_preset").value = opt.value;
-      }
-    }
+    selectedFont = c.font_family;
+    renderFontList($("font_search").value);
   }
+  if (c.theme) $("theme").value = c.theme;
+  $("exclude_from_capture").checked = c.exclude_from_capture !== false;
   for (const k of keys) if (c[k] !== undefined) $(k).value = c[k];
   $("pulse_enabled").checked = !!c.pulse_enabled;
   syncLabels();
@@ -231,18 +265,30 @@ async function demoMultiBubble() {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       thread: "demo-reply",
-      title: "SIDELINE",
       style: "info",
       position: "auto",
       pause_ms: 520,
       messages: [
         "Hey — I placed this reply cleanly in the quietest open spot on your screen.",
-        "Notice there's no arrow when I'm just answering you conversationally.",
+        "Notice there's no arrow or extra header when I'm just answering you conversationally.",
         "Each bubble shares the exact same width and glides in right after you finish reading the one above it."
       ]
     })
   });
-  $("lab_status").textContent = "Streaming paced 3-bubble stack in quiet screen zone...";
+  $("lab_status").textContent = "Streaming clean title-less 3-bubble stack...";
+}
+
+async function demoStatusPill() {
+  const steps = [
+    { state: "listening", mode: "ambient", text: "Sideline, what's that error?", level: 0.72 },
+    { state: "thinking",  mode: "ambient", text: "Reading active terminal...", level: 0.35 },
+    { state: "speaking",  mode: "ambient", text: "Answering on screen...", level: 0.85 },
+    { state: "idle",      mode: "ambient", text: "", level: 0.0 },
+  ];
+  steps.forEach((s, i) => setTimeout(() => {
+    fetch("/status", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(s) });
+  }, i * 1600));
+  $("lab_status").textContent = "Cycling live native status pill (listening -> thinking -> speaking -> idle)...";
 }
 
 async function demoUnderline() {
@@ -265,6 +311,7 @@ async function demoUnderline() {
 
 async function clearAll() {
   await fetch("/annotations", { method:"DELETE" });
+  await fetch("/status", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ state:"idle" }) });
   $("lab_status").textContent = "Cleared.";
 }
 
@@ -272,11 +319,12 @@ async function boot() {
   const r = await fetch("/health");
   const j = await r.json();
   $("health").textContent = "Online · " + j.platform + " " + j.virtual_screen[2] + "×" + j.virtual_screen[3];
+  await loadFonts();
   applyConfig(j.config);
   await loadWindows();
   for (const k of keys) $(k).addEventListener("input", () => saveConfig(false));
-  $("font_family").addEventListener("change", () => saveConfig(false));
   $("pulse_enabled").addEventListener("change", () => saveConfig(false));
+  $("exclude_from_capture").addEventListener("change", () => saveConfig(false));
 }
 boot().catch(e => { $("health").textContent = "Offline: " + e; });
 </script>

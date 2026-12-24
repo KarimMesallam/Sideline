@@ -46,4 +46,17 @@ pub trait Platform: Send + Sync {
     ) -> Option<(f32, f32)> {
         None
     }
+
+    /// Enumerates all installed system font family names, sorted alphabetically.
+    fn list_fonts(&self) -> Vec<String> {
+        vec![
+            "Arial".into(),
+            "Cascadia Code".into(),
+            "Consolas".into(),
+            "Georgia".into(),
+            "Inter".into(),
+            "Segoe UI".into(),
+            "Segoe UI Variable Display".into(),
+        ]
+    }
 }
