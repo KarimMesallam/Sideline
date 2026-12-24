@@ -1,7 +1,7 @@
 //! Platform-agnostic scene state machine, semantic `/point` resolver, reading-speed
 //! streaming reveal, focal placement locking, and global overlap self-correction.
 
-use crate::config::{ConfigPatch, VisualConfig};
+use crate::config::{parse_hotkey, ConfigPatch, VisualConfig};
 use crate::layout::{
     clamp_rect, compute_leader_points, intersect_area, is_target_occluded, resolve_card_overlaps,
     solve_bubble_stack_origin, solve_callout_placement, solve_focal_placement, Placement, Rect,
@@ -159,6 +159,25 @@ impl Default for StatusPill {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct HotkeyStatus {
+    pub shortcut: String,
+    pub registered: bool,
+    pub conflict: bool,
+    pub warning: Option<String>,
+}
+
+impl HotkeyStatus {
+    pub fn pending(shortcut: &str) -> Self {
+        Self {
+            shortcut: shortcut.to_string(),
+            registered: false,
+            conflict: false,
+            warning: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ThreadAnchor {
     pub origin_x: i32,
@@ -175,6 +194,9 @@ pub struct OverlayState {
     pub threads: HashMap<String, ThreadAnchor>,
     pub solved: Vec<SolvedItem>,
     pub status: StatusPill,
+    pub quick_ask_hotkey_status: HotkeyStatus,
+    pub hotkey_dirty: bool,
+    pub hotkey_gen: u64,
     pub self_hwnd: i64,
     next_id: u64,
 }
@@ -182,6 +204,7 @@ pub struct OverlayState {
 impl OverlayState {
     pub fn new(cfg_path: PathBuf) -> Self {
         let cfg = VisualConfig::load_from(&cfg_path);
+        let hk_status = HotkeyStatus::pending(&cfg.quick_ask_hotkey);
         Self {
             cfg,
             cfg_path,
@@ -189,6 +212,9 @@ impl OverlayState {
             threads: HashMap::new(),
             solved: Vec::new(),
             status: StatusPill::default(),
+            quick_ask_hotkey_status: hk_status,
+            hotkey_dirty: false,
+            hotkey_gen: 0,
             self_hwnd: 0,
             next_id: 1,
         }
@@ -221,6 +247,10 @@ impl OverlayState {
     }
 
     pub fn update_config(&mut self, patch: &ConfigPatch) -> Result<VisualConfig, String> {
+        if let Some(ref raw_hk) = patch.quick_ask_hotkey {
+            parse_hotkey(raw_hk)?;
+            self.hotkey_dirty = true;
+        }
         self.cfg.apply_patch(patch);
         if patch.persist.unwrap_or(false) {
             self.cfg
@@ -1335,6 +1365,7 @@ impl OverlayState {
             "count": items.len(),
             "config": self.cfg,
             "status": self.status,
+            "quick_ask_hotkey_status": self.quick_ask_hotkey_status,
             "items": items,
         })
     }

@@ -8,7 +8,7 @@
 
 use crate::audio::AudioService;
 use crate::brain::BrainService;
-use crate::config::VisualConfig;
+use crate::config::{parse_hotkey, VisualConfig};
 use crate::http::{spawn_http_server, ServerDeps};
 use crate::layout::{compute_leader_points, Rect};
 use crate::platform::win::{
@@ -18,7 +18,7 @@ use crate::platform::Platform;
 use crate::render::quick_ask::spawn_quick_ask_bar;
 use crate::sense::memory::SenseMode;
 use crate::sense::SenseService;
-use crate::state::{OverlayState, SolvedItem, StatusPill};
+use crate::state::{HotkeyStatus, OverlayState, SolvedItem, StatusPill};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -55,7 +55,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
@@ -1054,6 +1054,53 @@ fn add_tray_icon(hwnd: HWND) -> NOTIFYICONDATAW {
     nid
 }
 
+fn register_quick_ask_hotkey(hwnd: HWND, shortcut: &str) -> HotkeyStatus {
+    unsafe {
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_QUICK_ASK_ID);
+    }
+    let parsed = match parse_hotkey(shortcut) {
+        Ok(p) => p,
+        Err(e) => {
+            return HotkeyStatus {
+                shortcut: shortcut.to_string(),
+                registered: false,
+                conflict: true,
+                warning: Some(e),
+            };
+        }
+    };
+    let res = unsafe {
+        RegisterHotKey(
+            Some(hwnd),
+            HOTKEY_QUICK_ASK_ID,
+            HOT_KEY_MODIFIERS(parsed.modifiers),
+            parsed.vk,
+        )
+    };
+    match res {
+        Ok(()) => HotkeyStatus {
+            shortcut: parsed.canonical,
+            registered: true,
+            conflict: false,
+            warning: None,
+        },
+        Err(e) => {
+            let msg = format!(
+                "Shortcut '{}' is already in use by another app ({}). Choose a different shortcut in Settings.",
+                parsed.canonical,
+                e.message()
+            );
+            eprintln!("[sideline] hotkey conflict: {msg}");
+            HotkeyStatus {
+                shortcut: parsed.canonical,
+                registered: false,
+                conflict: true,
+                warning: Some(msg),
+            }
+        }
+    }
+}
+
 fn apply_capture_affinity(hwnd: HWND, exclude: bool) {
     let flag = if exclude { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
     unsafe {
@@ -1096,13 +1143,14 @@ pub fn run_windows_overlay(port: u16) -> Result<(), String> {
     .map_err(|e| format!("CreateWindowExW: {e}"))?;
 
     state.lock().unwrap().self_hwnd = hwnd.0 as isize as i64;
-    let (init_fam, init_font, mut last_exclude, init_sense_mode) = {
+    let (init_fam, init_font, mut last_exclude, init_sense_mode, mut last_quick_ask_hk) = {
         let st = state.lock().unwrap();
         (
             st.cfg.font_family.clone(),
             st.cfg.font_size,
             st.cfg.exclude_from_capture,
             SenseMode::from_str_lossy(&st.cfg.sense_mode),
+            st.cfg.quick_ask_hotkey.clone(),
         )
     };
     let sense = SenseService::new(init_sense_mode);
@@ -1112,8 +1160,12 @@ pub fn run_windows_overlay(port: u16) -> Result<(), String> {
     unsafe {
         // Global clear-screen hotkey: Ctrl+Alt+X
         let _ = RegisterHotKey(Some(hwnd), HOTKEY_CLEAR_ID, HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0), 0x58);
-        // Global silent Quick-Ask bar: Ctrl+Shift+Space
-        let _ = RegisterHotKey(Some(hwnd), HOTKEY_QUICK_ASK_ID, HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0), 0x20);
+    }
+    {
+        let hk_st = register_quick_ask_hotkey(hwnd, &last_quick_ask_hk);
+        let mut st = state.lock().unwrap();
+        st.quick_ask_hotkey_status = hk_st;
+        st.hotkey_gen += 1;
     }
     let mut renderer = D2DRenderer::new(vrect, &init_fam, init_font)?;
     let _hooks = WinEventHooks::install(hwnd);
@@ -1247,6 +1299,13 @@ pub fn run_windows_overlay(port: u16) -> Result<(), String> {
                 if st.cfg.exclude_from_capture != last_exclude {
                     last_exclude = st.cfg.exclude_from_capture;
                     apply_capture_affinity(hwnd, last_exclude);
+                }
+                if st.hotkey_dirty || st.cfg.quick_ask_hotkey != last_quick_ask_hk {
+                    st.hotkey_dirty = false;
+                    last_quick_ask_hk = st.cfg.quick_ask_hotkey.clone();
+                    let hk_st = register_quick_ask_hotkey(hwnd, &last_quick_ask_hk);
+                    st.quick_ask_hotkey_status = hk_st;
+                    st.hotkey_gen += 1;
                 }
                 let animating = st.has_active_animations(now);
                 let has_content = !st.annotations.is_empty() || st.status.state != "idle";

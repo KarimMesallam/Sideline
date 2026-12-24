@@ -192,6 +192,26 @@ def main() -> int:
         assert cfg_res["config"]["exclude_from_capture"] is False
         print(f"PASS check0_settings_and_fonts: /settings={len(html)}B installed_fonts={len(fonts)}")
 
+        # Check 0b: Configurable Quick Ask shortcut + real Win32 OS conflict detection!
+        # Register a temporary conflicting hotkey (Ctrl+Alt+Shift+F11) on this test process,
+        # point Sideline at it -> verify conflict=True + warning, then switch to free shortcut -> registered=True!
+        MOD_ALT_CTRL_SHIFT = 0x0001 | 0x0002 | 0x0004
+        VK_F11 = 0x7A
+        conflict_ok = user32.RegisterHotKey(None, 9911, MOD_ALT_CTRL_SHIFT, VK_F11)
+        try:
+            assert conflict_ok, "Test process failed to claim temporary hotkey Ctrl+Alt+Shift+F11"
+            c_res = client.configure(quick_ask_hotkey="Ctrl+Alt+Shift+F11")
+            hk_st = c_res["quick_ask_hotkey_status"]
+            assert hk_st["conflict"] is True and hk_st["registered"] is False and hk_st["warning"], f"Expected conflict warning, got {hk_st}"
+        finally:
+            user32.UnregisterHotKey(None, 9911)
+        ok_res = client.configure(quick_ask_hotkey="Ctrl+Alt+Shift+F11")
+        hk_ok = ok_res["quick_ask_hotkey_status"]
+        assert hk_ok["registered"] is True and hk_ok["conflict"] is False and hk_ok["warning"] is None, f"Expected clean registration once free, got {hk_ok}"
+        # Restore default without persisting so user's saved config.json isn't touched
+        client.configure(quick_ask_hotkey="Ctrl+Shift+Space")
+        print(f"PASS check0b_quick_ask_hotkey_conflict: detected conflict warning & re-registered cleanly")
+
         # Build controlled TargetApp
         win = QWidget(None, Qt.WindowStaysOnTopHint)
         win.setWindowTitle("Sideline Direct2D Target")

@@ -6,6 +6,123 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub const DEFAULT_QUICK_ASK_HOTKEY: &str = "Ctrl+Shift+Space";
+pub const CLEAR_SCREEN_HOTKEY: &str = "Ctrl+Alt+X";
+
+/// Win32 modifier bit flags (matches `MOD_ALT/CONTROL/SHIFT/WIN`).
+pub const HK_MOD_ALT: u32 = 0x0001;
+pub const HK_MOD_CONTROL: u32 = 0x0002;
+pub const HK_MOD_SHIFT: u32 = 0x0004;
+pub const HK_MOD_WIN: u32 = 0x0008;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedHotkey {
+    pub modifiers: u32,
+    pub vk: u32,
+    pub canonical: String,
+}
+
+/// Parses and normalizes a shortcut string like `"Ctrl+Shift+Space"` or `"alt+shift+k"`.
+/// Requires at least one modifier key and rejects collision with Sideline's clear hotkey.
+pub fn parse_hotkey(spec: &str) -> Result<ParsedHotkey, String> {
+    let mut modifiers = 0u32;
+    let mut key_part: Option<(u32, String)> = None;
+
+    for raw_tok in spec.split('+') {
+        let tok = raw_tok.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        match tok.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => modifiers |= HK_MOD_CONTROL,
+            "alt" | "option" => modifiers |= HK_MOD_ALT,
+            "shift" => modifiers |= HK_MOD_SHIFT,
+            "win" | "super" | "meta" | "cmd" => modifiers |= HK_MOD_WIN,
+            other => {
+                if key_part.is_some() {
+                    return Err(format!("shortcut has multiple main keys: '{spec}'"));
+                }
+                let parsed = parse_main_vk(other)
+                    .ok_or_else(|| format!("unsupported key '{tok}' in shortcut '{spec}'"))?;
+                key_part = Some(parsed);
+            }
+        }
+    }
+
+    if modifiers == 0 {
+        return Err("shortcut must include at least one modifier (Ctrl, Alt, Shift, or Win)".into());
+    }
+    let (vk, key_label) = key_part.ok_or_else(|| "shortcut is missing a main key".to_string())?;
+
+    let mut parts: Vec<&str> = Vec::new();
+    if (modifiers & HK_MOD_CONTROL) != 0 {
+        parts.push("Ctrl");
+    }
+    if (modifiers & HK_MOD_ALT) != 0 {
+        parts.push("Alt");
+    }
+    if (modifiers & HK_MOD_SHIFT) != 0 {
+        parts.push("Shift");
+    }
+    if (modifiers & HK_MOD_WIN) != 0 {
+        parts.push("Win");
+    }
+    parts.push(&key_label);
+    let canonical = parts.join("+");
+
+    if canonical.eq_ignore_ascii_case(CLEAR_SCREEN_HOTKEY) {
+        return Err(format!("'{canonical}' is reserved for Sideline Clear Screen"));
+    }
+
+    Ok(ParsedHotkey {
+        modifiers,
+        vk,
+        canonical,
+    })
+}
+
+fn parse_main_vk(lower: &str) -> Option<(u32, String)> {
+    if lower.len() == 1 {
+        let b = lower.as_bytes()[0];
+        if b.is_ascii_lowercase() {
+            let up = b.to_ascii_uppercase();
+            return Some((up as u32, (up as char).to_string()));
+        }
+        if b.is_ascii_digit() {
+            return Some((b as u32, (b as char).to_string()));
+        }
+        return match b as char {
+            '/' => Some((0xBF, "/".into())),
+            '.' => Some((0xBE, ".".into())),
+            ',' => Some((0xBC, ",".into())),
+            ';' => Some((0xBA, ";".into())),
+            '\'' => Some((0xDE, "'".into())),
+            '[' => Some((0xDB, "[".into())),
+            ']' => Some((0xDD, "]".into())),
+            '-' => Some((0xBD, "-".into())),
+            '=' => Some((0xBB, "=".into())),
+            '`' => Some((0xC0, "`".into())),
+            _ => None,
+        };
+    }
+    match lower {
+        "space" | "spacebar" => Some((0x20, "Space".into())),
+        "enter" | "return" => Some((0x0D, "Enter".into())),
+        "tab" => Some((0x09, "Tab".into())),
+        "esc" | "escape" => Some((0x1B, "Esc".into())),
+        "backspace" | "back" => Some((0x08, "Backspace".into())),
+        _ if lower.starts_with('f') => {
+            let n: u32 = lower[1..].parse().ok()?;
+            if (1..=12).contains(&n) {
+                Some((0x6F + n, format!("F{n}")))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VisualConfig {
@@ -14,6 +131,7 @@ pub struct VisualConfig {
     pub theme: String,
     pub exclude_from_capture: bool,
     pub sense_mode: String,
+    pub quick_ask_hotkey: String,
     pub card_opacity: u8,
     pub curve_strength: f32,
     pub entrance_ms: u32,
@@ -32,6 +150,7 @@ impl Default for VisualConfig {
             theme: "obsidian".into(),
             exclude_from_capture: true,
             sense_mode: "always_on".into(),
+            quick_ask_hotkey: DEFAULT_QUICK_ASK_HOTKEY.into(),
             card_opacity: 238,
             curve_strength: 0.16,
             entrance_ms: 240,
@@ -51,6 +170,7 @@ pub struct ConfigPatch {
     pub theme: Option<String>,
     pub exclude_from_capture: Option<bool>,
     pub sense_mode: Option<String>,
+    pub quick_ask_hotkey: Option<String>,
     pub card_opacity: Option<u8>,
     pub curve_strength: Option<f32>,
     pub entrance_ms: Option<u32>,
@@ -72,6 +192,10 @@ impl VisualConfig {
         self.sense_mode = match self.sense_mode.trim().to_ascii_lowercase().as_str() {
             "on_demand" | "ondemand" | "off" => "on_demand".into(),
             _ => "always_on".into(),
+        };
+        self.quick_ask_hotkey = match parse_hotkey(&self.quick_ask_hotkey) {
+            Ok(p) => p.canonical,
+            Err(_) => DEFAULT_QUICK_ASK_HOTKEY.into(),
         };
         self.font_size = self.font_size.clamp(12.0, 72.0);
         self.card_opacity = self.card_opacity.clamp(110, 255);
@@ -98,6 +222,9 @@ impl VisualConfig {
         }
         if let Some(ref v) = patch.sense_mode {
             self.sense_mode = v.clone();
+        }
+        if let Some(ref v) = patch.quick_ask_hotkey {
+            self.quick_ask_hotkey = v.clone();
         }
         if let Some(v) = patch.card_opacity {
             self.card_opacity = v;
@@ -200,6 +327,35 @@ mod tests {
         let path = dir.join("config.json");
         fs::write(&path, "{not valid json").unwrap();
         assert_eq!(VisualConfig::load_from(&path), VisualConfig::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hotkey_parser_normalizes_valid_and_rejects_invalid_or_reserved() {
+        let p = parse_hotkey("shift + ctrl + space").unwrap();
+        assert_eq!(p.canonical, "Ctrl+Shift+Space");
+        assert_eq!(p.modifiers, HK_MOD_CONTROL | HK_MOD_SHIFT);
+        assert_eq!(p.vk, 0x20);
+
+        let p2 = parse_hotkey("alt+shift+k").unwrap();
+        assert_eq!(p2.canonical, "Alt+Shift+K");
+        assert_eq!(p2.modifiers, HK_MOD_ALT | HK_MOD_SHIFT);
+        assert_eq!(p2.vk, b'K' as u32);
+
+        let p3 = parse_hotkey("ctrl+f9").unwrap();
+        assert_eq!(p3.canonical, "Ctrl+F9");
+        assert_eq!(p3.vk, 0x78);
+
+        assert!(parse_hotkey("Space").is_err());
+        assert!(parse_hotkey("Ctrl+Alt+X").is_err());
+        assert!(parse_hotkey("Ctrl+NopeKey").is_err());
+
+        // Missing quick_ask_hotkey in old config.json preserves default Ctrl+Shift+Space
+        let dir = std::env::temp_dir().join(format!("so-cfg-hk-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("config.json");
+        fs::write(&path, r#"{"font_size": 24.0}"#).unwrap();
+        assert_eq!(VisualConfig::load_from(&path).quick_ask_hotkey, "Ctrl+Shift+Space");
         let _ = fs::remove_dir_all(&dir);
     }
 }

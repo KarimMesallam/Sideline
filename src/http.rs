@@ -163,6 +163,7 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
                     "virtual_screen": plat.virtual_screen_rect().to_arr(),
                     "annotations": st.annotations.len(),
                     "config": st.cfg,
+                    "quick_ask_hotkey_status": st.quick_ask_hotkey_status,
                     "sense": sm,
                 }),
             )
@@ -302,25 +303,45 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
         ("POST", "/config") => match serde_json::from_slice::<ConfigPatch>(body) {
             Ok(patch) => {
                 let mut st = state.lock().unwrap();
+                let before_gen = st.hotkey_gen;
+                let want_hk = patch.quick_ask_hotkey.is_some();
                 match st.update_config(&patch) {
                     Ok(cfg) => {
                         drop(st);
                         on_dirty();
-                        (200, json!({ "ok": true, "config": cfg }))
+                        if want_hk {
+                            for _ in 0..25 {
+                                if state.lock().unwrap().hotkey_gen > before_gen {
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(10));
+                            }
+                        }
+                        let hk_status = state.lock().unwrap().quick_ask_hotkey_status.clone();
+                        (200, json!({ "ok": true, "config": cfg, "quick_ask_hotkey_status": hk_status }))
                     }
-                    Err(e) => (500, json!({ "error": e })),
+                    Err(e) => (400, json!({ "error": e })),
                 }
             }
             Err(e) => (400, json!({ "error": format!("invalid json: {e}") })),
         },
         ("POST", "/config/reset") => {
             let mut st = state.lock().unwrap();
+            let before_gen = st.hotkey_gen;
             st.cfg = crate::config::VisualConfig::default();
+            st.hotkey_dirty = true;
             let _ = st.cfg.save_to(&st.cfg_path);
             let cfg = st.cfg.clone();
             drop(st);
             on_dirty();
-            (200, json!({ "ok": true, "config": cfg }))
+            for _ in 0..25 {
+                if state.lock().unwrap().hotkey_gen > before_gen {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let hk_status = state.lock().unwrap().quick_ask_hotkey_status.clone();
+            (200, json!({ "ok": true, "config": cfg, "quick_ask_hotkey_status": hk_status }))
         }
         ("DELETE", "/annotations") => {
             let v = state.lock().unwrap().clear();

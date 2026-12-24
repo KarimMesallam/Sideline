@@ -170,11 +170,26 @@
       <div class="status" id="brain_status"></div>
       <hr style="border:0;border-top:1px solid var(--border);margin:14px 0" />
       <div class="field">
-        <label>Quick Ask Sideline (or press Ctrl+Shift+Space anywhere!)</label>
+        <label id="ask_label">Quick Ask Sideline (or press Ctrl+Shift+Space anywhere!)</label>
         <div style="display:flex;gap:6px">
           <input id="ask_input" type="text" placeholder="What's on my screen right now?" onkeydown="if(event.key==='Enter')askNow()" />
           <button class="primary" onclick="askNow()">Ask</button>
         </div>
+      </div>
+      <div class="field">
+        <label>Quick Ask Global Shortcut</label>
+        <div style="display:flex;gap:6px;align-items:center">
+          <input id="quick_ask_hotkey" type="text" placeholder="e.g. Alt+Shift+Space" onkeydown="onHotkeyInput(event)" />
+          <button id="btn_rec_hk" onclick="toggleRecordHotkey()">Record</button>
+          <button class="primary" onclick="applyQuickAskHotkey(true)">Apply &amp; Save</button>
+        </div>
+        <div class="btns" style="margin-top:6px">
+          <button onclick="pickQuickAskPreset('Ctrl+Shift+Space')">Ctrl+Shift+Space</button>
+          <button onclick="pickQuickAskPreset('Alt+Shift+Space')">Alt+Shift+Space</button>
+          <button onclick="pickQuickAskPreset('Ctrl+Alt+Space')">Ctrl+Alt+Space</button>
+          <button onclick="pickQuickAskPreset('Ctrl+Shift+K')">Ctrl+Shift+K</button>
+        </div>
+        <div id="hotkey_banner" style="display:none;margin-top:8px;padding:9px 11px;border-radius:8px;font-size:12px;line-height:1.4"></div>
       </div>
     </section>
   </div>
@@ -249,10 +264,84 @@ function readFormConfig(persist) {
   };
 }
 
+function renderHotkeyStatus(st) {
+  const b = $("hotkey_banner");
+  if (!st || !st.shortcut) { b.style.display = "none"; return; }
+  $("quick_ask_hotkey").value = st.shortcut;
+  $("ask_label").textContent = "Quick Ask Sideline (or press " + st.shortcut + " anywhere!)";
+  b.style.display = "block";
+  if (st.conflict) {
+    b.style.background = "rgba(248,113,113,.14)";
+    b.style.border = "1px solid var(--danger)";
+    b.style.color = "#fecaca";
+    b.textContent = "Warning: " + (st.warning || ("Shortcut '" + st.shortcut + "' is already in use by another app."));
+  } else if (st.registered) {
+    b.style.background = "rgba(52,211,153,.12)";
+    b.style.border = "1px solid rgba(52,211,153,.45)";
+    b.style.color = "#a7f3d0";
+    b.textContent = "Active global shortcut: " + st.shortcut;
+  } else {
+    b.style.background = "rgba(251,191,36,.12)";
+    b.style.border = "1px solid rgba(251,191,36,.45)";
+    b.style.color = "#fde68a";
+    b.textContent = "Configured shortcut: " + st.shortcut;
+  }
+}
+
+let recordingHotkey = false;
+function toggleRecordHotkey() {
+  recordingHotkey = !recordingHotkey;
+  $("btn_rec_hk").textContent = recordingHotkey ? "Press keys..." : "Record";
+  if (recordingHotkey) $("quick_ask_hotkey").focus();
+}
+
+function onHotkeyInput(ev) {
+  if (!recordingHotkey) {
+    if (ev.key === "Enter") applyQuickAskHotkey(true);
+    return;
+  }
+  ev.preventDefault();
+  if (["Control","Shift","Alt","Meta"].includes(ev.key)) return;
+  const parts = [];
+  if (ev.ctrlKey) parts.push("Ctrl");
+  if (ev.altKey) parts.push("Alt");
+  if (ev.shiftKey) parts.push("Shift");
+  if (ev.metaKey) parts.push("Win");
+  let k = ev.key === " " ? "Space" : (ev.key.length === 1 ? ev.key.toUpperCase() : ev.key);
+  if (k === "Escape") { toggleRecordHotkey(); return; }
+  parts.push(k);
+  $("quick_ask_hotkey").value = parts.join("+");
+  recordingHotkey = false;
+  $("btn_rec_hk").textContent = "Record";
+  applyQuickAskHotkey(true);
+}
+
+async function pickQuickAskPreset(spec) {
+  $("quick_ask_hotkey").value = spec;
+  await applyQuickAskHotkey(true);
+}
+
+async function applyQuickAskHotkey(persist) {
+  const spec = $("quick_ask_hotkey").value.trim();
+  if (!spec) return;
+  const r = await fetch("/config", {
+    method:"POST", headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({ quick_ask_hotkey: spec, persist: !!persist })
+  });
+  const j = await r.json();
+  if (!r.ok) {
+    renderHotkeyStatus({ shortcut: spec, registered: false, conflict: true, warning: j.error || "Invalid shortcut" });
+    return;
+  }
+  if (j.quick_ask_hotkey_status) renderHotkeyStatus(j.quick_ask_hotkey_status);
+  $("cfg_status").textContent = persist ? "Saved Quick Ask shortcut." : "Applied shortcut.";
+}
+
 async function saveConfig(persist) {
   syncLabels();
   const r = await fetch("/config", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(readFormConfig(persist)) });
   const j = await r.json();
+  if (j.quick_ask_hotkey_status) renderHotkeyStatus(j.quick_ask_hotkey_status);
   $("cfg_status").textContent = persist ? "Saved defaults to config.json." : "Applied live.";
   return j;
 }
@@ -261,6 +350,7 @@ async function resetConfig() {
   const r = await fetch("/config/reset", { method:"POST" });
   const j = await r.json();
   applyConfig(j.config);
+  if (j.quick_ask_hotkey_status) renderHotkeyStatus(j.quick_ask_hotkey_status);
   $("cfg_status").textContent = "Reset to factory defaults.";
 }
 
@@ -528,6 +618,7 @@ async function boot() {
   $("health").textContent = "Online · " + j.platform + " " + j.virtual_screen[2] + "×" + j.virtual_screen[3];
   await loadFonts();
   applyConfig(j.config);
+  if (j.quick_ask_hotkey_status) renderHotkeyStatus(j.quick_ask_hotkey_status);
   await Promise.all([loadWindows(), refreshSense(), loadBrainAndModes(), loadAudio()]);
   setInterval(() => refreshSense().catch(() => {}), 3000);
   for (const k of keys) $(k).addEventListener("input", () => saveConfig(false));
