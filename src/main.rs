@@ -2,6 +2,7 @@
 //! zero-dep MCP server, CLI, and embedded `/settings` lab.
 
 mod audio;
+mod brain;
 mod config;
 mod http;
 mod layout;
@@ -37,6 +38,8 @@ fn main() {
         "fonts" => print_json(LoopbackClient::new(port).request("GET", "/fonts", None)),
         "sense" => cmd_sense(port, &args[1..]),
         "context" => print_json(LoopbackClient::new(port).request("GET", "/context/recent", None)),
+        "ask" => cmd_ask(port, &args[1..]),
+        "modes" => print_json(LoopbackClient::new(port).request("GET", "/modes", None)),
         "windows" => print_json(LoopbackClient::new(port).request("GET", "/windows", None)),
         "scene" => print_json(LoopbackClient::new(port).request("GET", "/debug/scene", None)),
         "health" => print_json(LoopbackClient::new(port).request("GET", "/health", None)),
@@ -161,6 +164,21 @@ fn cmd_point(port: u16, args: &[String]) -> Result<(), String> {
     print_json(LoopbackClient::new(port).request("POST", "/point", Some(&obj)))
 }
 
+fn cmd_ask(port: u16, args: &[String]) -> Result<(), String> {
+    let query = parse_flag(args, "--query")
+        .map(String::from)
+        .unwrap_or_else(|| args.join(" "));
+    if query.trim().is_empty() {
+        return Err("usage: sideline ask --query \"what is on my screen?\"".into());
+    }
+    let attach = !args.iter().any(|a| a == "--no-screen");
+    print_json(LoopbackClient::new(port).request(
+        "POST",
+        "/ask",
+        Some(&json!({ "query": query, "attach_screen": attach })),
+    ))
+}
+
 fn cmd_sense(port: u16, args: &[String]) -> Result<(), String> {
     if args.iter().any(|a| a == "--wipe") {
         let secs = parse_flag(args, "--last-seconds").and_then(|s| s.parse::<u64>().ok());
@@ -264,21 +282,32 @@ fn cmd_serve(port: u16, args: &[String]) -> Result<(), String> {
     let sense_svc = sense::SenseService::new(init_mode);
     let audio_svc = audio::AudioService::new();
     let plat: Arc<dyn platform::Platform> = Arc::new(platform::mac::StubPlatform);
+    let on_dirty: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    let brain_svc = brain::BrainService::new(
+        Arc::clone(&state),
+        Arc::clone(&plat),
+        Arc::clone(&sense_svc),
+        Arc::clone(&audio_svc),
+        Arc::clone(&on_dirty),
+    );
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let tx_shut = Arc::new(Mutex::new(Some(tx)));
     let addr = http::spawn_http_server(
         "127.0.0.1",
         port,
-        Arc::clone(&state),
-        Arc::clone(&plat),
-        Arc::clone(&sense_svc),
-        Arc::clone(&audio_svc),
-        Arc::new(|| {}),
-        Arc::new(move || {
-            if let Some(t) = tx_shut.lock().unwrap().take() {
-                let _ = t.send(());
-            }
-        }),
+        http::ServerDeps {
+            state: Arc::clone(&state),
+            plat: Arc::clone(&plat),
+            sense: Arc::clone(&sense_svc),
+            audio: Arc::clone(&audio_svc),
+            brain: Arc::clone(&brain_svc),
+            on_dirty,
+            on_shutdown: Arc::new(move || {
+                if let Some(t) = tx_shut.lock().unwrap().take() {
+                    let _ = t.send(());
+                }
+            }),
+        },
     )
     .map_err(|e| e.to_string())?;
     println!("[sideline] headless stub listening on http://{addr} (settings: http://{addr}/settings)");

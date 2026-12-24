@@ -94,7 +94,7 @@ class SidelineClient:
         self.base = base.rstrip("/")
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-    def req(self, method: str, path: str, body: dict | None = None) -> dict:
+    def req(self, method: str, path: str, body: dict | None = None, timeout: int = 6) -> dict:
         data = json.dumps(body).encode("utf-8") if body is not None else None
         r = urllib.request.Request(
             self.base + path,
@@ -102,7 +102,7 @@ class SidelineClient:
             headers={"Content-Type": "application/json"} if data is not None else {},
             method=method,
         )
-        return json.loads(self.opener.open(r, timeout=4).read().decode("utf-8"))
+        return json.loads(self.opener.open(r, timeout=timeout).read().decode("utf-8"))
 
     def health(self) -> dict:
         return self.req("GET", "/health")
@@ -402,9 +402,37 @@ def main() -> int:
         assert w_res["sense"]["keyframes"] == 0 and w_res["sense"]["ram_bytes"] == 0
         print(f"PASS check11_dxgi_sense_and_wipe: frame={frame_res['width']}x{frame_res['height']} ({frame_res['bytes']}B JPEG), timeline_len={len(ctx_res['timeline_text'])}, wipe=0B")
 
+        # Check 12: Phase 2 Audio Wake-Word & Dual-Speaker Transcript + Phase 3 Modes + Auto-Discovery + Live Glimmer 512K Vision Q&A!
+        tu = client.req("POST", "/audio/test_utterance", {"speaker": "Speaker", "text": "Can we ship Sideline today?"})
+        assert tu["audio"]["transcript_count"] >= 1
+        # Switch to Meeting Copilot and verify hard invariants (visual_only + exclude_from_capture + loopback_enabled)
+        m_meet = client.req("POST", "/modes/active", {"id": "meeting"})
+        assert m_meet["active_mode"]["id"] == "meeting"
+        assert client.req("GET", "/audio/status")["audio"]["loopback_enabled"] is True
+        assert client.health()["config"]["exclude_from_capture"] is True
+        # Switch back to ambient + disable exclude_from_capture so final screenshot shows Glimmer's live answer!
+        client.req("POST", "/modes/active", {"id": "ambient"})
+        client.configure(exclude_from_capture=False)
+        disc = client.req("GET", "/brain/discover")
+        providers = disc.get("providers", [])
+        assert len(providers) >= 1, f"Expected local Strata/Glimmer auto-discovered, got {disc}"
+        ask_t0 = time.perf_counter()
+        ask_res = client.req(
+            "POST",
+            "/ask",
+            {"query": "In one short friendly sentence, confirm you can see my desktop screen right now.", "attach_screen": True},
+            timeout=45,
+        )
+        ask_ms = (time.perf_counter() - ask_t0) * 1000.0
+        assert ask_res.get("ok") is True and ask_res.get("attached_screen") is True, f"Live ask failed: {ask_res}"
+        assert len(ask_res["reply"].get("bubbles", [])) >= 1
+        _pump(app, 700)
+        _capture(out_dir / "sideline_live_ask.png")
+        print(f"PASS check12_brain_modes_and_live_ask: provider={providers[0]['name']} ({providers[0]['models'][0]}) latency={ask_ms:.0f}ms bubbles={len(ask_res['reply']['bubbles'])}")
+
         tl = subprocess.check_output(["tasklist", "/FI", f"PID eq {daemon.pid}", "/FO", "CSV", "/NH"], text=True).strip()
         print(f"METRICS daemon_ram: {tl}")
-        print("\nALL SIDELINE PHASE-0 + PHASE-1 LIVE WINDOWS TESTS PASSED")
+        print("\nALL SIDELINE PHASE 0 + 1 + 2 + 3 LIVE WINDOWS TESTS PASSED")
         return 0
     finally:
         try:

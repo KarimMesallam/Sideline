@@ -2,6 +2,8 @@
 //! Handles REST endpoints + embedded `/settings` interactive web UI.
 
 use crate::audio::{AudioConfigPatch, AudioService};
+use crate::brain::modes::ModeProfile;
+use crate::brain::{AskRequest, BrainConfigPatch, BrainService};
 use crate::config::ConfigPatch;
 use crate::mcp::DaemonTransport;
 use crate::platform::Platform;
@@ -13,6 +15,17 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
 const SETTINGS_HTML: &str = include_str!("settings.html");
+
+#[derive(Clone)]
+pub struct ServerDeps {
+    pub state: Arc<Mutex<OverlayState>>,
+    pub plat: Arc<dyn Platform>,
+    pub sense: Arc<SenseService>,
+    pub audio: Arc<AudioService>,
+    pub brain: Arc<BrainService>,
+    pub on_dirty: Arc<dyn Fn() + Send + Sync>,
+    pub on_shutdown: Arc<dyn Fn() + Send + Sync>,
+}
 
 pub struct LoopbackClient {
     pub host: String,
@@ -68,45 +81,21 @@ impl DaemonTransport for LoopbackClient {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn spawn_http_server(
-    host: &str,
-    port: u16,
-    state: Arc<Mutex<OverlayState>>,
-    plat: Arc<dyn Platform>,
-    sense: Arc<SenseService>,
-    audio: Arc<AudioService>,
-    on_dirty: Arc<dyn Fn() + Send + Sync>,
-    on_shutdown: Arc<dyn Fn() + Send + Sync>,
-) -> std::io::Result<std::net::SocketAddr> {
+pub fn spawn_http_server(host: &str, port: u16, deps: ServerDeps) -> std::io::Result<std::net::SocketAddr> {
     let listener = TcpListener::bind((host, port))?;
     let addr = listener.local_addr()?;
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let st = Arc::clone(&state);
-            let pl = Arc::clone(&plat);
-            let sn = Arc::clone(&sense);
-            let au = Arc::clone(&audio);
-            let dirty = Arc::clone(&on_dirty);
-            let shut = Arc::clone(&on_shutdown);
+            let d = deps.clone();
             std::thread::spawn(move || {
-                let _ = handle_conn(stream, st, pl, sn, au, dirty, shut);
+                let _ = handle_conn(stream, d);
             });
         }
     });
     Ok(addr)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn handle_conn(
-    mut stream: TcpStream,
-    state: Arc<Mutex<OverlayState>>,
-    plat: Arc<dyn Platform>,
-    sense: Arc<SenseService>,
-    audio: Arc<AudioService>,
-    on_dirty: Arc<dyn Fn() + Send + Sync>,
-    on_shutdown: Arc<dyn Fn() + Send + Sync>,
-) -> std::io::Result<()> {
+fn handle_conn(mut stream: TcpStream, deps: ServerDeps) -> std::io::Result<()> {
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut req_line = String::new();
@@ -148,24 +137,19 @@ fn handle_conn(
         return write_resp(&mut stream, 200, "text/html; charset=utf-8", SETTINGS_HTML.as_bytes());
     }
 
-    let (status, val) = route_api(method, path, query, &body, &state, plat.as_ref(), &sense, &audio, &on_dirty, &on_shutdown);
+    let (status, val) = route_api(method, path, query, &body, &deps);
     let out = serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec());
     write_resp(&mut stream, status, "application/json", &out)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn route_api(
-    method: &str,
-    path: &str,
-    query: &str,
-    body: &[u8],
-    state: &Arc<Mutex<OverlayState>>,
-    plat: &dyn Platform,
-    sense: &Arc<SenseService>,
-    audio: &Arc<AudioService>,
-    on_dirty: &Arc<dyn Fn() + Send + Sync>,
-    on_shutdown: &Arc<dyn Fn() + Send + Sync>,
-) -> (u16, Value) {
+fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDeps) -> (u16, Value) {
+    let state = &deps.state;
+    let plat = deps.plat.as_ref();
+    let sense = &deps.sense;
+    let audio = &deps.audio;
+    let brain = &deps.brain;
+    let on_dirty = &deps.on_dirty;
+    let on_shutdown = &deps.on_shutdown;
     match (method, path) {
         ("GET", "/health") => {
             let st = state.lock().unwrap();
@@ -227,6 +211,38 @@ fn route_api(
             let matched = audio.handle_transcribed_text(speaker, text);
             (200, json!({ "ok": true, "matched_query": matched, "audio": audio.status() }))
         }
+        ("GET", "/brain/status") | ("GET", "/modes") => (200, brain.status_json()),
+        ("GET", "/brain/discover") => (200, brain.discover_json()),
+        ("POST", "/brain/config") => match serde_json::from_slice::<BrainConfigPatch>(body) {
+            Ok(patch) => (200, brain.update_config(patch)),
+            Err(e) => (400, json!({ "error": format!("invalid json: {e}") })),
+        },
+        ("POST", "/brain/reset") => (200, brain.reset_history()),
+        ("POST", "/ask") => match serde_json::from_slice::<AskRequest>(body) {
+            Ok(req) => match brain.ask(req) {
+                Ok(v) => (200, v),
+                Err(e) => (502, json!({ "ok": false, "error": e })),
+            },
+            Err(e) => (400, json!({ "error": format!("invalid json: {e}") })),
+        },
+        ("POST", "/modes/active") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+            if let Some(auto) = v.get("auto_switch").and_then(Value::as_bool) {
+                let _ = brain.set_auto_switch(auto);
+            }
+            if let Some(id) = v.get("id").and_then(Value::as_str) {
+                match brain.apply_mode(id) {
+                    Ok(res) => (200, res),
+                    Err(e) => (400, json!({ "error": e })),
+                }
+            } else {
+                (200, brain.status_json())
+            }
+        }
+        ("POST", "/modes") => match serde_json::from_slice::<ModeProfile>(body) {
+            Ok(p) => (200, brain.upsert_mode(p)),
+            Err(e) => (400, json!({ "error": format!("invalid json: {e}") })),
+        },
         ("GET", "/context/recent") => (200, sense.recent_context_json(6000)),
         ("GET", "/context/frame") => {
             let fresh = query.contains("fresh=1") || query.contains("fresh=true");

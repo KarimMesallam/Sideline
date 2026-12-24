@@ -122,6 +122,62 @@
       </div>
     </section>
   </div>
+
+  <div class="grid">
+    <section>
+      <h2>Mode Profiles &amp; Voice (Auto-Switchable)</h2>
+      <div class="field">
+        <label>Active Companion Mode</label>
+        <select id="active_mode" onchange="switchMode()"></select>
+        <div id="mode_desc" style="font-size:12px;color:var(--muted);margin-top:5px"></div>
+      </div>
+      <label class="check"><input id="auto_switch" type="checkbox" onchange="toggleAutoSwitch()" /> Auto-switch mode by active app (e.g. Zoom/Meet &rarr; Meeting Copilot)</label>
+      <hr style="border:0;border-top:1px solid var(--border);margin:14px 0" />
+      <div class="field" style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+        <div><label>Wake Word</label><input id="wake_word" type="text" value="sideline" /></div>
+        <div>
+          <label>Voice Output (TTS)</label>
+          <select id="tts_mode">
+            <option value="visual_only">Visual Only (Silent)</option>
+            <option value="native">Windows Native Speech</option>
+            <option value="http">Kokoro / OpenAI HTTP TTS</option>
+          </select>
+        </div>
+      </div>
+      <div class="field"><label>STT Endpoint (OpenAI-compatible / Phonon-2)</label><input id="stt_url" type="text" /></div>
+      <label class="check"><input id="audio_enabled" type="checkbox" /> Enable Live Microphone Listening (Wake Word &amp; Follow-up)</label>
+      <label class="check"><input id="loopback_enabled" type="checkbox" /> Capture System Loopback Audio (Meeting / Lecture Transcript)</label>
+      <div class="btns">
+        <button class="primary" onclick="saveAudio()">Apply Voice Settings</button>
+        <button onclick="fetch('/audio/barge_in',{method:'POST'})">Stop Speaking (Barge-In)</button>
+      </div>
+      <div class="status" id="audio_status"></div>
+    </section>
+
+    <section>
+      <h2>Brain &amp; Live Ask (Local Auto-Detect or BYOK)</h2>
+      <div class="field"><label>LLM Base URL (Strata / Ollama / OpenRouter / OpenAI)</label><input id="brain_url" type="text" /></div>
+      <div class="field" style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+        <div><label>Model ID</label><input id="brain_model" type="text" /></div>
+        <div><label>API Key (optional for local)</label><input id="brain_key" type="text" placeholder="Leave blank for local" /></div>
+      </div>
+      <label class="check"><input id="brain_vision" type="checkbox" checked /> Attach clean DXGI screenshot (vision-capable models)</label>
+      <div class="btns">
+        <button onclick="discoverBrain()">Auto-Detect Local Brain</button>
+        <button class="primary" onclick="saveBrain()">Save Brain</button>
+        <button onclick="fetch('/brain/reset',{method:'POST'}).then(()=>$('brain_status').textContent='Conversation reset.')">Reset Chat</button>
+      </div>
+      <div class="status" id="brain_status"></div>
+      <hr style="border:0;border-top:1px solid var(--border);margin:14px 0" />
+      <div class="field">
+        <label>Quick Ask Sideline (or press Ctrl+Shift+Space anywhere!)</label>
+        <div style="display:flex;gap:6px">
+          <input id="ask_input" type="text" placeholder="What's on my screen right now?" onkeydown="if(event.key==='Enter')askNow()" />
+          <button class="primary" onclick="askNow()">Ask</button>
+        </div>
+      </div>
+    </section>
+  </div>
 </div>
 
 <script>
@@ -364,14 +420,115 @@ async function wipeSense(lastSeconds) {
   $("lab_status").textContent = lastSeconds ? "Wiped last 5 minutes from RAM." : "Wiped all episodic memory from RAM.";
 }
 
+let allModes = [];
+
+async function loadBrainAndModes() {
+  const r = await fetch("/brain/status");
+  const j = await r.json();
+  allModes = j.modes || [];
+  const sel = $("active_mode");
+  sel.innerHTML = "";
+  for (const m of allModes) {
+    const opt = document.createElement("option");
+    opt.value = m.id;
+    opt.textContent = m.name;
+    if (j.active_mode && m.id === j.active_mode.id) opt.selected = true;
+    sel.appendChild(opt);
+  }
+  if (j.active_mode) $("mode_desc").textContent = j.active_mode.description;
+  $("auto_switch").checked = !!j.auto_switch;
+  if (j.config) {
+    $("brain_url").value = j.config.base_url || "";
+    $("brain_model").value = j.config.model || "";
+    $("brain_key").value = j.config.api_key || "";
+    $("brain_vision").checked = j.config.include_screen_image !== false;
+  }
+}
+
+async function switchMode() {
+  const id = $("active_mode").value;
+  const r = await fetch("/modes/active", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ id }) });
+  const j = await r.json();
+  if (j.active_mode) $("mode_desc").textContent = j.active_mode.description;
+  await Promise.all([refreshSense(), loadAudio()]);
+}
+
+async function toggleAutoSwitch() {
+  await fetch("/modes/active", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ auto_switch: $("auto_switch").checked }) });
+}
+
+async function loadAudio() {
+  const r = await fetch("/audio/status");
+  const j = await r.json();
+  const a = j.audio || {};
+  $("audio_enabled").checked = !!a.enabled;
+  $("loopback_enabled").checked = !!a.loopback_enabled;
+  $("wake_word").value = a.wake_word || "sideline";
+  $("stt_url").value = a.stt_url || "";
+  $("tts_mode").value = a.tts_mode || "visual_only";
+  $("audio_status").textContent = (a.mic_active ? "Mic active" : "Mic idle") + (a.loopback_active ? " · Loopback active" : "") + (a.last_error ? " · " + a.last_error : "");
+}
+
+async function saveAudio() {
+  await fetch("/audio/config", {
+    method:"POST", headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({
+      enabled: $("audio_enabled").checked,
+      loopback_enabled: $("loopback_enabled").checked,
+      wake_word: $("wake_word").value,
+      stt_url: $("stt_url").value,
+      tts_mode: $("tts_mode").value,
+    })
+  });
+  await loadAudio();
+}
+
+async function discoverBrain() {
+  $("brain_status").textContent = "Scanning local ports (Strata, Ollama, LM Studio, llama.cpp)...";
+  const r = await fetch("/brain/discover");
+  const j = await r.json();
+  const list = j.providers || [];
+  if (!list.length) {
+    $("brain_status").textContent = "No local LLM found — paste an OpenRouter/OpenAI/Gemini key above.";
+    return;
+  }
+  const first = list[0];
+  $("brain_url").value = first.base_url;
+  $("brain_model").value = first.models[0] || "";
+  await saveBrain();
+  $("brain_status").textContent = "Detected " + first.name + ": " + first.models[0];
+}
+
+async function saveBrain() {
+  await fetch("/brain/config", {
+    method:"POST", headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({
+      base_url: $("brain_url").value,
+      model: $("brain_model").value,
+      api_key: $("brain_key").value,
+      include_screen_image: $("brain_vision").checked,
+      persist: true,
+    })
+  });
+  $("brain_status").textContent = "Brain saved.";
+}
+
+async function askNow() {
+  const q = $("ask_input").value.trim();
+  if (!q) return;
+  $("brain_status").textContent = "Thinking & capturing screen...";
+  const r = await fetch("/ask", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ query: q, attach_screen: true }) });
+  const j = await r.json();
+  $("brain_status").textContent = j.ok ? ("Answered on screen (" + (j.reply?.bubbles?.length || 0) + " bubbles, " + (j.reply?.pointers?.length || 0) + " pointers).") : ("Error: " + j.error);
+}
+
 async function boot() {
   const r = await fetch("/health");
   const j = await r.json();
   $("health").textContent = "Online · " + j.platform + " " + j.virtual_screen[2] + "×" + j.virtual_screen[3];
   await loadFonts();
   applyConfig(j.config);
-  await loadWindows();
-  await refreshSense();
+  await Promise.all([loadWindows(), refreshSense(), loadBrainAndModes(), loadAudio()]);
   setInterval(() => refreshSense().catch(() => {}), 3000);
   for (const k of keys) $(k).addEventListener("input", () => saveConfig(false));
   $("pulse_enabled").addEventListener("change", () => saveConfig(false));

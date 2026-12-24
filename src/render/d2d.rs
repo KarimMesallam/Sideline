@@ -7,13 +7,15 @@
 //!   - True ClearType / DirectWrite crisp text + gradient glass cards + Bezier arrows + sonar pulse
 
 use crate::audio::AudioService;
+use crate::brain::BrainService;
 use crate::config::VisualConfig;
-use crate::http::spawn_http_server;
+use crate::http::{spawn_http_server, ServerDeps};
 use crate::layout::{compute_leader_points, Rect};
 use crate::platform::win::{
     enable_dpi_awareness, WinEventHooks, WinPlatform, WM_OVERLAY_DIRTY, WM_OVERLAY_QUIT,
 };
 use crate::platform::Platform;
+use crate::render::quick_ask::spawn_quick_ask_bar;
 use crate::sense::memory::SenseMode;
 use crate::sense::SenseService;
 use crate::state::{OverlayState, SolvedItem, StatusPill};
@@ -53,7 +55,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
@@ -72,11 +74,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const TIMER_ANIM_ID: usize = 1;
 const TIMER_HOUSEKEEPING_ID: usize = 2;
 const HOTKEY_CLEAR_ID: i32 = 1;
+const HOTKEY_QUICK_ASK_ID: i32 = 2;
 const WM_TRAY_ICON: u32 = 0x0403;
 const TRAY_CMD_SETTINGS: u32 = 1001;
 const TRAY_CMD_CLEAR: u32 = 1002;
 const TRAY_CMD_PRIVACY: u32 = 1003;
 const TRAY_CMD_QUIT: u32 = 1004;
+const TRAY_CMD_QUICK_ASK: u32 = 1005;
 
 static DIRTY_FLAG: AtomicBool = AtomicBool::new(true);
 static DISPLAY_CHANGED_FLAG: AtomicBool = AtomicBool::new(false);
@@ -986,6 +990,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if wparam.0 as i32 == HOTKEY_CLEAR_ID {
                 PENDING_ACTION.store(TRAY_CMD_CLEAR, Ordering::Relaxed);
                 DIRTY_FLAG.store(true, Ordering::Relaxed);
+            } else if wparam.0 as i32 == HOTKEY_QUICK_ASK_ID {
+                PENDING_ACTION.store(TRAY_CMD_QUICK_ASK, Ordering::Relaxed);
             }
             LRESULT(0)
         }
@@ -996,7 +1002,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             } else if ev == WM_RBUTTONUP {
                 unsafe {
                     if let Ok(menu) = CreatePopupMenu() {
-                        let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_SETTINGS as usize, w!("Open Settings & Lab"));
+                        let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_QUICK_ASK as usize, w!("Quick Ask (Ctrl+Shift+Space)"));
+                        let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_SETTINGS as usize, w!("Open Settings & Studio"));
                         let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_CLEAR as usize, w!("Clear Screen (Ctrl+Alt+X)"));
                         let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_PRIVACY as usize, w!("Toggle Capture Privacy"));
                         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
@@ -1105,6 +1112,8 @@ pub fn run_windows_overlay(port: u16) -> Result<(), String> {
     unsafe {
         // Global clear-screen hotkey: Ctrl+Alt+X
         let _ = RegisterHotKey(Some(hwnd), HOTKEY_CLEAR_ID, HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0), 0x58);
+        // Global silent Quick-Ask bar: Ctrl+Shift+Space
+        let _ = RegisterHotKey(Some(hwnd), HOTKEY_QUICK_ASK_ID, HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0), 0x20);
     }
     let mut renderer = D2DRenderer::new(vrect, &init_fam, init_font)?;
     let _hooks = WinEventHooks::install(hwnd);
@@ -1121,17 +1130,27 @@ pub fn run_windows_overlay(port: u16) -> Result<(), String> {
     });
 
     let plat_dyn: Arc<dyn Platform> = plat.clone();
+    let brain = BrainService::new(
+        Arc::clone(&state),
+        Arc::clone(&plat_dyn),
+        Arc::clone(&sense),
+        Arc::clone(&audio),
+        Arc::clone(&on_dirty),
+    );
     sense.spawn_windows_sensor(Arc::clone(&plat_dyn), hwnd.0 as isize as i64);
     audio.spawn_worker();
     let addr = spawn_http_server(
         "127.0.0.1",
         port,
-        Arc::clone(&state),
-        plat_dyn,
-        Arc::clone(&sense),
-        Arc::clone(&audio),
-        on_dirty,
-        on_shutdown,
+        ServerDeps {
+            state: Arc::clone(&state),
+            plat: Arc::clone(&plat_dyn),
+            sense: Arc::clone(&sense),
+            audio: Arc::clone(&audio),
+            brain: Arc::clone(&brain),
+            on_dirty,
+            on_shutdown,
+        },
     )
     .map_err(|e| format!("HTTP bind failed: {e}"))?;
 
@@ -1151,6 +1170,9 @@ pub fn run_windows_overlay(port: u16) -> Result<(), String> {
         let act = PENDING_ACTION.swap(0, Ordering::Relaxed);
         if act != 0 {
             match act {
+                TRAY_CMD_QUICK_ASK => {
+                    spawn_quick_ask_bar(Arc::clone(&brain));
+                }
                 TRAY_CMD_SETTINGS => {
                     let url = format!("http://127.0.0.1:{port}/settings");
                     let _ = std::process::Command::new("cmd").args(["/C", "start", "", &url]).spawn();
@@ -1199,6 +1221,19 @@ pub fn run_windows_overlay(port: u16) -> Result<(), String> {
             // WM_TIMER
             let timer_id = msg.wParam.0;
             if timer_id == TIMER_HOUSEKEEPING_ID {
+                // Auto-switch Mode Profile if foreground window matches an app rule (e.g. Zoom -> Meeting Copilot)
+                let active_app = sense.mem.lock().unwrap().active_app.clone();
+                if !active_app.is_empty() {
+                    let target_mode = {
+                        let g = brain.inner.lock().unwrap();
+                        g.modes
+                            .match_auto_switch(&active_app)
+                            .filter(|m| m != &g.modes.active_id)
+                    };
+                    if let Some(m) = target_mode {
+                        let _ = brain.apply_mode(&m);
+                    }
+                }
                 let st = state.lock().unwrap();
                 if !st.annotations.is_empty() || st.status.state != "idle" {
                     DIRTY_FLAG.store(true, Ordering::Relaxed);
@@ -1240,6 +1275,7 @@ pub fn run_windows_overlay(port: u16) -> Result<(), String> {
     sense.shutdown();
     unsafe {
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_CLEAR_ID);
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_QUICK_ASK_ID);
         let _ = Shell_NotifyIconW(NIM_DELETE, &tray_nid);
         let _ = KillTimer(Some(hwnd), TIMER_ANIM_ID);
         let _ = KillTimer(Some(hwnd), TIMER_HOUSEKEEPING_ID);

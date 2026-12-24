@@ -143,7 +143,7 @@ impl DxgiSensor {
         unsafe {
             let sw = GetSystemMetrics(SM_CXSCREEN).max(1) as u32;
             let sh = GetSystemMetrics(SM_CYSCREEN).max(1) as u32;
-            let max_w = 1280u32;
+            let max_w = 960u32;
             let (out_w, out_h) = if sw > max_w {
                 (max_w, ((sh as u64 * max_w as u64) / sw as u64).max(1) as u32)
             } else {
@@ -295,8 +295,8 @@ impl DxgiSensor {
         // 1. Compute 64-bit dHash directly from BGRA surface (< 0.05 ms)
         let dhash = sample_dhash_bgra(bgra_slice, w as usize, h as usize, pitch);
 
-        // 2. Downscale to <= 1280px wide RGB for compact JPEG (~40-70 KB)
-        let max_w = 1280u32;
+        // 2. Downscale to <= 960px wide RGB for fast VLM encoding & compact RAM (~30-55 KB)
+        let max_w = 960u32;
         let (out_w, out_h) = if w > max_w {
             (max_w, ((h as u64 * max_w as u64) / w as u64).max(1) as u32)
         } else {
