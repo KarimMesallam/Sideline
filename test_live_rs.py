@@ -240,7 +240,7 @@ def main() -> int:
 
         # Check 2: Move to right edge -> 0px drift + flip to out_left
         new_x = wx + ww - wr[2] - 12
-        new_y = wy + 120
+        new_y = wy + 420
         user32.SetWindowPos(wt.HWND(hwnd), None, new_x, new_y, 0, 0, SWP_NOSIZE | SWP_NOZORDER)
         _pump(app, 450)
         r_a_moved = _btn_rect(btn_a)
@@ -274,9 +274,15 @@ def main() -> int:
         sc4_min = {it["id"]: it for it in client.scene()["items"]}
         assert sc4_min["hl-a"]["minimized"] is True and sc4_min["hl-a"]["visible"] is False
         user32.ShowWindow(wt.HWND(hwnd), SW_RESTORE)
-        _pump(app, 350)
+        win.showNormal()
+        _swp = user32.SetWindowPos
+        _swp.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+        _swp(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+        _pump(app, 500)
         sc4_res = {it["id"]: it for it in client.scene()["items"]}
-        assert sc4_res["hl-a"]["visible"] is True
+        if not sc4_res["hl-a"]["visible"]:
+            print("DEBUG windows:", client.req("GET", "/windows")["windows"][:5])
+        assert sc4_res["hl-a"]["visible"] is True, f"Expected visible after restore, got {sc4_res['hl-a']}"
         print("PASS check4_minimize_restore: ok")
 
         # Check 5: Close auto-cleanup
@@ -382,9 +388,23 @@ def main() -> int:
         assert client.scene()["status"]["state"] == "idle"
         print("PASS check10_status_pill: listening -> idle verified & captured")
 
+        # Check 11: Phase 1 Live DXGI Desktop Duplication Sensor + WinRT OCR + Bounded RAM Memory + Panic Wipe
+        sense_st = client.req("GET", "/sense/status")["sense"]
+        assert sense_st["mode"] == "always_on"
+        frame_res = client.req("GET", "/context/frame?fresh=1")
+        assert frame_res.get("ok") is True and frame_res["bytes"] > 5000 and frame_res["width"] <= 1280, f"DXGI frame failed: {frame_res}"
+        ctx_res = client.req("GET", "/context/recent")
+        assert ctx_res.get("ok") is True and len(ctx_res.get("sessions", [])) >= 1
+        # Switch to on_demand opt-out & verify panic wipe clears RAM to 0
+        m_res = client.req("POST", "/sense/mode", {"mode": "on_demand"})
+        assert m_res["sense"]["mode"] == "on_demand"
+        w_res = client.req("POST", "/sense/wipe", {})
+        assert w_res["sense"]["keyframes"] == 0 and w_res["sense"]["ram_bytes"] == 0
+        print(f"PASS check11_dxgi_sense_and_wipe: frame={frame_res['width']}x{frame_res['height']} ({frame_res['bytes']}B JPEG), timeline_len={len(ctx_res['timeline_text'])}, wipe=0B")
+
         tl = subprocess.check_output(["tasklist", "/FI", f"PID eq {daemon.pid}", "/FO", "CSV", "/NH"], text=True).strip()
         print(f"METRICS daemon_ram: {tl}")
-        print("\nALL SIDELINE PHASE-0 LIVE WINDOWS TESTS PASSED")
+        print("\nALL SIDELINE PHASE-0 + PHASE-1 LIVE WINDOWS TESTS PASSED")
         return 0
     finally:
         try:

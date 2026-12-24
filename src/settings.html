@@ -100,6 +100,26 @@
         <button class="danger" onclick="clearAll()">Clear All</button>
       </div>
       <div class="status" id="lab_status"></div>
+      <hr style="border:0;border-top:1px solid var(--border);margin:14px 0" />
+      <h2>Ambient Screen Sensing (RAM-Only)</h2>
+      <div class="field" style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+        <div>
+          <label>Sensing Mode</label>
+          <select id="sense_mode" onchange="setSenseMode()">
+            <option value="always_on">Always-On Ambient (Default)</option>
+            <option value="on_demand">On-Demand Only (Opt-Out)</option>
+          </select>
+        </div>
+        <div>
+          <label>Live Memory Status</label>
+          <div id="sense_stats" style="font-size:12px;color:#cbd5e1;padding:8px 0">Loading...</div>
+        </div>
+      </div>
+      <div class="btns">
+        <button onclick="toggleSensePause()" id="btn_pause">Pause Sensing</button>
+        <button class="danger" onclick="wipeSense(300)">Wipe Last 5m</button>
+        <button class="danger" onclick="wipeSense(null)">Wipe All RAM</button>
+      </div>
     </section>
   </div>
 </div>
@@ -315,6 +335,35 @@ async function clearAll() {
   $("lab_status").textContent = "Cleared.";
 }
 
+async function refreshSense() {
+  const r = await fetch("/sense/status");
+  const j = await r.json();
+  const s = j.sense || {};
+  $("sense_mode").value = s.mode || "always_on";
+  const mb = ((s.ram_bytes || 0) / (1024 * 1024)).toFixed(2);
+  const badge = s.privacy_blocked ? " · PRIVATE PAUSED" : (s.paused ? " · PAUSED" : "");
+  $("sense_stats").textContent = (s.sessions || 0) + " sessions · " + (s.keyframes || 0) + " frames · " + mb + " MB" + badge;
+  $("btn_pause").textContent = s.paused ? "Resume Sensing" : "Pause Sensing";
+  $("btn_pause").dataset.paused = s.paused ? "1" : "0";
+}
+
+async function setSenseMode() {
+  await fetch("/sense/mode", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ mode: $("sense_mode").value }) });
+  await refreshSense();
+}
+
+async function toggleSensePause() {
+  const paused = $("btn_pause").dataset.paused !== "1";
+  await fetch("/sense/mode", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ paused }) });
+  await refreshSense();
+}
+
+async function wipeSense(lastSeconds) {
+  await fetch("/sense/wipe", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ last_seconds: lastSeconds }) });
+  await refreshSense();
+  $("lab_status").textContent = lastSeconds ? "Wiped last 5 minutes from RAM." : "Wiped all episodic memory from RAM.";
+}
+
 async function boot() {
   const r = await fetch("/health");
   const j = await r.json();
@@ -322,6 +371,8 @@ async function boot() {
   await loadFonts();
   applyConfig(j.config);
   await loadWindows();
+  await refreshSense();
+  setInterval(() => refreshSense().catch(() => {}), 3000);
   for (const k of keys) $(k).addEventListener("input", () => saveConfig(false));
   $("pulse_enabled").addEventListener("change", () => saveConfig(false));
   $("exclude_from_capture").addEventListener("change", () => saveConfig(false));

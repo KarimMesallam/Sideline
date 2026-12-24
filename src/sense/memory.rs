@@ -1,0 +1,525 @@
+//! Bounded RAM-only episodic screen memory with explicit app-session boundaries,
+//! perceptual dHash deduplication, and consent-first privacy auto-pause filtering.
+//!
+//! Designed specifically to avoid Screenpipe's pitfalls:
+//!   - Hard RAM ceiling (default 128 MB), zero disk writes by default
+//!   - Explicit AppSession boundaries (never an unstructured flat OCR dump)
+//!   - Monotonic KV-cache-friendly `<screen_timeline>` prompt formatting
+
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_MAX_RAM_BYTES: usize = 128 * 1024 * 1024;
+pub const DEFAULT_RETENTION_SECS: u64 = 1800; // 30 minutes
+pub const DHASH_DEDUPE_MAX_DIST: u32 = 4;
+
+pub const DEFAULT_PRIVACY_PATTERNS: &[&str] = &[
+    "1password",
+    "bitwarden",
+    "keepass",
+    "lastpass",
+    "dashlane",
+    "proton pass",
+    "inprivate",
+    "incognito",
+    "private browsing",
+    "windows security",
+    "credential",
+    "sign in to",
+    "password",
+];
+
+pub fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// Computes a 64-bit difference hash (dHash) from a 9x8 grayscale sample grid.
+pub fn compute_dhash_9x8(luma_9x8: &[u8; 72]) -> u64 {
+    let mut hash = 0u64;
+    let mut bit = 0u32;
+    for row in 0..8 {
+        let base = row * 9;
+        for col in 0..8 {
+            if luma_9x8[base + col] > luma_9x8[base + col + 1] {
+                hash |= 1u64 << bit;
+            }
+            bit += 1;
+        }
+    }
+    hash
+}
+
+/// Hamming distance between two 64-bit dHashes.
+pub fn dhash_distance(a: u64, b: u64) -> u32 {
+    (a ^ b).count_ones()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SenseMode {
+    AlwaysOn,
+    OnDemand,
+}
+
+impl SenseMode {
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "on_demand" | "ondemand" | "off" => Self::OnDemand,
+            _ => Self::AlwaysOn,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScreenDelta {
+    pub ts_ms: u64,
+    pub kind: String, // "focus" | "visual" | "ocr" | "manual"
+    pub summary: String,
+    pub dirty_area_pct: f32,
+    pub frame_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AppSession {
+    pub session_id: u64,
+    pub hwnd: i64,
+    pub app_title: String,
+    pub start_ts_ms: u64,
+    pub end_ts_ms: u64,
+    pub deltas: Vec<ScreenDelta>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Keyframe {
+    pub frame_id: u64,
+    pub ts_ms: u64,
+    pub app_title: String,
+    pub width: u32,
+    pub height: u32,
+    pub dhash: u64,
+    pub jpeg_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SenseMetrics {
+    pub mode: SenseMode,
+    pub paused: bool,
+    pub privacy_blocked: bool,
+    pub active_app: String,
+    pub user_idle_ms: u64,
+    pub sessions: usize,
+    pub keyframes: usize,
+    pub ram_bytes: usize,
+    pub max_ram_bytes: usize,
+    pub dirty_events: u64,
+    pub frames_captured: u64,
+    pub frames_deduped: u64,
+}
+
+pub struct EpisodicMemory {
+    pub mode: SenseMode,
+    pub paused: bool,
+    pub privacy_blocked: bool,
+    pub active_app: String,
+    pub active_hwnd: i64,
+    pub user_idle_ms: u64,
+    pub max_ram_bytes: usize,
+    pub retention_ms: u64,
+    pub privacy_patterns: Vec<String>,
+    pub sessions: VecDeque<AppSession>,
+    pub keyframes: VecDeque<Keyframe>,
+    pub dirty_events: u64,
+    pub frames_captured: u64,
+    pub frames_deduped: u64,
+    approx_bytes: usize,
+    next_session_id: u64,
+    next_frame_id: u64,
+}
+
+impl EpisodicMemory {
+    pub fn new(mode: SenseMode, max_ram_bytes: usize, retention_secs: u64) -> Self {
+        Self {
+            mode,
+            paused: false,
+            privacy_blocked: false,
+            active_app: String::new(),
+            active_hwnd: 0,
+            user_idle_ms: 0,
+            max_ram_bytes: max_ram_bytes.max(1024 * 1024),
+            retention_ms: retention_secs.saturating_mul(1000).max(60_000),
+            privacy_patterns: DEFAULT_PRIVACY_PATTERNS.iter().map(|s| (*s).to_string()).collect(),
+            sessions: VecDeque::new(),
+            keyframes: VecDeque::new(),
+            dirty_events: 0,
+            frames_captured: 0,
+            frames_deduped: 0,
+            approx_bytes: 0,
+            next_session_id: 1,
+            next_frame_id: 1,
+        }
+    }
+
+    pub fn is_title_private(&self, title: &str) -> bool {
+        let lower = title.to_ascii_lowercase();
+        self.privacy_patterns.iter().any(|p| !p.is_empty() && lower.contains(p.as_str()))
+    }
+
+    /// Records a foreground window/focus change, opening a new explicit AppSession boundary
+    /// whenever the active window or title changes. Returns `true` if capture is permitted.
+    pub fn record_focus(&mut self, hwnd: i64, app_title: &str, ts_ms: u64) -> bool {
+        self.active_hwnd = hwnd;
+        self.active_app = app_title.to_string();
+        self.privacy_blocked = self.is_title_private(app_title);
+        if self.paused || self.privacy_blocked || app_title.trim().is_empty() {
+            return false;
+        }
+        let same_as_tail = self
+            .sessions
+            .back()
+            .is_some_and(|s| s.hwnd == hwnd && s.app_title == app_title);
+        if same_as_tail {
+            if let Some(last) = self.sessions.back_mut() {
+                last.end_ts_ms = ts_ms;
+            }
+        } else {
+            let sid = self.next_session_id;
+            self.next_session_id += 1;
+            let session = AppSession {
+                session_id: sid,
+                hwnd,
+                app_title: app_title.to_string(),
+                start_ts_ms: ts_ms,
+                end_ts_ms: ts_ms,
+                deltas: vec![ScreenDelta {
+                    ts_ms,
+                    kind: "focus".into(),
+                    summary: format!("Switched to {app_title}"),
+                    dirty_area_pct: 0.0,
+                    frame_id: None,
+                }],
+            };
+            self.approx_bytes += 256 + app_title.len() * 2;
+            self.sessions.push_back(session);
+        }
+        self.evict_if_needed(ts_ms);
+        true
+    }
+
+    /// Stores a captured keyframe + optional OCR/structural text delta if it passes dHash
+    /// deduplication (unless `force` is true, e.g. for an explicit on-demand capture).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_frame(
+        &mut self,
+        hwnd: i64,
+        app_title: &str,
+        width: u32,
+        height: u32,
+        dhash: u64,
+        jpeg_bytes: Vec<u8>,
+        dirty_area_pct: f32,
+        ocr_text: Option<String>,
+        ts_ms: u64,
+        force: bool,
+    ) -> Option<u64> {
+        if !force && (self.paused || self.is_title_private(app_title)) {
+            self.privacy_blocked = self.is_title_private(app_title);
+            return None;
+        }
+        if !force
+            && let Some(prev) = self.keyframes.back()
+            && prev.app_title == app_title
+            && dhash_distance(prev.dhash, dhash) <= DHASH_DEDUPE_MAX_DIST
+        {
+            self.frames_deduped += 1;
+            return None;
+        }
+
+        let _ = self.record_focus(hwnd, app_title, ts_ms);
+        let fid = self.next_frame_id;
+        self.next_frame_id += 1;
+        let sz = jpeg_bytes.len() + app_title.len() + 64;
+        self.keyframes.push_back(Keyframe {
+            frame_id: fid,
+            ts_ms,
+            app_title: app_title.to_string(),
+            width,
+            height,
+            dhash,
+            jpeg_bytes,
+        });
+        self.approx_bytes += sz;
+        self.frames_captured += 1;
+
+        let clean_ocr = ocr_text
+            .map(|t| compact_whitespace(&t, 900))
+            .filter(|t| !t.is_empty());
+        let (kind, summary) = match clean_ocr {
+            Some(txt) => ("ocr".to_string(), txt),
+            None => (
+                if force { "manual" } else { "visual" }.to_string(),
+                format!("Screen update ({dirty_area_pct:.1}% changed) in {app_title}"),
+            ),
+        };
+        self.approx_bytes += summary.len() + 48;
+
+        if let Some(sess) = self.sessions.back_mut() {
+            sess.end_ts_ms = ts_ms;
+            if sess.deltas.len() >= 24 {
+                let dropped = sess.deltas.remove(1); // keep initial focus entry
+                self.approx_bytes = self.approx_bytes.saturating_sub(dropped.summary.len() + 48);
+            }
+            sess.deltas.push(ScreenDelta {
+                ts_ms,
+                kind,
+                summary,
+                dirty_area_pct,
+                frame_id: Some(fid),
+            });
+        }
+        self.evict_if_needed(ts_ms);
+        Some(fid)
+    }
+
+    pub fn evict_if_needed(&mut self, now_ms: u64) {
+        let cutoff = now_ms.saturating_sub(self.retention_ms);
+        while let Some(front) = self.keyframes.front() {
+            if front.ts_ms < cutoff || self.approx_bytes > self.max_ram_bytes {
+                if let Some(k) = self.keyframes.pop_front() {
+                    self.approx_bytes = self
+                        .approx_bytes
+                        .saturating_sub(k.jpeg_bytes.len() + k.app_title.len() + 64);
+                }
+            } else {
+                break;
+            }
+        }
+        while let Some(front) = self.sessions.front() {
+            if front.end_ts_ms < cutoff || (self.sessions.len() > 1 && self.approx_bytes > self.max_ram_bytes) {
+                if let Some(s) = self.sessions.pop_front() {
+                    let s_bytes: usize = 256
+                        + s.app_title.len() * 2
+                        + s.deltas.iter().map(|d| d.summary.len() + 48).sum::<usize>();
+                    self.approx_bytes = self.approx_bytes.saturating_sub(s_bytes);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Privacy Panic Wipe: removes the last `last_seconds` (or everything if `None`).
+    pub fn wipe(&mut self, last_seconds: Option<u64>, now_ms: u64) -> usize {
+        match last_seconds {
+            None => {
+                let n = self.keyframes.len() + self.sessions.len();
+                self.keyframes.clear();
+                self.sessions.clear();
+                self.approx_bytes = 0;
+                n
+            }
+            Some(secs) => {
+                let cutoff = now_ms.saturating_sub(secs.saturating_mul(1000));
+                let before = self.keyframes.len() + self.sessions.len();
+                self.keyframes.retain(|k| k.ts_ms < cutoff);
+                for s in &mut self.sessions {
+                    s.deltas.retain(|d| d.ts_ms < cutoff);
+                }
+                self.sessions.retain(|s| s.start_ts_ms < cutoff && !s.deltas.is_empty());
+                self.recalc_bytes();
+                before.saturating_sub(self.keyframes.len() + self.sessions.len())
+            }
+        }
+    }
+
+    fn recalc_bytes(&mut self) {
+        let kf_b: usize = self
+            .keyframes
+            .iter()
+            .map(|k| k.jpeg_bytes.len() + k.app_title.len() + 64)
+            .sum();
+        let sess_b: usize = self
+            .sessions
+            .iter()
+            .map(|s| 256 + s.app_title.len() * 2 + s.deltas.iter().map(|d| d.summary.len() + 48).sum::<usize>())
+            .sum();
+        self.approx_bytes = kf_b + sess_b;
+    }
+
+    pub fn latest_frame(&self) -> Option<&Keyframe> {
+        self.keyframes.back()
+    }
+
+    pub fn metrics(&self) -> SenseMetrics {
+        SenseMetrics {
+            mode: self.mode,
+            paused: self.paused,
+            privacy_blocked: self.privacy_blocked,
+            active_app: self.active_app.clone(),
+            user_idle_ms: self.user_idle_ms,
+            sessions: self.sessions.len(),
+            keyframes: self.keyframes.len(),
+            ram_bytes: self.approx_bytes,
+            max_ram_bytes: self.max_ram_bytes,
+            dirty_events: self.dirty_events,
+            frames_captured: self.frames_captured,
+            frames_deduped: self.frames_deduped,
+        }
+    }
+
+    /// Formats a compact, KV-cache-friendly monotonic `<screen_timeline>` summarizing
+    /// older sessions to 1 line while keeping the most recent sessions detailed.
+    pub fn format_timeline_prompt(&self, now_ms: u64, max_chars: usize) -> String {
+        if self.sessions.is_empty() {
+            return String::new();
+        }
+        let recent_cutoff = now_ms.saturating_sub(180_000); // last 3 minutes detailed
+        let mut lines: Vec<String> = Vec::new();
+        for s in &self.sessions {
+            let ago_s = now_ms.saturating_sub(s.end_ts_ms) / 1000;
+            if s.end_ts_ms < recent_cutoff {
+                let dur_s = s.end_ts_ms.saturating_sub(s.start_ts_ms) / 1000;
+                lines.push(format!(
+                    "- [-{ago_s}s, {dur_s}s] {} ({} events)",
+                    s.app_title,
+                    s.deltas.len()
+                ));
+            } else {
+                lines.push(format!("- [-{ago_s}s] App: {}", s.app_title));
+                for d in s.deltas.iter().rev().take(4).rev() {
+                    if d.kind != "focus" {
+                        lines.push(format!("    * [{}] {}", d.kind, d.summary));
+                    }
+                }
+            }
+        }
+        let mut out = String::from("<screen_timeline>\n");
+        let mut used = out.len() + 20;
+        let mut kept = Vec::new();
+        for line in lines.into_iter().rev() {
+            if used + line.len() + 1 > max_chars {
+                break;
+            }
+            used += line.len() + 1;
+            kept.push(line);
+        }
+        kept.reverse();
+        for l in kept {
+            out.push_str(&l);
+            out.push('\n');
+        }
+        out.push_str("</screen_timeline>");
+        out
+    }
+}
+
+pub fn compact_whitespace(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        let is_ws = ch.is_whitespace();
+        if is_ws {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+        if out.len() >= max_chars {
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn privacy_blocklist_blocks_password_managers_and_incognito() {
+        let mut mem = EpisodicMemory::new(SenseMode::AlwaysOn, DEFAULT_MAX_RAM_BYTES, 1800);
+        assert!(!mem.record_focus(1, "1Password - Vault", 10_000));
+        assert!(mem.privacy_blocked);
+        assert_eq!(mem.sessions.len(), 0);
+
+        assert!(!mem.record_focus(2, "Google Chrome - Incognito", 11_000));
+        assert!(mem.privacy_blocked);
+        assert_eq!(mem.sessions.len(), 0);
+
+        assert!(mem.record_focus(3, "Visual Studio Code - main.rs", 12_000));
+        assert!(!mem.privacy_blocked);
+        assert_eq!(mem.sessions.len(), 1);
+    }
+
+    #[test]
+    fn dhash_dedupes_identical_frames_and_records_real_changes() {
+        let mut mem = EpisodicMemory::new(SenseMode::AlwaysOn, DEFAULT_MAX_RAM_BYTES, 1800);
+        let h1 = 0x00FF_00FF_00FF_00FFu64;
+        let h1_near = h1 ^ 0x3; // Hamming distance 2 <= 4 -> deduped
+        let h2 = 0xF0F0_F0F0_0F0F_0F0Fu64;
+
+        let f1 = mem.record_frame(10, "Terminal", 1280, 720, h1, vec![1u8; 4000], 5.2, Some("cargo test passed".into()), 1000, false);
+        assert_eq!(f1, Some(1));
+        let f_dup = mem.record_frame(10, "Terminal", 1280, 720, h1_near, vec![1u8; 4000], 0.5, None, 2000, false);
+        assert_eq!(f_dup, None);
+        assert_eq!(mem.frames_deduped, 1);
+
+        let f2 = mem.record_frame(10, "Terminal", 1280, 720, h2, vec![2u8; 4000], 18.0, Some("error[E0425]: cannot find value".into()), 3000, false);
+        assert_eq!(f2, Some(2));
+        assert_eq!(mem.frames_captured, 2);
+        let prompt = mem.format_timeline_prompt(4000, 2000);
+        assert!(prompt.contains("error[E0425]"));
+    }
+
+    #[test]
+    fn hard_ram_ceiling_evicts_oldest_keyframes_and_panic_wipe_clears() {
+        let mut mem = EpisodicMemory::new(SenseMode::AlwaysOn, 1024 * 1024, 1800); // 1 MB cap
+        for i in 0..8u64 {
+            let big = vec![i as u8; 250_000]; // 250 KB each -> 2 MB total without eviction
+            mem.record_frame(
+                10,
+                "Browser",
+                1280,
+                720,
+                i.wrapping_mul(0x0101_0101_0101_0101),
+                big,
+                20.0,
+                None,
+                100_000 + i * 10_000,
+                false,
+            );
+        }
+        assert!(mem.metrics().ram_bytes <= 1024 * 1024, "RAM exceeded ceiling: {}", mem.metrics().ram_bytes);
+        assert!(mem.keyframes.len() <= 4);
+
+        // Partial panic wipe of last 25 seconds
+        let wiped = mem.wipe(Some(25), 175_000);
+        assert!(wiped > 0);
+        assert!(!mem.keyframes.is_empty());
+
+        // Full panic wipe
+        mem.wipe(None, 175_000);
+        assert_eq!(mem.keyframes.len(), 0);
+        assert_eq!(mem.sessions.len(), 0);
+        assert_eq!(mem.metrics().ram_bytes, 0);
+    }
+
+    #[test]
+    fn dhash_9x8_detects_horizontal_gradient() {
+        let mut grad = [0u8; 72];
+        for r in 0..8 {
+            for c in 0..9 {
+                grad[r * 9 + c] = (255 - c * 25) as u8; // strictly decreasing left->right -> all 1s
+            }
+        }
+        assert_eq!(compute_dhash_9x8(&grad), u64::MAX);
+    }
+}

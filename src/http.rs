@@ -4,6 +4,7 @@
 use crate::config::ConfigPatch;
 use crate::mcp::DaemonTransport;
 use crate::platform::Platform;
+use crate::sense::{SenseModeRequest, SenseService, SenseWipeRequest};
 use crate::state::{OverlayState, PatchRequest, PointRequest, SayRequest, StatusRequest};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -71,6 +72,7 @@ pub fn spawn_http_server(
     port: u16,
     state: Arc<Mutex<OverlayState>>,
     plat: Arc<dyn Platform>,
+    sense: Arc<SenseService>,
     on_dirty: Arc<dyn Fn() + Send + Sync>,
     on_shutdown: Arc<dyn Fn() + Send + Sync>,
 ) -> std::io::Result<std::net::SocketAddr> {
@@ -80,10 +82,11 @@ pub fn spawn_http_server(
         for stream in listener.incoming().flatten() {
             let st = Arc::clone(&state);
             let pl = Arc::clone(&plat);
+            let sn = Arc::clone(&sense);
             let dirty = Arc::clone(&on_dirty);
             let shut = Arc::clone(&on_shutdown);
             std::thread::spawn(move || {
-                let _ = handle_conn(stream, st, pl, dirty, shut);
+                let _ = handle_conn(stream, st, pl, sn, dirty, shut);
             });
         }
     });
@@ -94,6 +97,7 @@ fn handle_conn(
     mut stream: TcpStream,
     state: Arc<Mutex<OverlayState>>,
     plat: Arc<dyn Platform>,
+    sense: Arc<SenseService>,
     on_dirty: Arc<dyn Fn() + Send + Sync>,
     on_shutdown: Arc<dyn Fn() + Send + Sync>,
 ) -> std::io::Result<()> {
@@ -108,7 +112,8 @@ fn handle_conn(
         return Ok(());
     }
     let method = parts[0];
-    let path = parts[1].split('?').next().unwrap_or(parts[1]);
+    let raw_target = parts[1];
+    let (path, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
 
     let mut content_len: usize = 0;
     let mut header_line = String::new();
@@ -137,23 +142,27 @@ fn handle_conn(
         return write_resp(&mut stream, 200, "text/html; charset=utf-8", SETTINGS_HTML.as_bytes());
     }
 
-    let (status, val) = route_api(method, path, &body, &state, plat.as_ref(), &on_dirty, &on_shutdown);
+    let (status, val) = route_api(method, path, query, &body, &state, plat.as_ref(), &sense, &on_dirty, &on_shutdown);
     let out = serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec());
     write_resp(&mut stream, status, "application/json", &out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn route_api(
     method: &str,
     path: &str,
+    query: &str,
     body: &[u8],
     state: &Arc<Mutex<OverlayState>>,
     plat: &dyn Platform,
+    sense: &Arc<SenseService>,
     on_dirty: &Arc<dyn Fn() + Send + Sync>,
     on_shutdown: &Arc<dyn Fn() + Send + Sync>,
 ) -> (u16, Value) {
     match (method, path) {
         ("GET", "/health") => {
             let st = state.lock().unwrap();
+            let sm = sense.mem.lock().unwrap().metrics();
             (
                 200,
                 json!({
@@ -163,8 +172,31 @@ fn route_api(
                     "virtual_screen": plat.virtual_screen_rect().to_arr(),
                     "annotations": st.annotations.len(),
                     "config": st.cfg,
+                    "sense": sm,
                 }),
             )
+        }
+        ("GET", "/sense/status") => (200, sense.status_json()),
+        ("POST", "/sense/mode") => match serde_json::from_slice::<SenseModeRequest>(body) {
+            Ok(req) => {
+                if let Some(ref m) = req.mode {
+                    let mut st = state.lock().unwrap();
+                    st.cfg.sense_mode = m.clone();
+                    st.cfg = st.cfg.clone().clamp();
+                }
+                (200, sense.set_mode(req))
+            }
+            Err(e) => (400, json!({ "error": format!("invalid json: {e}") })),
+        },
+        ("POST", "/sense/wipe") => {
+            let req = serde_json::from_slice::<SenseWipeRequest>(body)
+                .unwrap_or(SenseWipeRequest { last_seconds: None });
+            (200, sense.wipe(req))
+        }
+        ("GET", "/context/recent") => (200, sense.recent_context_json(6000)),
+        ("GET", "/context/frame") => {
+            let fresh = query.contains("fresh=1") || query.contains("fresh=true");
+            (200, sense.latest_frame_json(fresh))
         }
         ("GET", "/windows") => {
             let self_hwnd = state.lock().unwrap().self_hwnd;

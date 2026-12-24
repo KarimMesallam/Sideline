@@ -13,6 +13,8 @@ use crate::platform::win::{
     enable_dpi_awareness, WinEventHooks, WinPlatform, WM_OVERLAY_DIRTY, WM_OVERLAY_QUIT,
 };
 use crate::platform::Platform;
+use crate::sense::memory::SenseMode;
+use crate::sense::SenseService;
 use crate::state::{OverlayState, SolvedItem, StatusPill};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -1086,10 +1088,16 @@ pub fn run_windows_overlay(port: u16) -> Result<(), String> {
     .map_err(|e| format!("CreateWindowExW: {e}"))?;
 
     state.lock().unwrap().self_hwnd = hwnd.0 as isize as i64;
-    let (init_fam, init_font, mut last_exclude) = {
+    let (init_fam, init_font, mut last_exclude, init_sense_mode) = {
         let st = state.lock().unwrap();
-        (st.cfg.font_family.clone(), st.cfg.font_size, st.cfg.exclude_from_capture)
+        (
+            st.cfg.font_family.clone(),
+            st.cfg.font_size,
+            st.cfg.exclude_from_capture,
+            SenseMode::from_str_lossy(&st.cfg.sense_mode),
+        )
     };
+    let sense = SenseService::new(init_sense_mode);
     apply_capture_affinity(hwnd, last_exclude);
     let tray_nid = add_tray_icon(hwnd);
     unsafe {
@@ -1111,8 +1119,17 @@ pub fn run_windows_overlay(port: u16) -> Result<(), String> {
     });
 
     let plat_dyn: Arc<dyn Platform> = plat.clone();
-    let addr = spawn_http_server("127.0.0.1", port, Arc::clone(&state), plat_dyn, on_dirty, on_shutdown)
-        .map_err(|e| format!("HTTP bind failed: {e}"))?;
+    sense.spawn_windows_sensor(Arc::clone(&plat_dyn), hwnd.0 as isize as i64);
+    let addr = spawn_http_server(
+        "127.0.0.1",
+        port,
+        Arc::clone(&state),
+        plat_dyn,
+        Arc::clone(&sense),
+        on_dirty,
+        on_shutdown,
+    )
+    .map_err(|e| format!("HTTP bind failed: {e}"))?;
 
     println!(
         "[sideline] listening on http://{addr} screen={:?} settings=http://{addr}/settings",
@@ -1215,6 +1232,7 @@ pub fn run_windows_overlay(port: u16) -> Result<(), String> {
         }
     }
 
+    sense.shutdown();
     unsafe {
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_CLEAR_ID);
         let _ = Shell_NotifyIconW(NIM_DELETE, &tray_nid);

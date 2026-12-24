@@ -6,6 +6,7 @@ mod http;
 mod layout;
 mod mcp;
 mod platform;
+mod sense;
 mod state;
 
 #[cfg(windows)]
@@ -33,6 +34,8 @@ fn main() {
         "stream" => cmd_stream(port, &args[1..]),
         "clear" => cmd_clear(port, &args[1..]),
         "fonts" => print_json(LoopbackClient::new(port).request("GET", "/fonts", None)),
+        "sense" => cmd_sense(port, &args[1..]),
+        "context" => print_json(LoopbackClient::new(port).request("GET", "/context/recent", None)),
         "windows" => print_json(LoopbackClient::new(port).request("GET", "/windows", None)),
         "scene" => print_json(LoopbackClient::new(port).request("GET", "/debug/scene", None)),
         "health" => print_json(LoopbackClient::new(port).request("GET", "/health", None)),
@@ -157,6 +160,25 @@ fn cmd_point(port: u16, args: &[String]) -> Result<(), String> {
     print_json(LoopbackClient::new(port).request("POST", "/point", Some(&obj)))
 }
 
+fn cmd_sense(port: u16, args: &[String]) -> Result<(), String> {
+    if args.iter().any(|a| a == "--wipe") {
+        let secs = parse_flag(args, "--last-seconds").and_then(|s| s.parse::<u64>().ok());
+        return print_json(LoopbackClient::new(port).request(
+            "POST",
+            "/sense/wipe",
+            Some(&json!({ "last_seconds": secs })),
+        ));
+    }
+    if let Some(m) = parse_flag(args, "--mode") {
+        return print_json(LoopbackClient::new(port).request(
+            "POST",
+            "/sense/mode",
+            Some(&json!({ "mode": m })),
+        ));
+    }
+    print_json(LoopbackClient::new(port).request("GET", "/sense/status", None))
+}
+
 fn cmd_status(port: u16, args: &[String]) -> Result<(), String> {
     let mut obj = json!({});
     if let Some(s) = parse_flag(args, "--state") {
@@ -237,6 +259,8 @@ fn cmd_serve(port: u16, args: &[String]) -> Result<(), String> {
     let _ = args;
     use std::sync::{Arc, Mutex};
     let state = Arc::new(Mutex::new(state::OverlayState::new(VisualConfig::default_path())));
+    let init_mode = sense::memory::SenseMode::from_str_lossy(&state.lock().unwrap().cfg.sense_mode);
+    let sense_svc = sense::SenseService::new(init_mode);
     let plat: Arc<dyn platform::Platform> = Arc::new(platform::mac::StubPlatform);
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let tx_shut = Arc::new(Mutex::new(Some(tx)));
@@ -245,6 +269,7 @@ fn cmd_serve(port: u16, args: &[String]) -> Result<(), String> {
         port,
         Arc::clone(&state),
         Arc::clone(&plat),
+        Arc::clone(&sense_svc),
         Arc::new(|| {}),
         Arc::new(move || {
             if let Some(t) = tx_shut.lock().unwrap().take() {

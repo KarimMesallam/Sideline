@@ -13,6 +13,7 @@ pub struct VisualConfig {
     pub font_size: f32,
     pub theme: String,
     pub exclude_from_capture: bool,
+    pub sense_mode: String,
     pub card_opacity: u8,
     pub curve_strength: f32,
     pub entrance_ms: u32,
@@ -30,6 +31,7 @@ impl Default for VisualConfig {
             font_size: 24.0,
             theme: "obsidian".into(),
             exclude_from_capture: true,
+            sense_mode: "always_on".into(),
             card_opacity: 238,
             curve_strength: 0.16,
             entrance_ms: 240,
@@ -48,6 +50,7 @@ pub struct ConfigPatch {
     pub font_size: Option<f32>,
     pub theme: Option<String>,
     pub exclude_from_capture: Option<bool>,
+    pub sense_mode: Option<String>,
     pub card_opacity: Option<u8>,
     pub curve_strength: Option<f32>,
     pub entrance_ms: Option<u32>,
@@ -65,6 +68,10 @@ impl VisualConfig {
         self.theme = match self.theme.trim().to_ascii_lowercase().as_str() {
             "frost" | "minimal" | "contrast" => self.theme.trim().to_ascii_lowercase(),
             _ => "obsidian".into(),
+        };
+        self.sense_mode = match self.sense_mode.trim().to_ascii_lowercase().as_str() {
+            "on_demand" | "ondemand" | "off" => "on_demand".into(),
+            _ => "always_on".into(),
         };
         self.font_size = self.font_size.clamp(12.0, 72.0);
         self.card_opacity = self.card_opacity.clamp(110, 255);
@@ -88,6 +95,9 @@ impl VisualConfig {
         }
         if let Some(v) = patch.exclude_from_capture {
             self.exclude_from_capture = v;
+        }
+        if let Some(ref v) = patch.sense_mode {
+            self.sense_mode = v.clone();
         }
         if let Some(v) = patch.card_opacity {
             self.card_opacity = v;
