@@ -1,0 +1,1769 @@
+//! Platform-agnostic scene state machine, semantic `/point` resolver, reading-speed
+//! streaming reveal, focal placement locking, and global overlap self-correction.
+
+use crate::config::{ConfigPatch, VisualConfig};
+use crate::layout::{
+    clamp_rect, compute_leader_points, intersect_area, is_target_occluded, resolve_card_overlaps,
+    solve_bubble_stack_origin, solve_callout_placement, solve_focal_placement, Placement, Rect,
+};
+use crate::platform::{Platform, WindowInfo};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PointRequest {
+    pub id: Option<String>,
+    pub kind: Option<String>,
+    pub hwnd: Option<i64>,
+    pub window: Option<String>,
+    pub target_rect: Option<[i32; 4]>,
+    pub focal_point: Option<[i32; 2]>,
+    pub rel_point: Option<[f32; 2]>,
+    pub rel_rect: Option<[f32; 4]>,
+    pub anchor: Option<String>,
+    pub target_style: Option<String>, // "auto" | "beacon" | "ring" | "underline" | "none"
+    pub obstacles: Option<Vec<[i32; 4]>>,
+    pub title: Option<String>,
+    pub text: Option<String>,
+    pub style: Option<String>,
+    pub prefer: Option<String>,
+    pub stream_cps: Option<f32>,
+    pub pulse: Option<bool>,
+    pub ttl_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SayRequest {
+    pub thread: Option<String>,
+    pub title: Option<String>,
+    pub text: Option<String>,
+    pub messages: Option<Vec<String>>,
+    pub style: Option<String>,
+    pub position: Option<String>,
+    pub pause_ms: Option<u64>,
+    pub width: Option<i32>,
+    pub stream_cps: Option<f32>,
+    pub ttl_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PatchRequest {
+    pub append: Option<String>,
+    pub text: Option<String>,
+    pub title: Option<String>,
+    pub style: Option<String>,
+    pub ttl_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Annotation {
+    pub id: String,
+    pub kind: String,         // "callout" | "highlight" | "note" | "bubble"
+    pub thread: Option<String>,
+    pub target_style: String, // "auto" | "beacon" | "ring" | "underline" | "none"
+    pub hwnd: Option<i64>,
+    pub rel_target: Rect,
+    pub rel_obstacles: Vec<Rect>,
+    pub title: String,
+    pub text: String,
+    pub style: String, // "info" | "action" | "warn" | "danger"
+    pub prefer: String,
+    pub fixed_width: Option<i32>,
+    pub stream_cps: Option<f32>,
+    pub pulse: bool,
+    pub appear_at: Instant,
+    pub stream_started_at: Instant,
+    pub revealed_base: usize,
+    pub expires_at: Option<Instant>,
+    pub anim_card: Option<[f64; 4]>,
+    pub locked_focal: Option<((i32, i32), Placement)>,
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct SolvedItem {
+    pub ann_id: String,
+    pub kind: String,
+    pub thread: Option<String>,
+    pub target_style: String,
+    pub mode: &'static str,
+    pub hwnd: Option<i64>,
+    pub title: String,
+    pub text: String,
+    pub style: String,
+    pub pulse: bool,
+    pub appear_at: Instant,
+    pub expires_at: Option<Instant>,
+    pub window_rect: Rect,
+    pub target_rect: Rect,
+    pub placement: Option<Placement>,
+    pub anim_card: Option<[f64; 4]>,
+    pub visible: bool,
+    pub occluded: bool,
+    pub minimized: bool,
+    pub revealed_chars: usize,
+    pub effective_font_size: f32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DebugSceneItem {
+    pub id: String,
+    pub kind: String,
+    pub thread: Option<String>,
+    pub target_style: String,
+    pub mode: &'static str,
+    pub hwnd: Option<i64>,
+    pub title: String,
+    pub text: String,
+    pub revealed_chars: usize,
+    pub effective_font_size: f32,
+    pub style: String,
+    pub window_rect: [i32; 4],
+    pub target_rect: [i32; 4],
+    pub visible: bool,
+    pub occluded: bool,
+    pub minimized: bool,
+    pub side: Option<String>,
+    pub card_rect: Option<[i32; 4]>,
+    pub arrow_from: Option<[i32; 2]>,
+    pub arrow_to: Option<[i32; 2]>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ThreadAnchor {
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub width: i32,
+    pub explicit_width: Option<i32>,
+    pub position: String,
+}
+
+pub struct OverlayState {
+    pub cfg: VisualConfig,
+    pub cfg_path: PathBuf,
+    pub annotations: Vec<Annotation>, // preserves insertion order deterministically
+    pub threads: HashMap<String, ThreadAnchor>,
+    pub solved: Vec<SolvedItem>,
+    pub self_hwnd: i64,
+    next_id: u64,
+}
+
+impl OverlayState {
+    pub fn new(cfg_path: PathBuf) -> Self {
+        let cfg = VisualConfig::load_from(&cfg_path);
+        Self {
+            cfg,
+            cfg_path,
+            annotations: Vec::new(),
+            threads: HashMap::new(),
+            solved: Vec::new(),
+            self_hwnd: 0,
+            next_id: 1,
+        }
+    }
+
+    pub fn update_config(&mut self, patch: &ConfigPatch) -> Result<VisualConfig, String> {
+        self.cfg.apply_patch(patch);
+        if patch.persist.unwrap_or(false) {
+            self.cfg
+                .save_to(&self.cfg_path)
+                .map_err(|e| format!("failed to persist config: {e}"))?;
+        }
+        Ok(self.cfg.clone())
+    }
+
+    pub fn revealed_len(&self, ann: &Annotation, now: Instant) -> usize {
+        if now < ann.appear_at {
+            return 0;
+        }
+        let total = ann.text.chars().count();
+        let cps = ann.stream_cps.unwrap_or(self.cfg.stream_cps);
+        if cps <= 0.0 || total == 0 {
+            return total;
+        }
+        let elapsed = now.saturating_duration_since(ann.stream_started_at).as_secs_f32();
+        (ann.revealed_base + (elapsed * cps) as usize).min(total)
+    }
+
+    /// Screen-aware baseline font size: preserves full user font size on 1440p+ monitors,
+    /// gently scales down on smaller laptops/screens so cards never overwhelm the display.
+    pub fn screen_adapted_font(&self, work_area: Rect) -> f32 {
+        let scale = (work_area.h as f32 / 1280.0).clamp(0.68, 1.0);
+        (self.cfg.font_size * scale).clamp(12.0, 72.0)
+    }
+
+    /// Equal symmetrical padding around card text (matches renderer 1:1).
+    pub fn card_pad(font_size: f32) -> i32 {
+        (font_size * 0.92).round().clamp(16.0, 44.0) as i32
+    }
+
+    /// Measure card dimensions at an exact `font_size` with equal padding on all 4 sides.
+    /// Uses OS-native DirectWrite layout metrics on Windows so line breaks & padding match 1:1.
+    #[allow(clippy::too_many_arguments)]
+    pub fn measure_card_at(
+        &self,
+        title: &str,
+        text: &str,
+        kind: &str,
+        fixed_width: Option<i32>,
+        font_size: f32,
+        work_area: Rect,
+        plat: &dyn Platform,
+    ) -> (i32, i32) {
+        let screen_cap_w = ((work_area.w as f32 * 0.62) as i32).clamp(260, 1400);
+        let base_max_w = if let Some(fw) = fixed_width {
+            fw.clamp(220, screen_cap_w)
+        } else if kind == "note" || kind == "bubble" {
+            (self.cfg.max_card_width + 40).min(screen_cap_w)
+        } else {
+            self.cfg.max_card_width.min(screen_cap_w)
+        };
+
+        let pad = Self::card_pad(font_size);
+        let inner_w = (base_max_w - pad * 2).max(120);
+
+        let (body_w, body_h) = if text.is_empty() {
+            (120, (font_size * 1.32).ceil() as i32)
+        } else if let Some((mw, mh)) =
+            plat.measure_text(&self.cfg.font_family, font_size, false, text, inner_w as f32)
+        {
+            // Exact DirectWrite metrics + 4px caret headroom -> zero early wraps or wasted margin!
+            (mw.ceil() as i32 + 4, mh.ceil() as i32)
+        } else {
+            // Calibrated proportional fallback for non-Windows / headless unit tests
+            let char_w = (font_size * 0.48).max(6.0);
+            let line_h = (font_size * 1.32).ceil() as i32;
+            let max_chars_per_line = ((inner_w as f32) / char_w).floor().max(12.0) as usize;
+            let mut lines = 0usize;
+            let mut longest_line_px = 0i32;
+            for para in text.split('\n') {
+                let mut cur = 0usize;
+                for word in para.split_whitespace() {
+                    let wlen = word.chars().count();
+                    if cur == 0 {
+                        cur = wlen;
+                    } else if cur + 1 + wlen <= max_chars_per_line {
+                        cur += 1 + wlen;
+                    } else {
+                        lines += 1;
+                        longest_line_px = longest_line_px.max((cur as f32 * char_w).ceil() as i32);
+                        cur = wlen;
+                    }
+                }
+                lines += 1;
+                longest_line_px = longest_line_px.max((cur as f32 * char_w).ceil() as i32);
+            }
+            (longest_line_px + 4, lines as i32 * line_h)
+        };
+
+        let (title_w, title_h) = if title.is_empty() {
+            (0, 0)
+        } else {
+            let t_sz = (font_size * 0.62).clamp(11.0, 28.0);
+            let up = title.to_uppercase();
+            let base_th = (t_sz * 1.35).ceil() as i32;
+            if let Some((tw, th)) =
+                plat.measure_text(&self.cfg.font_family, t_sz, true, &up, inner_w as f32)
+            {
+                (tw.ceil() as i32 + 4, (th.ceil() as i32).max(base_th) + 8)
+            } else {
+                let tw = (up.chars().count() as f32 * (t_sz * 0.60 + 0.6)).ceil() as i32;
+                (tw + 4, base_th + 8)
+            }
+        };
+
+        let min_w = (font_size * 9.0).round().clamp(180.0, 380.0) as i32;
+        let w = fixed_width
+            .map(|fw| fw.clamp(220, screen_cap_w))
+            .unwrap_or_else(|| (body_w.max(title_w) + pad * 2).clamp(min_w, base_max_w));
+        let min_h = pad * 2 + (font_size * 1.30).ceil() as i32;
+        let h = (title_h + body_h + pad * 2).max(min_h);
+        (w, h)
+    }
+
+    /// Adapt font size & card dimensions so a card or bubble stack fits cleanly inside the
+    /// screen's non-obstruction budget (<=52% monitor height) with O(1) math (<0.05 ms).
+    pub fn fit_card_to_screen(
+        &self,
+        title: &str,
+        text: &str,
+        kind: &str,
+        fixed_width: Option<i32>,
+        work_area: Rect,
+        plat: &dyn Platform,
+    ) -> (f32, (i32, i32)) {
+        let mut sz = self.screen_adapted_font(work_area);
+        let max_h = ((work_area.h as f32) * 0.52) as i32;
+        for _ in 0..8 {
+            let dim = self.measure_card_at(title, text, kind, fixed_width, sz, work_area, plat);
+            if dim.1 <= max_h || sz <= 13.0 {
+                return (sz, dim);
+            }
+            sz = (sz * 0.88).max(13.0);
+        }
+        let dim = self.measure_card_at(title, text, kind, fixed_width, sz, work_area, plat);
+        (sz, dim)
+    }
+
+    pub fn say(&mut self, req: SayRequest, plat: &dyn Platform) -> Result<Value, String> {
+        let mut msgs: Vec<String> = Vec::new();
+        if let Some(list) = req.messages {
+            for m in list {
+                let t = m.trim().to_string();
+                if !t.is_empty() {
+                    msgs.push(t);
+                }
+            }
+        }
+        if let Some(single) = req.text {
+            let t = single.trim().to_string();
+            if !t.is_empty() {
+                msgs.push(t);
+            }
+        }
+        if msgs.is_empty() {
+            return Err("say requires non-empty `text` or `messages`".into());
+        }
+
+        let thread = req
+            .thread
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "reply".into());
+        let style = req.style.unwrap_or_else(|| "info".into());
+        let position = req.position.unwrap_or_else(|| "auto".into());
+        let pause_ms = req.pause_ms.unwrap_or(520);
+        let cps = req.stream_cps.unwrap_or(self.cfg.stream_cps);
+        let now = Instant::now();
+
+        let existing_in_thread: Vec<&Annotation> = self
+            .annotations
+            .iter()
+            .filter(|a| a.thread.as_deref() == Some(thread.as_str()))
+            .collect();
+        let is_new_thread = existing_in_thread.is_empty();
+
+        // Match width across every bubble in the thread for a sleek, bold uniform stack
+        let vs = plat.virtual_screen_rect();
+        let wa = plat.monitor_work_area(vs);
+        let eff_sz = self.screen_adapted_font(wa);
+        let screen_cap_w = ((wa.w as f32 * 0.62) as i32).clamp(280, 1400);
+        let title_first = req.title.unwrap_or_default();
+        let stack_width = if let Some(w) = req.width {
+            w.clamp(220, screen_cap_w)
+        } else if let Some(anchor) = self.threads.get(&thread) {
+            anchor.width.min(screen_cap_w)
+        } else {
+            let mut max_w = (self.cfg.max_card_width.min(screen_cap_w) as f32 * 0.85) as i32;
+            for (i, m) in msgs.iter().enumerate() {
+                let t = if i == 0 { title_first.as_str() } else { "" };
+                max_w = max_w.max(self.measure_card_at(t, m, "bubble", None, eff_sz, wa, plat).0);
+            }
+            max_w.clamp(280, (self.cfg.max_card_width + 40).min(screen_cap_w))
+        };
+
+        // Pick & lock quiet screen zone on brand-new thread
+        if is_new_thread || !self.threads.contains_key(&thread) {
+            let mut est_h = 0i32;
+            for (i, m) in msgs.iter().enumerate() {
+                let t = if i == 0 { title_first.as_str() } else { "" };
+                est_h += self.measure_card_at(t, m, "bubble", Some(stack_width), eff_sz, wa, plat).1 + 12;
+            }
+            let busy = plat.sample_visual_busy_grid(wa);
+            let existing_cards: Vec<Rect> = self
+                .solved
+                .iter()
+                .filter_map(|s| if s.visible { s.placement.as_ref().map(|p| p.card_rect) } else { None })
+                .collect();
+            let origin = solve_bubble_stack_origin(
+                (stack_width, est_h.max(80)),
+                wa,
+                &existing_cards,
+                busy.as_ref(),
+                &position,
+            );
+            self.threads.insert(
+                thread.clone(),
+                ThreadAnchor {
+                    origin_x: origin.x,
+                    origin_y: origin.y,
+                    width: stack_width,
+                    explicit_width: req.width,
+                    position,
+                },
+            );
+        }
+
+        // Schedule paced entrance right after the previous bubble finishes reading-speed stream + pause_ms
+        let mut next_appear = now;
+        if let Some(last) = existing_in_thread.last() {
+            let last_cps = last.stream_cps.unwrap_or(self.cfg.stream_cps);
+            let stream_ms = if last_cps > 0.0 {
+                ((last.text.chars().count() as f32 / last_cps) * 1000.0) as u64
+            } else {
+                0
+            };
+            let last_done = last.appear_at + Duration::from_millis(stream_ms + pause_ms);
+            if last_done > next_appear {
+                next_appear = last_done;
+            }
+        }
+
+        let mut created_ids = Vec::with_capacity(msgs.len());
+        for (i, msg) in msgs.into_iter().enumerate() {
+            let id = format!("say-{}-{}", thread, self.next_id);
+            self.next_id += 1;
+            let appear = next_appear;
+            let stream_ms = if cps > 0.0 {
+                ((msg.chars().count() as f32 / cps) * 1000.0) as u64
+            } else {
+                0
+            };
+            let expires_at = req
+                .ttl_ms
+                .filter(|&ms| ms > 0)
+                .map(|ms| appear + Duration::from_millis(stream_ms + ms));
+            let title = if is_new_thread && i == 0 {
+                title_first.clone()
+            } else {
+                String::new()
+            };
+
+            self.annotations.push(Annotation {
+                id: id.clone(),
+                kind: "bubble".into(),
+                thread: Some(thread.clone()),
+                target_style: "none".into(),
+                hwnd: None,
+                rel_target: Rect::new(0, 0, 0, 0),
+                rel_obstacles: Vec::new(),
+                title,
+                text: msg,
+                style: style.clone(),
+                prefer: "auto".into(),
+                fixed_width: Some(stack_width),
+                stream_cps: req.stream_cps,
+                pulse: false,
+                appear_at: appear,
+                stream_started_at: appear,
+                revealed_base: 0,
+                expires_at,
+                anim_card: None,
+                locked_focal: None,
+            });
+            created_ids.push(id);
+            next_appear = appear + Duration::from_millis(stream_ms + pause_ms);
+        }
+
+        Ok(json!({
+            "ok": true,
+            "thread": thread,
+            "ids": created_ids,
+            "width": stack_width,
+        }))
+    }
+
+    pub fn remove_thread(&mut self, thread: &str) -> Value {
+        let before = self.annotations.len();
+        self.annotations
+            .retain(|a| a.thread.as_deref() != Some(thread));
+        self.threads.remove(thread);
+        json!({ "ok": true, "removed": before - self.annotations.len(), "thread": thread })
+    }
+
+    pub fn upsert(&mut self, req: PointRequest, plat: &dyn Platform) -> Result<Value, String> {
+        let kind = req.kind.unwrap_or_else(|| "callout".into());
+        if !matches!(kind.as_str(), "callout" | "highlight" | "note") {
+            return Err(format!("invalid kind: {kind}"));
+        }
+        let id = match req.id {
+            Some(s) if !s.trim().is_empty() => s,
+            _ => {
+                let s = format!("ann-{}", self.next_id);
+                self.next_id += 1;
+                s
+            }
+        };
+
+        // Resolve window handle from explicit `hwnd` OR semantic `window` ("active" or title substring)
+        let mut resolved_hwnd = req.hwnd.filter(|&h| h != 0);
+        if resolved_hwnd.is_none()
+            && let Some(ref wspec) = req.window {
+                let wtrim = wspec.trim();
+                if wtrim.eq_ignore_ascii_case("active") || wtrim.eq_ignore_ascii_case("foreground") {
+                    resolved_hwnd = plat.foreground_window().filter(|&h| h != self.self_hwnd && h != 0);
+                    if resolved_hwnd.is_none() {
+                        return Err("no active foreground window found".into());
+                    }
+                } else if !wtrim.is_empty() {
+                    let needle = wtrim.to_lowercase();
+                    let wins = plat.list_visible_windows(self.self_hwnd);
+                    resolved_hwnd = wins
+                        .into_iter()
+                        .find(|w| w.title.to_lowercase().contains(&needle))
+                        .map(|w| w.hwnd);
+                    if resolved_hwnd.is_none() {
+                        return Err(format!("no visible window matching '{wtrim}'"));
+                    }
+                }
+            }
+
+        let now = Instant::now();
+        let (rel_target, rel_obstacles, win_rect_out) = if let Some(hwnd) = resolved_hwnd {
+            let winfo = plat.window_info(hwnd);
+            if !winfo.exists {
+                return Err(format!("window hwnd={hwnd} does not exist"));
+            }
+            let wr = winfo.rect;
+            let abs_target = if let Some(tr) = req.target_rect {
+                Rect::from_arr(tr)
+            } else if let Some(rr) = req.rel_rect {
+                rel_rect_in_bounds(wr, rr)
+            } else if let Some(rp) = req.rel_point {
+                rel_point_in_bounds(wr, rp)
+            } else if let Some(fp) = req.focal_point {
+                Rect::new(fp[0] - 10, fp[1] - 10, 20, 20)
+            } else {
+                anchor_rect_in_window(wr, req.anchor.as_deref().unwrap_or("center"))
+            };
+            let rel_t = Rect::new(abs_target.x - wr.x, abs_target.y - wr.y, abs_target.w, abs_target.h);
+            let rel_obs: Vec<Rect> = match req.obstacles {
+                Some(list) if !list.is_empty() => list
+                    .into_iter()
+                    .map(|o| Rect::new(o[0] - wr.x, o[1] - wr.y, o[2], o[3]))
+                    .collect(),
+                None if req.window.is_some() => {
+                    vec![Rect::new(12, 12, (wr.w - 24).max(10), (wr.h - 24).max(10))]
+                }
+                _ => Vec::new(),
+            };
+            (rel_t, rel_obs, Some(wr.to_arr()))
+        } else {
+            let vs = plat.virtual_screen_rect();
+            let wa = plat.monitor_work_area(vs);
+            let abs_target = if let Some(tr) = req.target_rect {
+                Rect::from_arr(tr)
+            } else if let Some(rr) = req.rel_rect {
+                rel_rect_in_bounds(wa, rr)
+            } else if let Some(rp) = req.rel_point {
+                rel_point_in_bounds(wa, rp)
+            } else if let Some(fp) = req.focal_point {
+                Rect::new(fp[0] - 10, fp[1] - 10, 20, 20)
+            } else {
+                Rect::new(wa.cx() - 10, wa.cy() - 10, 20, 20)
+            };
+            let rel_obs = req
+                .obstacles
+                .unwrap_or_default()
+                .into_iter()
+                .map(Rect::from_arr)
+                .collect();
+            (abs_target, rel_obs, None)
+        };
+
+        let target_style = req.target_style.unwrap_or_else(|| "auto".into());
+        let prefer = req.prefer.unwrap_or_else(|| {
+            if kind == "note" && resolved_hwnd.is_some() {
+                "margin".into()
+            } else {
+                "auto".into()
+            }
+        });
+        let expires_at = req
+            .ttl_ms
+            .filter(|&ms| ms > 0)
+            .map(|ms| now + Duration::from_millis(ms));
+
+        let ann = Annotation {
+            id: id.clone(),
+            kind,
+            thread: None,
+            target_style,
+            hwnd: resolved_hwnd,
+            rel_target,
+            rel_obstacles,
+            title: req.title.unwrap_or_default(),
+            text: req.text.unwrap_or_default(),
+            style: req.style.unwrap_or_else(|| "info".into()),
+            prefer,
+            fixed_width: None,
+            stream_cps: req.stream_cps,
+            pulse: req.pulse.unwrap_or(true),
+            appear_at: now,
+            stream_started_at: now,
+            revealed_base: 0,
+            expires_at,
+            anim_card: None,
+            locked_focal: None,
+        };
+
+        if let Some(pos) = self.annotations.iter().position(|a| a.id == id) {
+            self.annotations[pos] = ann;
+        } else {
+            self.annotations.push(ann);
+        }
+
+        Ok(json!({
+            "ok": true,
+            "id": id,
+            "mode": if resolved_hwnd.is_some() { "window" } else { "focal" },
+            "hwnd": resolved_hwnd,
+            "window_rect": win_rect_out,
+        }))
+    }
+
+    pub fn patch(&mut self, id: &str, req: PatchRequest) -> Result<Value, String> {
+        let now = Instant::now();
+        let idx = self
+            .annotations
+            .iter()
+            .position(|a| a.id == id)
+            .ok_or_else(|| format!("annotation not found: {id}"))?;
+        let cur_rev = self.revealed_len(&self.annotations[idx], now);
+        let ann = &mut self.annotations[idx];
+        if let Some(chunk) = req.append
+            && !chunk.is_empty() {
+                ann.revealed_base = cur_rev;
+                ann.stream_started_at = now;
+                ann.text.push_str(&chunk);
+            }
+        if let Some(full) = req.text {
+            ann.text = full;
+            ann.revealed_base = 0;
+            ann.stream_started_at = now;
+        }
+        if let Some(t) = req.title {
+            ann.title = t;
+        }
+        if let Some(s) = req.style {
+            ann.style = s;
+        }
+        if let Some(ms) = req.ttl_ms {
+            ann.expires_at = if ms > 0 {
+                Some(now + std::time::Duration::from_millis(ms))
+            } else {
+                None
+            };
+        }
+        Ok(json!({ "ok": true, "id": id, "text_len": ann.text.chars().count() }))
+    }
+
+    pub fn remove(&mut self, id: &str) -> Value {
+        let before = self.annotations.len();
+        self.annotations.retain(|a| a.id != id);
+        json!({ "ok": true, "removed": self.annotations.len() < before })
+    }
+
+    pub fn clear(&mut self) -> Value {
+        let n = self.annotations.len();
+        self.annotations.clear();
+        self.threads.clear();
+        self.solved.clear();
+        json!({ "ok": true, "cleared": n })
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn has_active_animations(&self, now: Instant) -> bool {
+        // Keep 60Hz animation timer alive while any staggered bubble is waiting to appear!
+        if self.annotations.iter().any(|a| now < a.appear_at) {
+            return true;
+        }
+        for s in &self.solved {
+            if !s.visible {
+                continue;
+            }
+            let age_ms = now.saturating_duration_since(s.appear_at).as_millis() as u32;
+            let max_anim = (self.cfg.entrance_ms + 80).max(if s.pulse && self.cfg.pulse_enabled { 920 } else { 300 });
+            if age_ms < max_anim {
+                return true;
+            }
+            if s.revealed_chars < s.text.chars().count() {
+                return true;
+            }
+            if let Some(exp) = s.expires_at
+                && exp.saturating_duration_since(now).as_millis() < 350 {
+                    return true;
+                }
+            if let (Some(pl), Some(anim)) = (&s.placement, s.anim_card) {
+                let cr = pl.card_rect.to_arr();
+                if (0..4).any(|i| (anim[i] - cr[i] as f64).abs() > 0.6) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn step_animations(&mut self, now: Instant) -> bool {
+        let mut need_recompute = false;
+        // Detect any staggered bubble whose appear_at just crossed `now` -> trigger recompute!
+        for ann in &self.annotations {
+            if now >= ann.appear_at && !self.solved.iter().any(|s| s.ann_id == ann.id && s.visible) && ann.kind == "bubble" {
+                need_recompute = true;
+            }
+        }
+        for s in &mut self.solved {
+            if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == s.ann_id) {
+                let total = ann.text.chars().count();
+                let cps = ann.stream_cps.unwrap_or(self.cfg.stream_cps);
+                s.revealed_chars = if now < ann.appear_at {
+                    0
+                } else if cps <= 0.0 || total == 0 {
+                    total
+                } else {
+                    let elapsed = now.saturating_duration_since(ann.stream_started_at).as_secs_f32();
+                    (ann.revealed_base + (elapsed * cps) as usize).min(total)
+                };
+                if let Some(pl) = &s.placement {
+                    let cr = pl.card_rect.to_arr();
+                    let anim = ann.anim_card.get_or_insert([cr[0] as f64, cr[1] as f64, cr[2] as f64, cr[3] as f64]);
+                    for i in 0..4 {
+                        anim[i] += (cr[i] as f64 - anim[i]) * 0.28;
+                    }
+                    s.anim_card = Some(*anim);
+                }
+            }
+        }
+        need_recompute
+    }
+
+    pub fn recompute_scene(&mut self, plat: &dyn Platform) {
+        let now = Instant::now();
+        let mut dead_ids: Vec<String> = Vec::new();
+        let mut placed_cards: Vec<Rect> = Vec::new();
+        let mut solved: Vec<SolvedItem> = Vec::new();
+
+        let mut win_cache: HashMap<i64, WindowInfo> = HashMap::new();
+        let mut occ_cache: HashMap<i64, Vec<Rect>> = HashMap::new();
+        let mut desktop_wins: Option<Vec<Rect>> = None;
+
+        let gutter = self.cfg.gutter;
+        let self_hwnd = self.self_hwnd;
+        let bubble_gap = 12i32;
+
+        // Pre-pass: compute adaptive font size, matched width & collision-free top_y for every bubble thread!
+        let vs_default = plat.virtual_screen_rect();
+        let wa_default = plat.monitor_work_area(vs_default);
+        let mut thread_plan: HashMap<String, (i32, i32, i32, f32, String)> = HashMap::new(); // (x, next_y, width, eff_font, pos)
+        {
+            let mut by_thread: HashMap<String, Vec<usize>> = HashMap::new();
+            for (idx, ann) in self.annotations.iter().enumerate() {
+                if ann.kind == "bubble" && now >= ann.appear_at {
+                    if let Some(exp) = ann.expires_at
+                        && now >= exp {
+                            continue;
+                        }
+                    let tk = ann.thread.clone().unwrap_or_else(|| "reply".into());
+                    by_thread.entry(tk).or_default().push(idx);
+                }
+            }
+            for (tk, idxs) in by_thread {
+                let anchor = self.threads.get(&tk).cloned().unwrap_or(ThreadAnchor {
+                    origin_x: wa_default.right() - 28 - self.cfg.max_card_width,
+                    origin_y: wa_default.y + 60,
+                    width: self.cfg.max_card_width,
+                    explicit_width: None,
+                    position: "auto".into(),
+                });
+                let screen_cap_w = ((wa_default.w as f32 * 0.62) as i32).clamp(260, 1400);
+                let max_stack_h = ((wa_default.h as f32) * 0.78) as i32;
+
+                // Adapt font size & live width so the ENTIRE stack responds immediately to settings
+                // and fits comfortably without obstructing or colliding!
+                let mut eff_sz = self.screen_adapted_font(wa_default);
+                let mut width = anchor.explicit_width.unwrap_or(anchor.width).clamp(240, screen_cap_w);
+                let mut total_h = 0i32;
+                for _ in 0..8 {
+                    if anchor.explicit_width.is_none() {
+                        let mut dyn_w = (self.cfg.max_card_width.min(screen_cap_w) as f32 * 0.85) as i32;
+                        for &ai in &idxs {
+                            let a = &self.annotations[ai];
+                            dyn_w = dyn_w.max(
+                                self.measure_card_at(&a.title, &a.text, "bubble", None, eff_sz, wa_default, plat).0,
+                            );
+                        }
+                        width = dyn_w.clamp(280, (self.cfg.max_card_width + 40).min(screen_cap_w));
+                    }
+                    total_h = 0;
+                    for (k, &ai) in idxs.iter().enumerate() {
+                        let a = &self.annotations[ai];
+                        total_h += self
+                            .measure_card_at(&a.title, &a.text, "bubble", Some(width), eff_sz, wa_default, plat)
+                            .1;
+                        if k + 1 < idxs.len() {
+                            total_h += bubble_gap;
+                        }
+                    }
+                    if total_h <= max_stack_h || eff_sz <= 13.0 {
+                        break;
+                    }
+                    eff_sz = (eff_sz * 0.88).max(13.0);
+                }
+
+                // Preserve right-edge alignment when right-side stacks grow wider, and shift whole stack
+                // upward cleanly if it would touch the bottom edge (prevents piling!).
+                let raw_x = if anchor.position.ends_with("right") || anchor.origin_x > wa_default.cx() {
+                    wa_default.right() - 28 - width
+                } else {
+                    anchor.origin_x
+                };
+                let x = raw_x.clamp(wa_default.x + 20, (wa_default.right() - 20 - width).max(wa_default.x + 20));
+                let top_y = anchor
+                    .origin_y
+                    .min(wa_default.bottom() - 20 - total_h)
+                    .max(wa_default.y + 20);
+                thread_plan.insert(tk, (x, top_y, width, eff_sz, anchor.position));
+            }
+        }
+
+        for idx in 0..self.annotations.len() {
+            if let Some(exp) = self.annotations[idx].expires_at
+                && now >= exp {
+                    dead_ids.push(self.annotations[idx].id.clone());
+                    continue;
+                }
+
+            let rev = self.revealed_len(&self.annotations[idx], now);
+            let is_bubble = self.annotations[idx].kind == "bubble";
+
+            // --- Arrow-less floating bubble / multi-bubble thread stack ---
+            if is_bubble {
+                let ready = now >= self.annotations[idx].appear_at;
+                let th_key = self.annotations[idx].thread.clone().unwrap_or_else(|| "reply".into());
+                let (bx, by, bw, eff_sz, pos_label) = thread_plan
+                    .get(&th_key)
+                    .cloned()
+                    .unwrap_or((wa_default.right() - 28 - self.cfg.max_card_width, wa_default.y + 60, self.cfg.max_card_width, self.screen_adapted_font(wa_default), "auto".into()));
+                let (_, bh) = self.measure_card_at(
+                    &self.annotations[idx].title,
+                    &self.annotations[idx].text,
+                    "bubble",
+                    Some(bw),
+                    eff_sz,
+                    wa_default,
+                    plat,
+                );
+                let ann = &mut self.annotations[idx];
+                let rect = Rect::new(bx, by, bw, bh);
+                if ready {
+                    if let Some(tp) = thread_plan.get_mut(&th_key) {
+                        tp.1 = rect.bottom() + bubble_gap;
+                    }
+                    placed_cards.push(rect);
+                }
+                let pl = Placement {
+                    card_rect: rect,
+                    side: format!("bubble_{pos_label}"),
+                    arrow_from: [0, 0],
+                    arrow_to: [0, 0],
+                    uses_leader: false,
+                };
+                solved.push(SolvedItem {
+                    ann_id: ann.id.clone(),
+                    kind: ann.kind.clone(),
+                    thread: ann.thread.clone(),
+                    target_style: "none".into(),
+                    mode: "bubble",
+                    hwnd: None,
+                    title: ann.title.clone(),
+                    text: ann.text.clone(),
+                    style: ann.style.clone(),
+                    pulse: false,
+                    appear_at: ann.appear_at,
+                    expires_at: ann.expires_at,
+                    window_rect: wa_default,
+                    target_rect: rect,
+                    placement: if ready { Some(pl) } else { None },
+                    anim_card: ann.anim_card,
+                    visible: ready,
+                    occluded: false,
+                    minimized: false,
+                    revealed_chars: rev,
+                    effective_font_size: eff_sz,
+                });
+                continue;
+            }
+
+            let target_wa = if let Some(h) = self.annotations[idx].hwnd {
+                let wi = win_cache.entry(h).or_insert_with(|| plat.window_info(h));
+                plat.monitor_work_area(wi.rect)
+            } else {
+                plat.monitor_work_area(self.annotations[idx].rel_target)
+            };
+            let (eff_sz, card_size) = self.fit_card_to_screen(
+                &self.annotations[idx].title,
+                &self.annotations[idx].text,
+                &self.annotations[idx].kind,
+                self.annotations[idx].fixed_width,
+                target_wa,
+                plat,
+            );
+            let ann = &mut self.annotations[idx];
+
+            if ann.hwnd.is_none() {
+                // --- Windowless focal-point mode (locked once placed so our own card never causes bounce!) ---
+                let target_rect = ann.rel_target;
+                let work_area = plat.monitor_work_area(target_rect);
+                let mut placement: Option<Placement> = None;
+
+                if ann.kind == "callout" || ann.kind == "note" {
+                    let pl = if let Some((old_sz, ref old_pl)) = ann.locked_focal {
+                        if !placed_cards.iter().any(|&pr| intersect_area(old_pl.card_rect, pr) > 0) {
+                            if old_sz == card_size {
+                                old_pl.clone()
+                            } else {
+                                let grown = clamp_rect(
+                                    Rect::new(old_pl.card_rect.x, old_pl.card_rect.y, card_size.0, card_size.1),
+                                    work_area,
+                                    14,
+                                );
+                                let (pf, pt) = compute_leader_points(grown, target_rect);
+                                let updated = Placement {
+                                    card_rect: grown,
+                                    side: old_pl.side.clone(),
+                                    arrow_from: pf,
+                                    arrow_to: pt,
+                                    uses_leader: true,
+                                };
+                                ann.locked_focal = Some((card_size, updated.clone()));
+                                updated
+                            }
+                        } else {
+                            let busy = plat.sample_visual_busy_grid(work_area);
+                            if busy.is_none() && desktop_wins.is_none() {
+                                desktop_wins = Some(
+                                    plat.list_visible_windows(self_hwnd)
+                                        .into_iter()
+                                        .map(|w| Rect::from_arr(w.rect))
+                                        .collect(),
+                                );
+                            }
+                            let mut obs = ann.rel_obstacles.clone();
+                            if let Some(ref dw) = desktop_wins {
+                                obs.extend_from_slice(dw);
+                            }
+                            let p = solve_focal_placement(
+                                target_rect,
+                                card_size,
+                                work_area,
+                                &obs,
+                                &placed_cards,
+                                &ann.prefer,
+                                busy.as_ref(),
+                                gutter,
+                            );
+                            ann.locked_focal = Some((card_size, p.clone()));
+                            p
+                        }
+                    } else {
+                        let busy = plat.sample_visual_busy_grid(work_area);
+                        if busy.is_none() && desktop_wins.is_none() {
+                            desktop_wins = Some(
+                                plat.list_visible_windows(self_hwnd)
+                                    .into_iter()
+                                    .map(|w| Rect::from_arr(w.rect))
+                                    .collect(),
+                            );
+                        }
+                        let mut obs = ann.rel_obstacles.clone();
+                        if let Some(ref dw) = desktop_wins {
+                            obs.extend_from_slice(dw);
+                        }
+                        let p = solve_focal_placement(
+                            target_rect,
+                            card_size,
+                            work_area,
+                            &obs,
+                            &placed_cards,
+                            &ann.prefer,
+                            busy.as_ref(),
+                            gutter,
+                        );
+                        ann.locked_focal = Some((card_size, p.clone()));
+                        p
+                    };
+                    placed_cards.push(pl.card_rect);
+                    placement = Some(pl);
+                }
+
+                solved.push(SolvedItem {
+                    ann_id: ann.id.clone(),
+                    kind: ann.kind.clone(),
+                    thread: None,
+                    target_style: ann.target_style.clone(),
+                    mode: "focal",
+                    hwnd: None,
+                    title: ann.title.clone(),
+                    text: ann.text.clone(),
+                    style: ann.style.clone(),
+                    pulse: ann.pulse,
+                    appear_at: ann.appear_at,
+                    expires_at: ann.expires_at,
+                    window_rect: work_area,
+                    target_rect,
+                    placement,
+                    anim_card: ann.anim_card,
+                    visible: true,
+                    occluded: false,
+                    minimized: false,
+                    revealed_chars: rev,
+                    effective_font_size: eff_sz,
+                });
+                continue;
+            }
+
+            // --- Window-anchored mode ---
+            let hwnd = ann.hwnd.unwrap();
+            let winfo = win_cache
+                .entry(hwnd)
+                .or_insert_with(|| plat.window_info(hwnd))
+                .clone();
+            if !winfo.exists {
+                dead_ids.push(ann.id.clone());
+                continue;
+            }
+            let wr = winfo.rect;
+            let target_rect = Rect::new(
+                wr.x + ann.rel_target.x,
+                wr.y + ann.rel_target.y,
+                ann.rel_target.w,
+                ann.rel_target.h,
+            );
+
+            if !winfo.visible || winfo.minimized {
+                solved.push(SolvedItem {
+                    ann_id: ann.id.clone(),
+                    kind: ann.kind.clone(),
+                    thread: None,
+                    target_style: ann.target_style.clone(),
+                    mode: "window",
+                    hwnd: Some(hwnd),
+                    title: ann.title.clone(),
+                    text: ann.text.clone(),
+                    style: ann.style.clone(),
+                    pulse: ann.pulse,
+                    appear_at: ann.appear_at,
+                    expires_at: ann.expires_at,
+                    window_rect: wr,
+                    target_rect,
+                    placement: None,
+                    anim_card: ann.anim_card,
+                    visible: false,
+                    occluded: false,
+                    minimized: winfo.minimized,
+                    revealed_chars: rev,
+                    effective_font_size: eff_sz,
+                });
+                continue;
+            }
+
+            let occluders = occ_cache
+                .entry(hwnd)
+                .or_insert_with(|| plat.occluding_rects(hwnd, self_hwnd));
+            if is_target_occluded(target_rect, occluders, 0.55) {
+                solved.push(SolvedItem {
+                    ann_id: ann.id.clone(),
+                    kind: ann.kind.clone(),
+                    thread: None,
+                    target_style: ann.target_style.clone(),
+                    mode: "window",
+                    hwnd: Some(hwnd),
+                    title: ann.title.clone(),
+                    text: ann.text.clone(),
+                    style: ann.style.clone(),
+                    pulse: ann.pulse,
+                    appear_at: ann.appear_at,
+                    expires_at: ann.expires_at,
+                    window_rect: wr,
+                    target_rect,
+                    placement: None,
+                    anim_card: ann.anim_card,
+                    visible: false,
+                    occluded: true,
+                    minimized: false,
+                    revealed_chars: rev,
+                    effective_font_size: eff_sz,
+                });
+                continue;
+            }
+
+            let mut placement: Option<Placement> = None;
+            if ann.kind == "callout" || ann.kind == "note" {
+                let work_area = plat.monitor_work_area(wr);
+                let obs_abs: Vec<Rect> = ann
+                    .rel_obstacles
+                    .iter()
+                    .map(|o| Rect::new(wr.x + o.x, wr.y + o.y, o.w, o.h))
+                    .collect();
+                let mut pl = solve_callout_placement(
+                    wr,
+                    target_rect,
+                    card_size,
+                    work_area,
+                    &obs_abs,
+                    &placed_cards,
+                    &ann.prefer,
+                    gutter,
+                );
+                // When window is maximized & has no outside margin ("dock"), use visual blank-space
+                // near the target (locked to window offset so it never bounces) instead of a 1500px corner laser!
+                if pl.side == "dock" {
+                    if let Some((old_sz, ref old_pl)) = ann.locked_focal {
+                        let shifted = clamp_rect(
+                            Rect::new(wr.x + old_pl.card_rect.x, wr.y + old_pl.card_rect.y, card_size.0, card_size.1),
+                            work_area,
+                            14,
+                        );
+                        let (pf, pt) = compute_leader_points(shifted, target_rect);
+                        pl = Placement {
+                            card_rect: shifted,
+                            side: old_pl.side.clone(),
+                            arrow_from: pf,
+                            arrow_to: pt,
+                            uses_leader: true,
+                        };
+                        if old_sz != card_size {
+                            let rel_pl = Placement {
+                                card_rect: Rect::new(shifted.x - wr.x, shifted.y - wr.y, shifted.w, shifted.h),
+                                ..pl.clone()
+                            };
+                            ann.locked_focal = Some((card_size, rel_pl));
+                        }
+                    } else if let Some(busy) = plat.sample_visual_busy_grid(work_area) {
+                        pl = solve_focal_placement(
+                            target_rect,
+                            card_size,
+                            work_area,
+                            &[],
+                            &placed_cards,
+                            &ann.prefer,
+                            Some(&busy),
+                            gutter,
+                        );
+                        let rel_pl = Placement {
+                            card_rect: Rect::new(pl.card_rect.x - wr.x, pl.card_rect.y - wr.y, pl.card_rect.w, pl.card_rect.h),
+                            ..pl.clone()
+                        };
+                        ann.locked_focal = Some((card_size, rel_pl));
+                    }
+                } else {
+                    ann.locked_focal = None;
+                }
+                placed_cards.push(pl.card_rect);
+                placement = Some(pl);
+            }
+
+            solved.push(SolvedItem {
+                ann_id: ann.id.clone(),
+                kind: ann.kind.clone(),
+                thread: None,
+                target_style: ann.target_style.clone(),
+                mode: "window",
+                hwnd: Some(hwnd),
+                title: ann.title.clone(),
+                text: ann.text.clone(),
+                style: ann.style.clone(),
+                pulse: ann.pulse,
+                appear_at: ann.appear_at,
+                expires_at: ann.expires_at,
+                window_rect: wr,
+                target_rect,
+                placement,
+                anim_card: ann.anim_card,
+                visible: true,
+                occluded: false,
+                minimized: false,
+                revealed_chars: rev,
+                effective_font_size: eff_sz,
+            });
+        }
+
+        // --- Global self-correction pass per monitor (excludes stacked bubbles so thread alignment stays razor-straight) ---
+        let mut by_monitor: HashMap<Rect, Vec<usize>> = HashMap::new();
+        for (i, s) in solved.iter().enumerate() {
+            if s.visible && s.placement.is_some() && s.kind != "bubble" {
+                let wa = plat.monitor_work_area(s.target_rect);
+                by_monitor.entry(wa).or_default().push(i);
+            }
+        }
+        for (wa, indices) in by_monitor {
+            if indices.len() <= 1 {
+                continue;
+            }
+            let raw_cards: Vec<Rect> = indices
+                .iter()
+                .map(|&i| solved[i].placement.as_ref().unwrap().card_rect)
+                .collect();
+            let all_targets: Vec<Rect> = indices.iter().map(|&i| solved[i].target_rect).collect();
+            let relaxed = resolve_card_overlaps(&raw_cards, &all_targets, wa, gutter, 12, 24);
+            for (idx_pos, &si) in indices.iter().enumerate() {
+                let new_r = relaxed[idx_pos];
+                let item = &mut solved[si];
+                if let Some(ref mut pl) = item.placement
+                    && new_r != pl.card_rect {
+                        let (pf, pt) = compute_leader_points(new_r, item.target_rect);
+                        pl.card_rect = new_r;
+                        pl.arrow_from = pf;
+                        pl.arrow_to = pt;
+                        if item.hwnd.is_none()
+                            && let Some(ann) = self.annotations.iter_mut().find(|a| a.id == item.ann_id)
+                                && let Some((sz, _)) = ann.locked_focal {
+                                    ann.locked_focal = Some((sz, pl.clone()));
+                                }
+                    }
+            }
+        }
+
+        // Update spring-smoothed visual rects
+        for s in &mut solved {
+            if s.visible
+                && let Some(pl) = &s.placement {
+                    let cr = pl.card_rect.to_arr();
+                    if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == s.ann_id) {
+                        let anim = ann.anim_card.get_or_insert([
+                            cr[0] as f64,
+                            cr[1] as f64,
+                            cr[2] as f64,
+                            cr[3] as f64,
+                        ]);
+                        for i in 0..4 {
+                            anim[i] += (cr[i] as f64 - anim[i]) * 0.28;
+                        }
+                        s.anim_card = Some(*anim);
+                    }
+                }
+        }
+
+        if !dead_ids.is_empty() {
+            self.annotations.retain(|a| !dead_ids.contains(&a.id));
+        }
+        self.solved = solved;
+    }
+
+    pub fn debug_scene(&mut self, plat: &dyn Platform) -> Value {
+        self.recompute_scene(plat);
+        let items: Vec<DebugSceneItem> = self
+            .solved
+            .iter()
+            .map(|s| DebugSceneItem {
+                id: s.ann_id.clone(),
+                kind: s.kind.clone(),
+                thread: s.thread.clone(),
+                target_style: s.target_style.clone(),
+                mode: s.mode,
+                hwnd: s.hwnd,
+                title: s.title.clone(),
+                text: s.text.clone(),
+                revealed_chars: s.revealed_chars,
+                effective_font_size: s.effective_font_size,
+                style: s.style.clone(),
+                window_rect: s.window_rect.to_arr(),
+                target_rect: s.target_rect.to_arr(),
+                visible: s.visible,
+                occluded: s.occluded,
+                minimized: s.minimized,
+                side: s.placement.as_ref().map(|p| p.side.clone()),
+                card_rect: s.placement.as_ref().map(|p| p.card_rect.to_arr()),
+                arrow_from: s.placement.as_ref().map(|p| p.arrow_from),
+                arrow_to: s.placement.as_ref().map(|p| p.arrow_to),
+            })
+            .collect();
+        json!({
+            "virtual_screen": plat.virtual_screen_rect().to_arr(),
+            "count": items.len(),
+            "config": self.cfg,
+            "items": items,
+        })
+    }
+}
+
+fn rel_point_in_bounds(bounds: Rect, rp: [f32; 2]) -> Rect {
+    let u = rp[0].clamp(0.0, 1.0);
+    let v = rp[1].clamp(0.0, 1.0);
+    let px = bounds.x + (u * bounds.w as f32).round() as i32;
+    let py = bounds.y + (v * bounds.h as f32).round() as i32;
+    Rect::new(px - 10, py - 10, 20, 20)
+}
+
+fn rel_rect_in_bounds(bounds: Rect, rr: [f32; 4]) -> Rect {
+    let u1 = rr[0].clamp(0.0, 1.0);
+    let v1 = rr[1].clamp(0.0, 1.0);
+    let u2 = rr[2].clamp(u1, 1.0);
+    let v2 = rr[3].clamp(v1, 1.0);
+    let x1 = bounds.x + (u1 * bounds.w as f32).round() as i32;
+    let y1 = bounds.y + (v1 * bounds.h as f32).round() as i32;
+    let w = ((u2 - u1) * bounds.w as f32).round().max(16.0) as i32;
+    let h = ((v2 - v1) * bounds.h as f32).round().max(12.0) as i32;
+    Rect::new(x1, y1, w, h)
+}
+
+fn anchor_rect_in_window(wr: Rect, anchor: &str) -> Rect {
+    let aw = 140.min((wr.w / 3).max(24));
+    let ah = 36.min((wr.h / 4).max(20));
+    match anchor {
+        "top-left" => Rect::new(wr.x + 24, wr.y + 44, aw, ah),
+        "top-right" => Rect::new(wr.right() - aw - 24, wr.y + 44, aw, ah),
+        "bottom-left" => Rect::new(wr.x + 24, wr.bottom() - ah - 24, aw, ah),
+        "bottom-right" => Rect::new(wr.right() - aw - 24, wr.bottom() - ah - 24, aw, ah),
+        "top" => Rect::new(wr.cx() - aw / 2, wr.y + 44, aw, ah),
+        "bottom" => Rect::new(wr.cx() - aw / 2, wr.bottom() - ah - 24, aw, ah),
+        _ => Rect::new(wr.cx() - aw / 2, wr.cy() - ah / 2, aw, ah),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::BusyGrid;
+    use crate::platform::VisibleWindow;
+    use std::sync::Mutex;
+
+    struct MockPlatform {
+        win_rect: Mutex<Rect>,
+        visible: Mutex<bool>,
+        occluders: Mutex<Vec<Rect>>,
+    }
+
+    impl MockPlatform {
+        fn new(r: Rect) -> Self {
+            Self {
+                win_rect: Mutex::new(r),
+                visible: Mutex::new(true),
+                occluders: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Platform for MockPlatform {
+        fn virtual_screen_rect(&self) -> Rect {
+            Rect::new(0, 0, 1920, 1080)
+        }
+        fn window_info(&self, hwnd: i64) -> WindowInfo {
+            let r = *self.win_rect.lock().unwrap();
+            let vis = *self.visible.lock().unwrap();
+            WindowInfo { hwnd, rect: r, exists: hwnd == 42, visible: vis, minimized: !vis }
+        }
+        fn occluding_rects(&self, _t: i64, _ig: i64) -> Vec<Rect> {
+            self.occluders.lock().unwrap().clone()
+        }
+        fn monitor_work_area(&self, _r: Rect) -> Rect {
+            Rect::new(0, 0, 1920, 1040)
+        }
+        fn list_visible_windows(&self, _ig: i64) -> Vec<VisibleWindow> {
+            let r = *self.win_rect.lock().unwrap();
+            vec![VisibleWindow { hwnd: 42, title: "Google Chrome - Ops Portal".into(), rect: r.to_arr() }]
+        }
+        fn foreground_window(&self) -> Option<i64> {
+            Some(42)
+        }
+        fn sample_visual_busy_grid(&self, _wa: Rect) -> Option<BusyGrid> {
+            Some(BusyGrid { cols: 16, rows: 8, cells: vec![0.0; 128] })
+        }
+    }
+
+    fn fresh_state() -> OverlayState {
+        let p = std::env::temp_dir().join(format!("so-state-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        OverlayState::new(p)
+    }
+
+    #[test]
+    fn semantic_window_substring_tracks_moves_and_flips() {
+        let plat = MockPlatform::new(Rect::new(400, 200, 420, 280));
+        let mut st = fresh_state();
+        let res = st
+            .upsert(
+                PointRequest {
+                    id: Some("w1".into()),
+                    kind: Some("callout".into()),
+                    hwnd: None,
+                    window: Some("chrome".into()),
+                    target_rect: None,
+                    focal_point: None,
+                    rel_point: None,
+                    rel_rect: None,
+                    anchor: Some("center".into()),
+                    target_style: None,
+                    obstacles: None,
+                    title: Some("NAV".into()),
+                    text: Some("Check the second invoice".into()),
+                    style: Some("info".into()),
+                    prefer: None,
+                    stream_cps: Some(0.0),
+                    pulse: Some(true),
+                    ttl_ms: None,
+                },
+                &plat,
+            )
+            .unwrap();
+        assert_eq!(res["hwnd"], 42);
+        let sc1 = st.debug_scene(&plat);
+        assert_eq!(sc1["items"][0]["side"], "out_right");
+
+        // Move Chrome to far right edge -> auto-flips to out_left!
+        *plat.win_rect.lock().unwrap() = Rect::new(1480, 200, 420, 280);
+        let sc2 = st.debug_scene(&plat);
+        assert_eq!(sc2["items"][0]["side"], "out_left");
+        assert_eq!(sc2["items"][0]["visible"], true);
+
+        // Cover Chrome -> hides cleanly!
+        *plat.occluders.lock().unwrap() = vec![Rect::new(1460, 180, 460, 320)];
+        let sc3 = st.debug_scene(&plat);
+        assert_eq!(sc3["items"][0]["occluded"], true);
+        assert_eq!(sc3["items"][0]["visible"], false);
+    }
+
+    #[test]
+    fn focal_cluster_self_corrects_and_streams_patch() {
+        let plat = MockPlatform::new(Rect::new(0, 0, 1920, 1040));
+        let mut st = fresh_state();
+        for i in 0..4 {
+            st.upsert(
+                PointRequest {
+                    id: Some(format!("f{i}")),
+                    kind: Some("callout".into()),
+                    hwnd: None,
+                    window: None,
+                    target_rect: None,
+                    focal_point: Some([960 + i * 16, 520 + i * 12]),
+                    rel_point: None,
+                    rel_rect: None,
+                    anchor: None,
+                    target_style: None,
+                    obstacles: None,
+                    title: Some(format!("PT {i}")),
+                    text: Some("Initial chunk ".into()),
+                    style: Some("action".into()),
+                    prefer: None,
+                    stream_cps: Some(0.0),
+                    pulse: Some(true),
+                    ttl_ms: None,
+                },
+                &plat,
+            )
+            .unwrap();
+        }
+        st.patch(
+            "f0",
+            PatchRequest {
+                append: Some("appended live token stream.".into()),
+                text: None,
+                title: None,
+                style: None,
+                ttl_ms: None,
+            },
+        )
+        .unwrap();
+
+        let sc = st.debug_scene(&plat);
+        let items = sc["items"].as_array().unwrap();
+        assert_eq!(items.len(), 4);
+        assert!(items[0]["text"].as_str().unwrap().ends_with("appended live token stream."));
+        let rects: Vec<Rect> = items
+            .iter()
+            .map(|it| {
+                let a = it["card_rect"].as_array().unwrap();
+                Rect::new(
+                    a[0].as_i64().unwrap() as i32,
+                    a[1].as_i64().unwrap() as i32,
+                    a[2].as_i64().unwrap() as i32,
+                    a[3].as_i64().unwrap() as i32,
+                )
+            })
+            .collect();
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                assert_eq!(intersect_area(rects[i], rects[j]), 0, "overlap {i}&{j}");
+            }
+        }
+    }
+
+    #[test]
+    fn maximized_window_uses_visual_blank_space_near_target() {
+        let plat = MockPlatform::new(Rect::new(0, 0, 1920, 1040));
+        let mut st = fresh_state();
+        st.upsert(
+            PointRequest {
+                id: Some("max-win".into()),
+                kind: Some("callout".into()),
+                hwnd: None,
+                window: Some("active".into()),
+                target_rect: None,
+                focal_point: None,
+                rel_point: None,
+                rel_rect: None,
+                anchor: Some("center".into()),
+                target_style: None,
+                obstacles: None,
+                title: Some("MAXIMIZED".into()),
+                text: Some("Short arrow near target instead of far corner!".into()),
+                style: Some("info".into()),
+                prefer: None,
+                stream_cps: Some(0.0),
+                pulse: Some(true),
+                ttl_ms: None,
+            },
+            &plat,
+        )
+        .unwrap();
+        let sc = st.debug_scene(&plat);
+        let it = &sc["items"][0];
+        let side = it["side"].as_str().unwrap();
+        assert!(side.starts_with("focal_"), "expected near-target visual slot on maximized window, got {side}");
+        let cr = it["card_rect"].as_array().unwrap();
+        let tr = it["target_rect"].as_array().unwrap();
+        let dist = (cr[0].as_i64().unwrap() - tr[0].as_i64().unwrap()).abs()
+            + (cr[1].as_i64().unwrap() - tr[1].as_i64().unwrap()).abs();
+        assert!(dist < 420, "expected short ergonomic arrow (<420px), got {dist}px");
+    }
+
+    #[test]
+    fn say_multi_bubble_stack_matches_width_and_staggers() {
+        let plat = MockPlatform::new(Rect::new(0, 0, 1920, 1040));
+        let mut st = fresh_state();
+        let res = st
+            .say(
+                SayRequest {
+                    thread: Some("chat".into()),
+                    title: Some("SIDELINE".into()),
+                    text: None,
+                    messages: Some(vec![
+                        "First concise reply bubble.".into(),
+                        "Second follow-up bubble right underneath.".into(),
+                        "Third wrap-up.".into(),
+                    ]),
+                    style: Some("info".into()),
+                    position: Some("top-right".into()),
+                    pause_ms: Some(400),
+                    width: Some(320),
+                    stream_cps: Some(40.0),
+                    ttl_ms: None,
+                },
+                &plat,
+            )
+            .unwrap();
+        assert_eq!(res["ids"].as_array().unwrap().len(), 3);
+        assert_eq!(res["width"], 320);
+
+        // Immediately: bubble 0 visible, bubbles 1 & 2 staggered in the future!
+        assert!(st.annotations[1].appear_at > st.annotations[0].appear_at);
+        assert!(st.annotations[2].appear_at > st.annotations[1].appear_at);
+        assert_eq!(st.annotations[0].title, "SIDELINE");
+        assert_eq!(st.annotations[1].title, "");
+
+        // Force all 3 appear_at to now and verify exact vertical stack alignment & identical width!
+        let now = Instant::now();
+        for a in &mut st.annotations {
+            a.appear_at = now;
+        }
+        let sc = st.debug_scene(&plat);
+        let items = sc["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        let r0 = items[0]["card_rect"].as_array().unwrap();
+        let r1 = items[1]["card_rect"].as_array().unwrap();
+        let r2 = items[2]["card_rect"].as_array().unwrap();
+        assert_eq!(r0[0], r1[0]); // exact same X!
+        assert_eq!(r1[0], r2[0]);
+        assert_eq!(r0[2], 320);   // exact same matched width!
+        assert_eq!(r1[2], 320);
+        assert_eq!(r2[2], 320);
+        assert_eq!(r1[1].as_i64().unwrap(), r0[1].as_i64().unwrap() + r0[3].as_i64().unwrap() + 12);
+        assert_eq!(r2[1].as_i64().unwrap(), r1[1].as_i64().unwrap() + r1[3].as_i64().unwrap() + 12);
+    }
+
+    #[test]
+    fn bottom_right_large_font_multi_bubble_shifts_up_with_zero_overlap() {
+        // Reproduces user-reported bug: bottom-right stack + large font previously clamped all bubbles onto bottom edge!
+        let plat = MockPlatform::new(Rect::new(0, 0, 1920, 1040));
+        let mut st = fresh_state();
+        st.cfg.font_size = 28.0;
+        st.cfg.max_card_width = 460;
+        st.say(
+            SayRequest {
+                thread: Some("br".into()),
+                title: Some("SIDELINE".into()),
+                text: None,
+                messages: Some(vec![
+                    "Hey — I placed this reply cleanly in the quietest open spot on your screen.".into(),
+                    "Notice there's no arrow when I'm just answering you conversationally.".into(),
+                    "Each bubble shares the exact same width and glides in right after you finish reading the one above it.".into(),
+                ]),
+                style: Some("info".into()),
+                position: Some("bottom-right".into()),
+                pause_ms: Some(0),
+                width: None,
+                stream_cps: Some(0.0),
+                ttl_ms: None,
+            },
+            &plat,
+        )
+        .unwrap();
+        let now = Instant::now();
+        for a in &mut st.annotations {
+            a.appear_at = now;
+        }
+        let sc = st.debug_scene(&plat);
+        let items = sc["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        let rects: Vec<Rect> = items
+            .iter()
+            .map(|it| {
+                let a = it["card_rect"].as_array().unwrap();
+                Rect::new(
+                    a[0].as_i64().unwrap() as i32,
+                    a[1].as_i64().unwrap() as i32,
+                    a[2].as_i64().unwrap() as i32,
+                    a[3].as_i64().unwrap() as i32,
+                )
+            })
+            .collect();
+        for i in 0..3 {
+            assert!(rects[i].y >= 0 && rects[i].bottom() <= 1040, "escaped work_area: {:?}", rects[i]);
+            for j in (i + 1)..3 {
+                assert_eq!(intersect_area(rects[i], rects[j]), 0, "bubbles {i}&{j} overlapped: {:?}", rects);
+            }
+        }
+        assert_eq!(rects[1].y, rects[0].bottom() + 12);
+        assert_eq!(rects[2].y, rects[1].bottom() + 12);
+    }
+
+    #[test]
+    fn small_screen_auto_adapts_font_to_fit_stack() {
+        struct SmallScreenPlat;
+        impl Platform for SmallScreenPlat {
+            fn virtual_screen_rect(&self) -> Rect { Rect::new(0, 0, 1280, 720) }
+            fn window_info(&self, hwnd: i64) -> WindowInfo {
+                WindowInfo { hwnd, rect: Rect::new(0, 0, 0, 0), exists: false, visible: false, minimized: false }
+            }
+            fn occluding_rects(&self, _t: i64, _i: i64) -> Vec<Rect> { Vec::new() }
+            fn monitor_work_area(&self, _r: Rect) -> Rect { Rect::new(0, 0, 1280, 680) }
+            fn list_visible_windows(&self, _i: i64) -> Vec<VisibleWindow> { Vec::new() }
+            fn foreground_window(&self) -> Option<i64> { None }
+            fn sample_visual_busy_grid(&self, _wa: Rect) -> Option<BusyGrid> { None }
+        }
+        let mut st = fresh_state();
+        st.cfg.font_size = 32.0;
+        st.say(
+            SayRequest {
+                thread: Some("small".into()),
+                title: Some("SIDELINE".into()),
+                text: None,
+                messages: Some(vec![
+                    "First bubble with enough text to test screen-aware scaling on a compact 720p laptop display.".into(),
+                    "Second bubble also carrying multiple lines of readable explanation right underneath.".into(),
+                    "Third bubble verifying total stack fits cleanly without ever obstructing the entire screen.".into(),
+                ]),
+                style: Some("info".into()),
+                position: Some("bottom-right".into()),
+                pause_ms: Some(0),
+                width: None,
+                stream_cps: Some(0.0),
+                ttl_ms: None,
+            },
+            &SmallScreenPlat,
+        )
+        .unwrap();
+        let now = Instant::now();
+        for a in &mut st.annotations {
+            a.appear_at = now;
+        }
+        let sc = st.debug_scene(&SmallScreenPlat);
+        let items = sc["items"].as_array().unwrap();
+        let eff = items[0]["effective_font_size"].as_f64().unwrap();
+        assert!((13.0..24.0).contains(&eff), "expected adaptive downscale on 720p screen, got {eff}");
+        let top = items[0]["card_rect"][1].as_i64().unwrap();
+        let bot = items[2]["card_rect"][1].as_i64().unwrap() + items[2]["card_rect"][3].as_i64().unwrap();
+        assert!(bot - top <= 560 && top >= 0 && bot <= 680, "stack too tall on 720p: top={top} bot={bot}");
+    }
+
+    #[test]
+    fn same_focal_point_keeps_exact_target_while_separating_cards() {
+        let plat = MockPlatform::new(Rect::new(100, 100, 800, 600));
+        let mut st = fresh_state();
+        for i in 0..4 {
+            st.upsert(
+                PointRequest {
+                    id: Some(format!("same-{i}")),
+                    kind: Some("callout".into()),
+                    hwnd: None,
+                    window: None,
+                    target_rect: None,
+                    focal_point: Some([960, 520]),
+                    rel_point: None,
+                    rel_rect: None,
+                    anchor: None,
+                    target_style: None,
+                    obstacles: None,
+                    title: Some(format!("POINT #{i}")),
+                    text: Some("All four cards point at the exact same pixel while cards never overlap.".into()),
+                    style: Some("info".into()),
+                    prefer: None,
+                    stream_cps: Some(0.0),
+                    pulse: Some(false),
+                    ttl_ms: None,
+                },
+                &plat,
+            )
+            .unwrap();
+        }
+        let sc = st.debug_scene(&plat);
+        let items = sc["items"].as_array().unwrap();
+        assert_eq!(items.len(), 4);
+        let cards: Vec<Rect> = items
+            .iter()
+            .map(|it| {
+                assert_eq!(it["target_rect"], json!([950, 510, 20, 20]), "target point must NEVER drift!");
+                let c = it["card_rect"].as_array().unwrap();
+                Rect::new(
+                    c[0].as_i64().unwrap() as i32,
+                    c[1].as_i64().unwrap() as i32,
+                    c[2].as_i64().unwrap() as i32,
+                    c[3].as_i64().unwrap() as i32,
+                )
+            })
+            .collect();
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                assert_eq!(intersect_area(cards[i], cards[j]), 0, "cards {i}&{j} overlapped");
+            }
+        }
+    }
+
+    #[test]
+    fn rel_point_and_rel_rect_map_normalized_coords() {
+        let plat = MockPlatform::new(Rect::new(100, 50, 1000, 500));
+        let mut st = fresh_state();
+        st.upsert(
+            PointRequest {
+                id: Some("rel-u".into()),
+                kind: Some("callout".into()),
+                hwnd: None,
+                window: Some("chrome".into()),
+                target_rect: None,
+                focal_point: None,
+                rel_point: None,
+                rel_rect: Some([0.2, 0.4, 0.5, 0.5]),
+                anchor: None,
+                target_style: Some("underline".into()),
+                obstacles: None,
+                title: Some("METRIC".into()),
+                text: Some("Important line underlined".into()),
+                style: Some("warn".into()),
+                prefer: None,
+                stream_cps: Some(0.0),
+                pulse: Some(true),
+                ttl_ms: None,
+            },
+            &plat,
+        )
+        .unwrap();
+        let sc = st.debug_scene(&plat);
+        let it = &sc["items"][0];
+        assert_eq!(it["target_style"], "underline");
+        // x = 100 + 0.2*1000 = 300, y = 50 + 0.4*500 = 250, w = 300, h = 50
+        assert_eq!(it["target_rect"], json!([300, 250, 300, 50]));
+    }
+}

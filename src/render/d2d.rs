@@ -1,0 +1,855 @@
+//! Native Windows Direct2D + DirectWrite click-through layered overlay renderer.
+//!
+//! Renders per-pixel premultiplied alpha into a 32bpp DIB section bound to an
+//! `ID2D1DCRenderTarget`, presented via `UpdateLayeredWindow(ULW_ALPHA)`:
+//!   - 0% idle CPU when static, 60fps smooth animations during entrance/streaming/moves
+//!   - 100% click-through (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`)
+//!   - True ClearType / DirectWrite crisp text + gradient glass cards + Bezier arrows + sonar pulse
+
+use crate::config::VisualConfig;
+use crate::http::spawn_http_server;
+use crate::layout::{compute_leader_points, Rect};
+use crate::platform::win::{
+    enable_dpi_awareness, WinEventHooks, WinPlatform, WM_OVERLAY_DIRTY, WM_OVERLAY_QUIT,
+};
+use crate::platform::Platform;
+use crate::state::{OverlayState, SolvedItem};
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
+    D2D1_PIXEL_FORMAT, D2D_RECT_F,
+};
+use windows_numerics::Vector2;
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1StrokeStyle, D2D1_CAP_STYLE_ROUND,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_LINE_JOIN_ROUND, D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_WORD_WRAPPING_WRAP,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
+    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
+    HDC, HGDIOBJ,
+};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
+    PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, TranslateMessage,
+    UpdateLayeredWindow, MSG, ULW_ALPHA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+};
+
+const TIMER_ANIM_ID: usize = 1;
+const TIMER_HOUSEKEEPING_ID: usize = 2;
+
+static DIRTY_FLAG: AtomicBool = AtomicBool::new(true);
+
+fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: r as f32 / 255.0,
+        g: g as f32 / 255.0,
+        b: b as f32 / 255.0,
+        a: a.clamp(0.0, 1.0),
+    }
+}
+
+fn style_rgb(style: &str) -> (u8, u8, u8) {
+    match style {
+        "action" => (52, 211, 153),  // emerald-400
+        "warn" => (251, 191, 36),    // amber-400
+        "danger" => (248, 113, 113), // red-400
+        _ => (56, 189, 248),         // sky-400
+    }
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+type FontTriple = (IDWriteTextFormat, IDWriteTextFormat, IDWriteTextFormat);
+
+struct D2DRenderer {
+    factory: ID2D1Factory,
+    dwrite: IDWriteFactory,
+    target: ID2D1DCRenderTarget,
+    round_stroke: ID2D1StrokeStyle,
+    mem_dc: HDC,
+    hbmp: HBITMAP,
+    old_obj: HGDIOBJ,
+    vrect: Rect,
+    font_cache: HashMap<(String, u32), FontTriple>,
+}
+
+impl D2DRenderer {
+    fn new(vrect: Rect, font_family: &str, font_size: f32) -> Result<Self, String> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let factory: ID2D1Factory =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
+                    .map_err(|e| format!("D2D1CreateFactory: {e}"))?;
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+                .map_err(|e| format!("DWriteCreateFactory: {e}"))?;
+
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let target = factory
+                .CreateDCRenderTarget(&props)
+                .map_err(|e| format!("CreateDCRenderTarget: {e}"))?;
+
+            let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                ..Default::default()
+            };
+            let round_stroke = factory
+                .CreateStrokeStyle(&stroke_props, None)
+                .map_err(|e| format!("CreateStrokeStyle: {e}"))?;
+
+            let mem_dc = CreateCompatibleDC(None);
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: vrect.w,
+                    biHeight: -vrect.h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let hbmp = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                .map_err(|e| format!("CreateDIBSection: {e}"))?;
+            let old_obj = SelectObject(mem_dc, hbmp.into());
+
+            let mut font_cache = HashMap::new();
+            let key = (font_family.to_string(), (font_size * 2.0).round() as u32);
+            font_cache.insert(key, Self::make_fonts(&dwrite, font_family, font_size)?);
+
+            Ok(Self {
+                factory,
+                dwrite,
+                target,
+                round_stroke,
+                mem_dc,
+                hbmp,
+                old_obj,
+                vrect,
+                font_cache,
+            })
+        }
+    }
+
+    fn get_fonts(&mut self, family: &str, sz: f32) -> Option<FontTriple> {
+        let key = (family.to_string(), (sz * 2.0).round() as u32);
+        if let Some(t) = self.font_cache.get(&key) {
+            return Some(t.clone());
+        }
+        if self.font_cache.len() > 24 {
+            self.font_cache.clear();
+        }
+        let created = Self::make_fonts(&self.dwrite, family, sz).ok()?;
+        self.font_cache.insert(key, created.clone());
+        Some(created)
+    }
+
+    fn make_fonts(dwrite: &IDWriteFactory, family: &str, sz: f32) -> Result<FontTriple, String> {
+        let fam_wide: Vec<u16> = family.encode_utf16().chain(std::iter::once(0)).collect();
+        let fam_pcw = PCWSTR(fam_wide.as_ptr());
+        unsafe {
+            let body = dwrite
+                .CreateTextFormat(
+                    fam_pcw,
+                    None,
+                    DWRITE_FONT_WEIGHT_MEDIUM,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    sz,
+                    w!("en-us"),
+                )
+                .map_err(|e| format!("body font: {e}"))?;
+            let _ = body.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            let _ = body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+
+            let title_sz = (sz * 0.62).clamp(11.0, 28.0);
+            let title = dwrite
+                .CreateTextFormat(
+                    fam_pcw,
+                    None,
+                    DWRITE_FONT_WEIGHT_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    title_sz,
+                    w!("en-us"),
+                )
+                .map_err(|e| format!("title font: {e}"))?;
+            let _ = title.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let _ = title.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+
+            let badge = dwrite
+                .CreateTextFormat(
+                    fam_pcw,
+                    None,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    (sz * 0.62).clamp(11.0, 22.0),
+                    w!("en-us"),
+                )
+                .map_err(|e| format!("badge font: {e}"))?;
+            let _ = badge.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = badge.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+            Ok((body, title, badge))
+        }
+    }
+
+    fn render(&mut self, hwnd: HWND, items: &[SolvedItem], cfg: &VisualConfig) {
+        let bind_rc = RECT {
+            left: 0,
+            top: 0,
+            right: self.vrect.w,
+            bottom: self.vrect.h,
+        };
+        let now = Instant::now();
+        let ox = self.vrect.x as f32;
+        let oy = self.vrect.y as f32;
+
+        // Pre-warm font cache entries for all items before BeginDraw
+        let item_fonts: Vec<Option<FontTriple>> = items
+            .iter()
+            .map(|s| self.get_fonts(&cfg.font_family, s.effective_font_size))
+            .collect();
+
+        unsafe {
+            if self.target.BindDC(self.mem_dc, &bind_rc).is_err() {
+                return;
+            }
+            self.target.BeginDraw();
+            self.target.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+
+            for (s, fonts_opt) in items.iter().zip(item_fonts.iter()) {
+                if !s.visible {
+                    continue;
+                }
+                let Some((body_fmt, title_fmt, badge_fmt)) = fonts_opt else {
+                    continue;
+                };
+                let (ar, ag, ab) = style_rgb(&s.style);
+                let age_ms = now.saturating_duration_since(s.appear_at).as_secs_f32() * 1000.0;
+                let ent_t = if cfg.entrance_ms == 0 {
+                    1.0
+                } else {
+                    ease_out_cubic(age_ms / cfg.entrance_ms as f32)
+                };
+                let mut fade = ent_t;
+                if let Some(exp) = s.expires_at {
+                    let rem_ms = exp.saturating_duration_since(now).as_secs_f32() * 1000.0;
+                    if rem_ms < 220.0 {
+                        fade *= (rem_ms / 220.0).clamp(0.0, 1.0);
+                    }
+                }
+
+                // Target rect shifted into overlay surface coordinates
+                let tr = Rect::new(
+                    s.target_rect.x - self.vrect.x,
+                    s.target_rect.y - self.vrect.y,
+                    s.target_rect.w,
+                    s.target_rect.h,
+                );
+
+                // Expanding dual-ring sonar pulse on entry (disabled for arrow-less reply bubbles)
+                if cfg.pulse_enabled && s.pulse && s.kind != "bubble" && age_ms < 900.0 {
+                    self.draw_sonar_pulse(tr, (ar, ag, ab), age_ms / 900.0, fade);
+                }
+
+                let visible_text: String = s.text.chars().take(s.revealed_chars).collect();
+                let streaming_active = s.revealed_chars < s.text.chars().count();
+
+                if s.kind == "highlight" {
+                    self.draw_highlight(tr, (ar, ag, ab), &visible_text, badge_fmt, fade);
+                } else if let Some(pl) = &s.placement {
+                    if s.kind != "bubble" {
+                        let resolved_ts = match s.target_style.as_str() {
+                            "beacon" | "ring" | "underline" | "none" => s.target_style.as_str(),
+                            _ => {
+                                if s.hwnd.is_none() && tr.w <= 28 && tr.h <= 28 {
+                                    "beacon"
+                                } else {
+                                    "ring"
+                                }
+                            }
+                        };
+                        match resolved_ts {
+                            "beacon" => self.draw_focal_beacon(tr, (ar, ag, ab), fade),
+                            "underline" => self.draw_target_underline(tr, (ar, ag, ab), fade),
+                            "ring" => self.draw_target_ring(tr, (ar, ag, ab), fade),
+                            _ => {}
+                        }
+                    }
+
+                    let ac = s.anim_card.unwrap_or_else(|| {
+                        let c = pl.card_rect.to_arr();
+                        [c[0] as f64, c[1] as f64, c[2] as f64, c[3] as f64]
+                    });
+                    let glide_y = (1.0 - ent_t) * 10.0;
+                    let card_abs = Rect::new(
+                        ac[0].round() as i32,
+                        (ac[1] as f32 + glide_y).round() as i32,
+                        ac[2].round() as i32,
+                        ac[3].round() as i32,
+                    );
+                    let card_surf = D2D_RECT_F {
+                        left: card_abs.x as f32 - ox,
+                        top: card_abs.y as f32 - oy,
+                        right: card_abs.right() as f32 - ox,
+                        bottom: card_abs.bottom() as f32 - oy,
+                    };
+
+                    if pl.uses_leader {
+                        let (lfrom, lto) = compute_leader_points(card_abs, s.target_rect);
+                        let prog = if cfg.entrance_ms == 0 {
+                            1.0
+                        } else {
+                            ease_out_cubic(age_ms / (cfg.entrance_ms as f32).max(120.0))
+                        };
+                        self.draw_arrow(
+                            [lfrom[0] as f32 - ox, lfrom[1] as f32 - oy],
+                            [lto[0] as f32 - ox, lto[1] as f32 - oy],
+                            (ar, ag, ab),
+                            cfg.curve_strength,
+                            prog,
+                            fade,
+                        );
+                    }
+
+                    let blink_on = ((age_ms / 160.0) as u32).is_multiple_of(2);
+                    let display_txt = if streaming_active && blink_on {
+                        format!("{visible_text}\u{258E}")
+                    } else {
+                        visible_text
+                    };
+                    self.draw_card(
+                        card_surf,
+                        &s.title,
+                        &display_txt,
+                        (ar, ag, ab),
+                        cfg.card_opacity as f32 / 255.0,
+                        s.effective_font_size,
+                        title_fmt,
+                        body_fmt,
+                        fade,
+                    );
+                }
+            }
+
+            let _ = self.target.EndDraw(None, None);
+
+            // Push premultiplied DIB to layered window
+            let pt_dst = POINT { x: self.vrect.x, y: self.vrect.y };
+            let pt_src = POINT { x: 0, y: 0 };
+            let size = SIZE { cx: self.vrect.w, cy: self.vrect.h };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                None,
+                Some(&pt_dst),
+                Some(&size),
+                Some(self.mem_dc),
+                Some(&pt_src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+        }
+    }
+
+    unsafe fn draw_sonar_pulse(&self, r: Rect, rgb: (u8, u8, u8), t: f32, fade: f32) {
+        let cx = r.x as f32 + r.w as f32 * 0.5;
+        let cy = r.y as f32 + r.h as f32 * 0.5;
+        let base_rad = (r.w.min(r.h) as f32 * 0.5).max(14.0);
+        for offset in [0.0f32, 0.22] {
+            let wt = (t - offset) / (1.0 - offset);
+            if wt <= 0.0 || wt >= 1.0 {
+                continue;
+            }
+            let eased = ease_out_cubic(wt);
+            let alpha = (1.0 - eased) * 0.62 * fade;
+            let rad = base_rad + eased * 44.0;
+            if let Ok(brush) = unsafe { self.target.CreateSolidColorBrush(&rgba(rgb.0, rgb.1, rgb.2, alpha), None) } {
+                let ell = D2D1_ELLIPSE {
+                    point: Vector2 { X: cx, Y: cy },
+                    radiusX: rad,
+                    radiusY: rad,
+                };
+                unsafe {
+                    self.target.DrawEllipse(&ell, &brush, 2.4 * (1.0 - 0.5 * eased), None);
+                }
+            }
+        }
+    }
+
+    unsafe fn draw_focal_beacon(&self, r: Rect, rgb: (u8, u8, u8), fade: f32) {
+        let cx = r.x as f32 + r.w as f32 * 0.5;
+        let cy = r.y as f32 + r.h as f32 * 0.5;
+        let pt = Vector2 { X: cx, Y: cy };
+        if let Ok(halo) = unsafe { self.target.CreateSolidColorBrush(&rgba(rgb.0, rgb.1, rgb.2, 0.26 * fade), None) } {
+            unsafe { self.target.FillEllipse(&D2D1_ELLIPSE { point: pt, radiusX: 13.0, radiusY: 13.0 }, &halo) };
+        }
+        if let Ok(bg) = unsafe { self.target.CreateSolidColorBrush(&rgba(15, 20, 28, 0.88 * fade), None) } {
+            unsafe { self.target.FillEllipse(&D2D1_ELLIPSE { point: pt, radiusX: 7.5, radiusY: 7.5 }, &bg) };
+        }
+        if let Ok(acc) = unsafe { self.target.CreateSolidColorBrush(&rgba(rgb.0, rgb.1, rgb.2, fade), None) } {
+            unsafe {
+                self.target.DrawEllipse(&D2D1_ELLIPSE { point: pt, radiusX: 7.5, radiusY: 7.5 }, &acc, 2.2, None);
+                self.target.FillEllipse(&D2D1_ELLIPSE { point: pt, radiusX: 3.3, radiusY: 3.3 }, &acc);
+            }
+        }
+    }
+
+    unsafe fn draw_target_ring(&self, r: Rect, rgb: (u8, u8, u8), fade: f32) {
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: r.x as f32 - 3.0,
+                top: r.y as f32 - 3.0,
+                right: r.right() as f32 + 3.0,
+                bottom: r.bottom() as f32 + 3.0,
+            },
+            radiusX: 7.0,
+            radiusY: 7.0,
+        };
+        if let Ok(fill) = unsafe { self.target.CreateSolidColorBrush(&rgba(rgb.0, rgb.1, rgb.2, 0.09 * fade), None) } {
+            unsafe { self.target.FillRoundedRectangle(&rr, &fill) };
+        }
+        if let Ok(pen) = unsafe { self.target.CreateSolidColorBrush(&rgba(rgb.0, rgb.1, rgb.2, 0.78 * fade), None) } {
+            unsafe { self.target.DrawRoundedRectangle(&rr, &pen, 2.0, None) };
+        }
+    }
+
+    unsafe fn draw_target_underline(&self, r: Rect, rgb: (u8, u8, u8), fade: f32) {
+        let y = r.bottom() as f32 + 2.0;
+        let glow = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: r.x as f32 - 2.0,
+                top: y - 2.0,
+                right: r.right() as f32 + 2.0,
+                bottom: y + 5.0,
+            },
+            radiusX: 3.5,
+            radiusY: 3.5,
+        };
+        if let Ok(g) = unsafe { self.target.CreateSolidColorBrush(&rgba(rgb.0, rgb.1, rgb.2, 0.28 * fade), None) } {
+            unsafe { self.target.FillRoundedRectangle(&glow, &g) };
+        }
+        let bar = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: r.x as f32,
+                top: y,
+                right: r.right() as f32,
+                bottom: y + 3.0,
+            },
+            radiusX: 1.5,
+            radiusY: 1.5,
+        };
+        if let Ok(acc) = unsafe { self.target.CreateSolidColorBrush(&rgba(rgb.0, rgb.1, rgb.2, fade), None) } {
+            unsafe { self.target.FillRoundedRectangle(&bar, &acc) };
+        }
+    }
+
+    unsafe fn draw_highlight(&self, r: Rect, rgb: (u8, u8, u8), label: &str, badge_fmt: &IDWriteTextFormat, fade: f32) {
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: r.x as f32 - 4.0,
+                top: r.y as f32 - 4.0,
+                right: r.right() as f32 + 4.0,
+                bottom: r.bottom() as f32 + 4.0,
+            },
+            radiusX: 8.0,
+            radiusY: 8.0,
+        };
+        if let Ok(halo) = unsafe { self.target.CreateSolidColorBrush(&rgba(rgb.0, rgb.1, rgb.2, 0.28 * fade), None) } {
+            unsafe { self.target.DrawRoundedRectangle(&rr, &halo, 6.0, None) };
+        }
+        if let Ok(fill) = unsafe { self.target.CreateSolidColorBrush(&rgba(rgb.0, rgb.1, rgb.2, 0.11 * fade), None) } {
+            unsafe { self.target.FillRoundedRectangle(&rr, &fill) };
+        }
+        if let Ok(border) = unsafe { self.target.CreateSolidColorBrush(&rgba(rgb.0, rgb.1, rgb.2, fade), None) } {
+            unsafe { self.target.DrawRoundedRectangle(&rr, &border, 2.5, None) };
+        }
+        if !label.is_empty() {
+            let bw = (label.chars().count() as f32 * 9.0 + 22.0).max(60.0);
+            let bh = 26.0;
+            let bx = r.x as f32 - 4.0;
+            let by = (r.y as f32 - bh - 7.0).max(4.0);
+            let brc = D2D_RECT_F { left: bx, top: by, right: bx + bw, bottom: by + bh };
+            let brr = D2D1_ROUNDED_RECT { rect: brc, radiusX: 7.0, radiusY: 7.0 };
+            if let Ok(bg) = unsafe { self.target.CreateSolidColorBrush(&rgba(13, 18, 26, 0.94 * fade), None) } {
+                unsafe { self.target.FillRoundedRectangle(&brr, &bg) };
+            }
+            if let Ok(pen) = unsafe { self.target.CreateSolidColorBrush(&rgba(rgb.0, rgb.1, rgb.2, fade), None) } {
+                unsafe { self.target.DrawRoundedRectangle(&brr, &pen, 1.4, None) };
+            }
+            if let Ok(fg) = unsafe { self.target.CreateSolidColorBrush(&rgba(244, 247, 251, fade), None) } {
+                let wide: Vec<u16> = label.encode_utf16().collect();
+                unsafe {
+                    self.target.DrawText(&wide, badge_fmt, &brc, &fg, D2D1_DRAW_TEXT_OPTIONS_CLIP, Default::default());
+                }
+            }
+        }
+    }
+
+    unsafe fn draw_arrow(
+        &self,
+        start: [f32; 2],
+        end: [f32; 2],
+        rgb: (u8, u8, u8),
+        curve_strength: f32,
+        progress: f32,
+        fade: f32,
+    ) {
+        let (x1, y1) = (start[0], start[1]);
+        let (x2, y2) = (end[0], end[1]);
+        let dx = x2 - x1;
+        let dy = y2 - y1;
+        let dist = dx.hypot(dy);
+        if dist < 4.0 || progress <= 0.02 {
+            return;
+        }
+        let mx = (x1 + x2) * 0.5;
+        let my = (y1 + y2) * 0.5;
+        let curve = (dist * curve_strength).min(32.0);
+        let cx = mx - (dy / dist) * curve;
+        let cy = my + (dx / dist) * curve;
+
+        let (ctrl_x, ctrl_y, tip_x, tip_y, ang) = if progress >= 0.99 {
+            (cx, cy, x2, y2, (y2 - cy).atan2(x2 - cx))
+        } else {
+            let t = progress;
+            let q0x = lerp(x1, cx, t);
+            let q0y = lerp(y1, cy, t);
+            let q1x = lerp(cx, x2, t);
+            let q1y = lerp(cy, y2, t);
+            let px = lerp(q0x, q1x, t);
+            let py = lerp(q0y, q1y, t);
+            (q0x, q0y, px, py, (py - q0y).atan2(px - q0x))
+        };
+
+        if let Ok(geo) = unsafe { self.factory.CreatePathGeometry() }
+            && let Ok(sink) = unsafe { geo.Open() } {
+                unsafe {
+                    sink.BeginFigure(Vector2 { X: x1, Y: y1 }, D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                        point1: Vector2 { X: ctrl_x, Y: ctrl_y },
+                        point2: Vector2 { X: tip_x, Y: tip_y },
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    let _ = sink.Close();
+                }
+                if let Ok(halo) = unsafe { self.target.CreateSolidColorBrush(&rgba(8, 12, 18, 0.70 * fade), None) } {
+                    unsafe { self.target.DrawGeometry(&geo, &halo, 5.2, &self.round_stroke) };
+                }
+                if let Ok(pen) = unsafe { self.target.CreateSolidColorBrush(&rgba(rgb.0, rgb.1, rgb.2, fade), None) } {
+                    unsafe { self.target.DrawGeometry(&geo, &pen, 2.3, &self.round_stroke) };
+                }
+            }
+
+        // Filled arrowhead + origin dot
+        let head_len = 10.5f32;
+        let head_ang = 26.0f32.to_radians();
+        let lx = tip_x - head_len * (ang - head_ang).cos();
+        let ly = tip_y - head_len * (ang - head_ang).sin();
+        let rx = tip_x - head_len * (ang + head_ang).cos();
+        let ry = tip_y - head_len * (ang + head_ang).sin();
+        if let Ok(acc) = unsafe { self.target.CreateSolidColorBrush(&rgba(rgb.0, rgb.1, rgb.2, fade), None) } {
+            if let Ok(tri) = unsafe { self.factory.CreatePathGeometry() }
+                && let Ok(sink) = unsafe { tri.Open() } {
+                    unsafe {
+                        sink.BeginFigure(Vector2 { X: tip_x, Y: tip_y }, D2D1_FIGURE_BEGIN_FILLED);
+                        sink.AddLine(Vector2 { X: lx, Y: ly });
+                        sink.AddLine(Vector2 { X: rx, Y: ry });
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        let _ = sink.Close();
+                        self.target.FillGeometry(&tri, &acc, None);
+                    }
+                }
+            unsafe {
+                self.target.FillEllipse(
+                    &D2D1_ELLIPSE { point: Vector2 { X: x1, Y: y1 }, radiusX: 3.6, radiusY: 3.6 },
+                    &acc,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_card(
+        &self,
+        rc: D2D_RECT_F,
+        title: &str,
+        body: &str,
+        rgb: (u8, u8, u8),
+        card_alpha: f32,
+        eff_font: f32,
+        title_fmt: &IDWriteTextFormat,
+        body_fmt: &IDWriteTextFormat,
+        fade: f32,
+    ) {
+        let a = card_alpha * fade;
+        // 2-pass soft ambient shadow
+        if let Ok(sh1) = unsafe { self.target.CreateSolidColorBrush(&rgba(0, 0, 0, 0.24 * fade), None) } {
+            let s1 = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: rc.left - 3.0, top: rc.top + 5.0, right: rc.right + 3.0, bottom: rc.bottom + 12.0 },
+                radiusX: 18.0,
+                radiusY: 18.0,
+            };
+            unsafe { self.target.FillRoundedRectangle(&s1, &sh1) };
+        }
+        if let Ok(sh2) = unsafe { self.target.CreateSolidColorBrush(&rgba(0, 0, 0, 0.40 * fade), None) } {
+            let s2 = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: rc.left, top: rc.top + 4.0, right: rc.right, bottom: rc.bottom + 4.0 },
+                radiusX: 16.0,
+                radiusY: 16.0,
+            };
+            unsafe { self.target.FillRoundedRectangle(&s2, &sh2) };
+        }
+
+        let main_rr = D2D1_ROUNDED_RECT { rect: rc, radiusX: 16.0, radiusY: 16.0 };
+        // Vertical dark-obsidian gradient fill
+        let stops = [
+            D2D1_GRADIENT_STOP { position: 0.0, color: rgba(24, 31, 44, a) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: rgba(12, 17, 25, a) },
+        ];
+        if let Ok(stop_col) = unsafe { self.target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) } {
+            let grad_props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: Vector2 { X: rc.left, Y: rc.top },
+                endPoint: Vector2 { X: rc.left, Y: rc.bottom },
+            };
+            if let Ok(grad) = unsafe { self.target.CreateLinearGradientBrush(&grad_props, None, &stop_col) } {
+                unsafe { self.target.FillRoundedRectangle(&main_rr, &grad) };
+            }
+        }
+
+        // Accent hairline border
+        if let Ok(border) = unsafe { self.target.CreateSolidColorBrush(&rgba(rgb.0, rgb.1, rgb.2, 0.72 * fade), None) } {
+            unsafe { self.target.DrawRoundedRectangle(&main_rr, &border, 1.5, None) };
+        }
+
+        // Subtle glass specular inner rim
+        let rim_rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F { left: rc.left + 1.5, top: rc.top + 1.5, right: rc.right - 1.5, bottom: rc.bottom - 1.5 },
+            radiusX: 14.5,
+            radiusY: 14.5,
+        };
+        if let Ok(rim) = unsafe { self.target.CreateSolidColorBrush(&rgba(255, 255, 255, 0.10 * fade), None) } {
+            unsafe { self.target.DrawRoundedRectangle(&rim_rr, &rim, 1.0, None) };
+        }
+
+        // Clean symmetrical equal padding on all 4 sides (no left quote bar!)
+        let pad = OverlayState::card_pad(eff_font) as f32;
+        let tx = rc.left + pad;
+        let tw = (rc.right - rc.left - pad * 2.0).max(40.0);
+        let mut y = rc.top + pad;
+
+        if !title.is_empty() {
+            let up = title.to_uppercase();
+            let wide: Vec<u16> = up.encode_utf16().collect();
+            let t_sz = (eff_font * 0.62).clamp(11.0, 28.0);
+            let th = (t_sz * 1.35).ceil();
+            let trc = D2D_RECT_F { left: tx, top: y, right: tx + tw + 4.0, bottom: y + th + 2.0 };
+            if let Ok(tb) = unsafe { self.target.CreateSolidColorBrush(&rgba(rgb.0, rgb.1, rgb.2, 0.94 * fade), None) } {
+                unsafe {
+                    self.target.DrawText(&wide, title_fmt, &trc, &tb, D2D1_DRAW_TEXT_OPTIONS_CLIP, Default::default());
+                }
+            }
+            y += th + 8.0;
+        }
+
+        // Keep top alignment steady while streaming so line 1 never jumps upward as line 2 appears
+        let _ = unsafe { body_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR) };
+        let brc = D2D_RECT_F {
+            left: tx,
+            top: y,
+            right: tx + tw + 6.0,
+            bottom: (rc.bottom - pad + 6.0).max(y + eff_font),
+        };
+        if let Ok(fg) = unsafe { self.target.CreateSolidColorBrush(&rgba(244, 247, 251, fade), None) } {
+            let wide: Vec<u16> = body.encode_utf16().collect();
+            unsafe {
+                self.target.DrawText(&wide, body_fmt, &brc, &fg, D2D1_DRAW_TEXT_OPTIONS_CLIP, Default::default());
+            }
+        }
+    }
+}
+
+impl Drop for D2DRenderer {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.mem_dc, self.old_obj);
+            let _ = DeleteObject(self.hbmp.into());
+            let _ = DeleteDC(self.mem_dc);
+        }
+    }
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_OVERLAY_DIRTY => {
+            DIRTY_FLAG.store(true, Ordering::Relaxed);
+            LRESULT(0)
+        }
+        WM_OVERLAY_QUIT => {
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+pub fn run_windows_overlay(port: u16) -> Result<(), String> {
+    enable_dpi_awareness();
+    let plat = Arc::new(WinPlatform::new());
+    let vrect = plat.virtual_screen_rect();
+    let state = Arc::new(Mutex::new(OverlayState::new(VisualConfig::default_path())));
+
+    let hinstance = unsafe { GetModuleHandleW(None) }.map_err(|e| format!("GetModuleHandleW: {e}"))?;
+    let class_name = w!("SidelineOverlayWindow");
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(wnd_proc),
+        hInstance: hinstance.into(),
+        lpszClassName: class_name,
+        ..Default::default()
+    };
+    unsafe { RegisterClassW(&wc) };
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            class_name,
+            PCWSTR(w!("Sideline").as_ptr()),
+            WS_POPUP | WS_VISIBLE,
+            vrect.x,
+            vrect.y,
+            vrect.w,
+            vrect.h,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+    }
+    .map_err(|e| format!("CreateWindowExW: {e}"))?;
+
+    state.lock().unwrap().self_hwnd = hwnd.0 as isize as i64;
+    let (init_fam, init_font) = {
+        let st = state.lock().unwrap();
+        (st.cfg.font_family.clone(), st.cfg.font_size)
+    };
+    let mut renderer = D2DRenderer::new(vrect, &init_fam, init_font)?;
+    let _hooks = WinEventHooks::install(hwnd);
+
+    let hwnd_raw = hwnd.0 as isize;
+    let on_dirty: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        DIRTY_FLAG.store(true, Ordering::Relaxed);
+        unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd_raw as *mut c_void)), WM_OVERLAY_DIRTY, WPARAM(0), LPARAM(0));
+        }
+    });
+    let on_shutdown: Arc<dyn Fn() + Send + Sync> = Arc::new(move || unsafe {
+        let _ = PostMessageW(Some(HWND(hwnd_raw as *mut c_void)), WM_OVERLAY_QUIT, WPARAM(0), LPARAM(0));
+    });
+
+    let plat_dyn: Arc<dyn Platform> = plat.clone();
+    let addr = spawn_http_server("127.0.0.1", port, Arc::clone(&state), plat_dyn, on_dirty, on_shutdown)
+        .map_err(|e| format!("HTTP bind failed: {e}"))?;
+
+    println!(
+        "[sideline] listening on http://{addr} screen={:?} settings=http://{addr}/settings",
+        vrect.to_arr()
+    );
+
+    unsafe {
+        SetTimer(Some(hwnd), TIMER_ANIM_ID, 16, None);
+        SetTimer(Some(hwnd), TIMER_HOUSEKEEPING_ID, 250, None);
+    }
+
+    let mut msg = MSG::default();
+    let mut last_had_items = false;
+    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+        if msg.message == 0x0113 {
+            // WM_TIMER
+            let timer_id = msg.wParam.0;
+            if timer_id == TIMER_HOUSEKEEPING_ID {
+                let has_anns = !state.lock().unwrap().annotations.is_empty();
+                if has_anns {
+                    DIRTY_FLAG.store(true, Ordering::Relaxed);
+                }
+                continue;
+            }
+            if timer_id == TIMER_ANIM_ID {
+                let is_dirty = DIRTY_FLAG.swap(false, Ordering::Relaxed);
+                let now = Instant::now();
+                let mut st = state.lock().unwrap();
+                let animating = st.has_active_animations(now);
+                if is_dirty || animating || (last_had_items && st.annotations.is_empty()) {
+                    if is_dirty || st.step_animations(now) {
+                        st.recompute_scene(plat.as_ref());
+                    }
+                    let items = st.solved.clone();
+                    let cfg = st.cfg.clone();
+                    last_had_items = !items.is_empty();
+                    drop(st);
+                    renderer.render(hwnd, &items, &cfg);
+                }
+                continue;
+            }
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    unsafe {
+        let _ = KillTimer(Some(hwnd), TIMER_ANIM_ID);
+        let _ = KillTimer(Some(hwnd), TIMER_HOUSEKEEPING_ID);
+        let _ = DestroyWindow(hwnd);
+    }
+    Ok(())
+}

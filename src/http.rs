@@ -1,0 +1,287 @@
+//! Zero-dependency HTTP/1.1 loopback server & client for `127.0.0.1:<port>`.
+//! Handles REST endpoints + embedded `/settings` interactive web UI.
+
+use crate::config::ConfigPatch;
+use crate::mcp::DaemonTransport;
+use crate::platform::Platform;
+use crate::state::{OverlayState, PatchRequest, PointRequest, SayRequest};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+
+const SETTINGS_HTML: &str = include_str!("settings.html");
+
+pub struct LoopbackClient {
+    pub host: String,
+    pub port: u16,
+}
+
+impl LoopbackClient {
+    pub fn new(port: u16) -> Self {
+        Self { host: "127.0.0.1".into(), port }
+    }
+}
+
+impl DaemonTransport for LoopbackClient {
+    fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
+        let mut stream = TcpStream::connect((self.host.as_str(), self.port))
+            .map_err(|e| format!("cannot connect to sideline daemon on {}:{} ({e})", self.host, self.port))?;
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(4)));
+        let payload = body.map(|b| serde_json::to_vec(b).unwrap_or_default()).unwrap_or_default();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            self.host,
+            self.port,
+            payload.len()
+        );
+        stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+        if !payload.is_empty() {
+            stream.write_all(&payload).map_err(|e| e.to_string())?;
+        }
+        stream.flush().map_err(|e| e.to_string())?;
+
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).map_err(|e| e.to_string())?;
+        let txt = String::from_utf8_lossy(&resp);
+        let (head, body_str) = txt
+            .split_once("\r\n\r\n")
+            .ok_or_else(|| "malformed HTTP response".to_string())?;
+        let status: u16 = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(500);
+        let parsed: Value = serde_json::from_str(body_str.trim())
+            .unwrap_or_else(|_| json!({ "raw": body_str.trim() }));
+        if status >= 400 {
+            let msg = parsed
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or(body_str.trim());
+            return Err(format!("HTTP {status}: {msg}"));
+        }
+        Ok(parsed)
+    }
+}
+
+pub fn spawn_http_server(
+    host: &str,
+    port: u16,
+    state: Arc<Mutex<OverlayState>>,
+    plat: Arc<dyn Platform>,
+    on_dirty: Arc<dyn Fn() + Send + Sync>,
+    on_shutdown: Arc<dyn Fn() + Send + Sync>,
+) -> std::io::Result<std::net::SocketAddr> {
+    let listener = TcpListener::bind((host, port))?;
+    let addr = listener.local_addr()?;
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let st = Arc::clone(&state);
+            let pl = Arc::clone(&plat);
+            let dirty = Arc::clone(&on_dirty);
+            let shut = Arc::clone(&on_shutdown);
+            std::thread::spawn(move || {
+                let _ = handle_conn(stream, st, pl, dirty, shut);
+            });
+        }
+    });
+    Ok(addr)
+}
+
+fn handle_conn(
+    mut stream: TcpStream,
+    state: Arc<Mutex<OverlayState>>,
+    plat: Arc<dyn Platform>,
+    on_dirty: Arc<dyn Fn() + Send + Sync>,
+    on_shutdown: Arc<dyn Fn() + Send + Sync>,
+) -> std::io::Result<()> {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line)? == 0 {
+        return Ok(());
+    }
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return Ok(());
+    }
+    let method = parts[0];
+    let path = parts[1].split('?').next().unwrap_or(parts[1]);
+
+    let mut content_len: usize = 0;
+    let mut header_line = String::new();
+    loop {
+        header_line.clear();
+        let n = reader.read_line(&mut header_line)?;
+        if n == 0 || header_line == "\r\n" || header_line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = header_line.split_once(':')
+            && k.eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse().unwrap_or(0);
+            }
+    }
+
+    let mut body = vec![0u8; content_len.min(1024 * 1024)];
+    if !body.is_empty() {
+        reader.read_exact(&mut body)?;
+    }
+
+    if method == "OPTIONS" {
+        return write_resp(&mut stream, 204, "text/plain", b"");
+    }
+
+    if method == "GET" && (path == "/" || path == "/settings") {
+        return write_resp(&mut stream, 200, "text/html; charset=utf-8", SETTINGS_HTML.as_bytes());
+    }
+
+    let (status, val) = route_api(method, path, &body, &state, plat.as_ref(), &on_dirty, &on_shutdown);
+    let out = serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec());
+    write_resp(&mut stream, status, "application/json", &out)
+}
+
+fn route_api(
+    method: &str,
+    path: &str,
+    body: &[u8],
+    state: &Arc<Mutex<OverlayState>>,
+    plat: &dyn Platform,
+    on_dirty: &Arc<dyn Fn() + Send + Sync>,
+    on_shutdown: &Arc<dyn Fn() + Send + Sync>,
+) -> (u16, Value) {
+    match (method, path) {
+        ("GET", "/health") => {
+            let st = state.lock().unwrap();
+            (
+                200,
+                json!({
+                    "status": "ok",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "platform": std::env::consts::OS,
+                    "virtual_screen": plat.virtual_screen_rect().to_arr(),
+                    "annotations": st.annotations.len(),
+                    "config": st.cfg,
+                }),
+            )
+        }
+        ("GET", "/windows") => {
+            let self_hwnd = state.lock().unwrap().self_hwnd;
+            (200, json!({ "windows": plat.list_visible_windows(self_hwnd) }))
+        }
+        ("GET", "/debug/scene") => {
+            let mut st = state.lock().unwrap();
+            (200, st.debug_scene(plat))
+        }
+        ("POST", "/annotations") | ("POST", "/point") => match serde_json::from_slice::<PointRequest>(body) {
+            Ok(req) => {
+                let mut st = state.lock().unwrap();
+                match st.upsert(req, plat) {
+                    Ok(v) => {
+                        drop(st);
+                        on_dirty();
+                        (200, v)
+                    }
+                    Err(e) => (400, json!({ "error": e })),
+                }
+            }
+            Err(e) => (400, json!({ "error": format!("invalid json: {e}") })),
+        },
+        ("POST", "/say") => match serde_json::from_slice::<SayRequest>(body) {
+            Ok(req) => {
+                let mut st = state.lock().unwrap();
+                match st.say(req, plat) {
+                    Ok(v) => {
+                        drop(st);
+                        on_dirty();
+                        (200, v)
+                    }
+                    Err(e) => (400, json!({ "error": e })),
+                }
+            }
+            Err(e) => (400, json!({ "error": format!("invalid json: {e}") })),
+        },
+        ("POST", "/config") => match serde_json::from_slice::<ConfigPatch>(body) {
+            Ok(patch) => {
+                let mut st = state.lock().unwrap();
+                match st.update_config(&patch) {
+                    Ok(cfg) => {
+                        drop(st);
+                        on_dirty();
+                        (200, json!({ "ok": true, "config": cfg }))
+                    }
+                    Err(e) => (500, json!({ "error": e })),
+                }
+            }
+            Err(e) => (400, json!({ "error": format!("invalid json: {e}") })),
+        },
+        ("POST", "/config/reset") => {
+            let mut st = state.lock().unwrap();
+            st.cfg = crate::config::VisualConfig::default();
+            let _ = st.cfg.save_to(&st.cfg_path);
+            let cfg = st.cfg.clone();
+            drop(st);
+            on_dirty();
+            (200, json!({ "ok": true, "config": cfg }))
+        }
+        ("DELETE", "/annotations") => {
+            let v = state.lock().unwrap().clear();
+            on_dirty();
+            (200, v)
+        }
+        ("POST", "/shutdown") => {
+            on_shutdown();
+            (200, json!({ "ok": true }))
+        }
+        _ if method == "PATCH" && path.starts_with("/annotations/") => {
+            let id = &path["/annotations/".len()..];
+            match serde_json::from_slice::<PatchRequest>(body) {
+                Ok(req) => {
+                    let mut st = state.lock().unwrap();
+                    match st.patch(id, req) {
+                        Ok(v) => {
+                            drop(st);
+                            on_dirty();
+                            (200, v)
+                        }
+                        Err(e) => (404, json!({ "error": e })),
+                    }
+                }
+                Err(e) => (400, json!({ "error": format!("invalid json: {e}") })),
+            }
+        }
+        _ if method == "DELETE" && path.starts_with("/annotations/") => {
+            let id = &path["/annotations/".len()..];
+            let v = state.lock().unwrap().remove(id);
+            on_dirty();
+            (200, v)
+        }
+        _ if method == "DELETE" && path.starts_with("/threads/") => {
+            let th = &path["/threads/".len()..];
+            let v = state.lock().unwrap().remove_thread(th);
+            on_dirty();
+            (200, v)
+        }
+        _ => (404, json!({ "error": "not found" })),
+    }
+}
+
+fn write_resp(stream: &mut TcpStream, code: u16, content_type: &str, body: &[u8]) -> std::io::Result<()> {
+    let reason = match code {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        404 => "Not Found",
+        _ => "Error",
+    };
+    let head = format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    if !body.is_empty() {
+        stream.write_all(body)?;
+    }
+    stream.flush()
+}

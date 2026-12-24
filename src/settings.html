@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Sideline — Settings & Live Lab</title>
+<style>
+  :root { --bg:#0b0f17; --card:#121926; --border:#243044; --fg:#f1f5f9; --muted:#94a3b8; --sky:#38bdf8; --emerald:#34d399; --amber:#fbbf24; --danger:#f87171; }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:24px; background:var(--bg); color:var(--fg); font:14px/1.5 "Segoe UI",system-ui,-apple-system,sans-serif; }
+  .wrap { max-width:860px; margin:0 auto; display:grid; gap:18px; }
+  header { display:flex; align-items:center; justify-content:space-between; }
+  h1 { margin:0; font-size:20px; font-weight:600; letter-spacing:-0.01em; }
+  .pill { font-size:12px; color:var(--emerald); background:rgba(52,211,153,.12); border:1px solid rgba(52,211,153,.35); padding:4px 10px; border-radius:999px; }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:18px; }
+  @media (max-width:740px) { .grid { grid-template-columns:1fr; } }
+  section { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:18px; }
+  h2 { margin:0 0 14px; font-size:12px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); }
+  .row { display:grid; grid-template-columns:135px 1fr 64px; align-items:center; gap:10px; margin-bottom:12px; }
+  .row label { color:#cbd5e1; font-size:13px; }
+  .val { text-align:right; font-variant-numeric:tabular-nums; color:var(--sky); font-weight:600; font-size:13px; }
+  input[type=range] { width:100%; accent-color:var(--sky); }
+  input[type=text], textarea, select { width:100%; background:#0d131f; color:var(--fg); border:1px solid var(--border); border-radius:8px; padding:8px 10px; font:inherit; }
+  textarea { resize:vertical; min-height:66px; }
+  .field { margin-bottom:11px; }
+  .field label { display:block; font-size:12px; color:var(--muted); margin-bottom:4px; }
+  .btns { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
+  button { background:#1c273a; color:var(--fg); border:1px solid #30415c; border-radius:8px; padding:8px 13px; font:600 13px/1 inherit; cursor:pointer; }
+  button:hover { border-color:var(--sky); background:#23314a; }
+  button.primary { background:#0284c7; border-color:var(--sky); color:#fff; }
+  button.primary:hover { background:#0369a1; }
+  button.danger { background:#5c1919; border-color:var(--danger); color:#fee2e2; }
+  .check { display:flex; align-items:center; gap:8px; margin-top:6px; color:#cbd5e1; }
+  .status { font-size:12px; color:var(--sky); min-height:18px; margin-top:8px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Sideline — Settings &amp; Live Lab</h1>
+    <span class="pill" id="health">Connecting...</span>
+  </header>
+
+  <div class="grid">
+    <section>
+      <h2>User Visual Settings (Live)</h2>
+      <div class="field">
+        <label>Font Family</label>
+        <div style="display:flex;gap:6px">
+          <select id="font_preset" onchange="pickFontPreset()">
+            <option value="Segoe UI">Segoe UI (Default)</option>
+            <option value="Segoe UI Variable Display">Segoe UI Variable Display</option>
+            <option value="Inter">Inter</option>
+            <option value="Cascadia Code">Cascadia Code</option>
+            <option value="Consolas">Consolas</option>
+            <option value="Georgia">Georgia</option>
+            <option value="Arial">Arial</option>
+          </select>
+          <input id="font_family" type="text" placeholder="Custom font..." />
+        </div>
+      </div>
+      <div class="row"><label>Font Size</label><input id="font_size" type="range" min="12" max="72" step="1" /><span class="val" id="v_font_size"></span></div>
+      <div class="row"><label>Max Card Width</label><input id="max_card_width" type="range" min="260" max="1400" step="20" /><span class="val" id="v_max_card_width"></span></div>
+      <div class="row"><label>Reading Speed</label><input id="stream_cps" type="range" min="0" max="120" step="2" /><span class="val" id="v_stream_cps"></span></div>
+      <div class="row"><label>Card Opacity</label><input id="card_opacity" type="range" min="130" max="255" step="1" /><span class="val" id="v_card_opacity"></span></div>
+      <div class="row"><label>Arrow Curvature</label><input id="curve_strength" type="range" min="0" max="0.38" step="0.02" /><span class="val" id="v_curve_strength"></span></div>
+      <div class="row"><label>Entrance Speed</label><input id="entrance_ms" type="range" min="0" max="600" step="20" /><span class="val" id="v_entrance_ms"></span></div>
+      <div class="row"><label>Card Gutter</label><input id="gutter" type="range" min="6" max="60" step="2" /><span class="val" id="v_gutter"></span></div>
+      <label class="check"><input id="pulse_enabled" type="checkbox" /> Expanding sonar attention pulse</label>
+      <div class="btns">
+        <button class="primary" onclick="saveConfig(true)">Save Defaults</button>
+        <button onclick="resetConfig()">Reset Defaults</button>
+      </div>
+      <div class="status" id="cfg_status"></div>
+    </section>
+
+    <section>
+      <h2>Live Test Bench</h2>
+      <div class="field">
+        <label>Target Window (blank = focal empty space)</label>
+        <div style="display:flex;gap:6px">
+          <select id="win_select"></select>
+          <button onclick="loadWindows()">Refresh</button>
+        </div>
+      </div>
+      <div class="field" style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px">
+        <div><label>Kind</label><select id="kind"><option>callout</option><option>note</option><option>highlight</option></select></div>
+        <div><label>Style</label><select id="style"><option>info</option><option>action</option><option>warn</option><option>danger</option></select></div>
+        <div><label>Anchor</label><select id="anchor"><option>center</option><option>top-left</option><option>top-right</option><option>bottom-left</option><option>bottom-right</option></select></div>
+      </div>
+      <div class="field"><label>Kicker Title</label><input id="title" type="text" value="LIVE GUIDANCE · STEP 1" /></div>
+      <div class="field"><label>Body Text</label><textarea id="text">Streaming smoothly at reading speed with automatic blank-space placement and overlap self-correction.</textarea></div>
+      <div class="btns">
+        <button class="primary" onclick="showOne()">Show Pointer</button>
+        <button class="primary" onclick="demoMultiBubble()">Multi-Bubble Reply</button>
+        <button onclick="demoUnderline()">Underline Text</button>
+        <button onclick="demoStream()">Live LLM Stream</button>
+        <button onclick="demoCluster()">4-Cluster Self-Correct</button>
+        <button class="danger" onclick="clearAll()">Clear All</button>
+      </div>
+      <div class="status" id="lab_status"></div>
+    </section>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const keys = ["stream_cps","font_size","card_opacity","curve_strength","entrance_ms","gutter","max_card_width"];
+
+function syncLabels() {
+  $("v_stream_cps").textContent = Number($("stream_cps").value) === 0 ? "Instant" : $("stream_cps").value + " c/s";
+  $("v_font_size").textContent = $("font_size").value + " px";
+  $("v_card_opacity").textContent = $("card_opacity").value;
+  $("v_curve_strength").textContent = Number($("curve_strength").value).toFixed(2);
+  $("v_entrance_ms").textContent = $("entrance_ms").value + " ms";
+  $("v_gutter").textContent = $("gutter").value + " px";
+  $("v_max_card_width").textContent = $("max_card_width").value + " px";
+}
+
+function pickFontPreset() {
+  $("font_family").value = $("font_preset").value;
+  saveConfig(false);
+}
+
+function readFormConfig(persist) {
+  return {
+    font_family: $("font_family").value.trim() || "Segoe UI",
+    stream_cps: Number($("stream_cps").value),
+    font_size: Number($("font_size").value),
+    card_opacity: Number($("card_opacity").value),
+    curve_strength: Number($("curve_strength").value),
+    entrance_ms: Number($("entrance_ms").value),
+    gutter: Number($("gutter").value),
+    max_card_width: Number($("max_card_width").value),
+    pulse_enabled: $("pulse_enabled").checked,
+    persist: !!persist,
+  };
+}
+
+async function saveConfig(persist) {
+  syncLabels();
+  const r = await fetch("/config", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(readFormConfig(persist)) });
+  const j = await r.json();
+  $("cfg_status").textContent = persist ? "Saved defaults to config.json." : "Applied live.";
+  return j;
+}
+
+async function resetConfig() {
+  const r = await fetch("/config/reset", { method:"POST" });
+  const j = await r.json();
+  applyConfig(j.config);
+  $("cfg_status").textContent = "Reset to factory defaults.";
+}
+
+function applyConfig(c) {
+  if (c.font_family) {
+    $("font_family").value = c.font_family;
+    for (const opt of $("font_preset").options) {
+      if (opt.value.toLowerCase() === c.font_family.toLowerCase()) {
+        $("font_preset").value = opt.value;
+      }
+    }
+  }
+  for (const k of keys) if (c[k] !== undefined) $(k).value = c[k];
+  $("pulse_enabled").checked = !!c.pulse_enabled;
+  syncLabels();
+}
+
+async function loadWindows() {
+  const r = await fetch("/windows");
+  const j = await r.json();
+  const sel = $("win_select");
+  sel.innerHTML = '<option value="">(Screen Focal Empty Space)</option>';
+  for (const w of (j.windows || [])) {
+    const opt = document.createElement("option");
+    opt.value = w.hwnd;
+    opt.textContent = w.title.slice(0, 52) + " (" + w.hwnd + ")";
+    sel.appendChild(opt);
+  }
+}
+
+async function showOne() {
+  const hwndVal = $("win_select").value;
+  const body = {
+    id: "lab-main",
+    kind: $("kind").value,
+    style: $("style").value,
+    title: $("title").value,
+    text: $("text").value,
+    anchor: $("anchor").value,
+    pulse: $("pulse_enabled").checked,
+  };
+  if (hwndVal) body.hwnd = Number(hwndVal);
+  const r = await fetch("/point", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body) });
+  const j = await r.json();
+  $("lab_status").textContent = j.ok ? ("Shown (" + j.mode + ")") : ("Error: " + j.error);
+}
+
+async function demoStream() {
+  const hwndVal = $("win_select").value;
+  const body = { id:"lab-stream", kind:"callout", style:"action", title:"LIVE VOICE · STREAMING", text:"Inspecting your screen... ", anchor:$("anchor").value };
+  if (hwndVal) body.hwnd = Number(hwndVal);
+  await fetch("/point", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body) });
+  const chunks = ["located the target region, ", "verified all numbers, ", "and parked this card cleanly in empty space."];
+  chunks.forEach((c, i) => setTimeout(() => {
+    fetch("/annotations/lab-stream", { method:"PATCH", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ append:c }) });
+  }, (i + 1) * 650));
+  $("lab_status").textContent = "Streaming live token chunks...";
+}
+
+async function demoCluster() {
+  await clearAll();
+  const h = await (await fetch("/health")).json();
+  const [vx, vy, vw, vh] = h.virtual_screen;
+  const cx = Math.round(vx + vw / 2), cy = Math.round(vy + vh / 2);
+  const styles = ["info","action","warn","danger"];
+  [0,1,2,3].forEach(i => setTimeout(() => {
+    fetch("/point", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({
+      id: "cl-" + i, kind:"callout", style: styles[i], title: "CLUSTER #" + (i+1),
+      focal_point: [cx, cy],
+      text: "Same exact target point — only the text cards fan out cleanly with zero overlap."
+    })});
+  }, i * 380));
+  $("lab_status").textContent = "Dropping 4 callouts on the exact same target point...";
+}
+
+async function demoMultiBubble() {
+  await clearAll();
+  await fetch("/say", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      thread: "demo-reply",
+      title: "SIDELINE",
+      style: "info",
+      position: "auto",
+      pause_ms: 520,
+      messages: [
+        "Hey — I placed this reply cleanly in the quietest open spot on your screen.",
+        "Notice there's no arrow when I'm just answering you conversationally.",
+        "Each bubble shares the exact same width and glides in right after you finish reading the one above it."
+      ]
+    })
+  });
+  $("lab_status").textContent = "Streaming paced 3-bubble stack in quiet screen zone...";
+}
+
+async function demoUnderline() {
+  await clearAll();
+  await fetch("/point", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      id: "lab-underline",
+      kind: "callout",
+      style: "warn",
+      title: "KEY METRIC",
+      target_style: "underline",
+      rel_rect: [0.35, 0.42, 0.56, 0.46],
+      text: "Normalized 0..1 coordinates let vision models underline any text, chart, or region on screen."
+    })
+  });
+  $("lab_status").textContent = "Underlined normalized screen region [0.35, 0.42 -> 0.56, 0.46].";
+}
+
+async function clearAll() {
+  await fetch("/annotations", { method:"DELETE" });
+  $("lab_status").textContent = "Cleared.";
+}
+
+async function boot() {
+  const r = await fetch("/health");
+  const j = await r.json();
+  $("health").textContent = "Online · " + j.platform + " " + j.virtual_screen[2] + "×" + j.virtual_screen[3];
+  applyConfig(j.config);
+  await loadWindows();
+  for (const k of keys) $(k).addEventListener("input", () => saveConfig(false));
+  $("font_family").addEventListener("change", () => saveConfig(false));
+  $("pulse_enabled").addEventListener("change", () => saveConfig(false));
+}
+boot().catch(e => { $("health").textContent = "Offline: " + e; });
+</script>
+</body>
+</html>
