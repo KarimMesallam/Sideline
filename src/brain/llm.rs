@@ -107,6 +107,10 @@ pub struct SpatialPointerSpec {
     pub target_style: Option<String>,
     #[serde(default)]
     pub style: Option<String>,
+    /// Populated by Tier 1 UIA / Tier 2 OCR snap with the true control bounding box `[x,y,w,h]`
+    /// so sibling cards & bubbles never cover this input field or button.
+    #[serde(skip)]
+    pub protect_rect: Option<[i32; 4]>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -385,6 +389,7 @@ pub fn refine_pointer_with_grounder(
             window: None,
             target_style: None,
             style: None,
+            protect_rect: None,
         };
         normalize_pointer_coords(&mut p);
         return Ok(p.rel_point);

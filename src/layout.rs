@@ -397,8 +397,8 @@ pub fn solve_focal_placement(
     let fcy = focal_rect.cy();
     let screen_pad = 14;
 
-    let mut cands: Vec<(String, Rect)> = Vec::with_capacity(24);
-    for (ring_idx, gap) in [26, 78, 150].into_iter().enumerate() {
+    let mut cands: Vec<(String, Rect)> = Vec::with_capacity(32);
+    for (ring_idx, gap) in [28, 82, 156, 240].into_iter().enumerate() {
         let suf = if ring_idx == 0 { String::new() } else { format!("_r{ring_idx}") };
         cands.push((format!("focal_right{suf}"), Rect::new(focal_rect.right() + gap, fcy - ch / 2, cw, ch)));
         cands.push((format!("focal_left{suf}"), Rect::new(focal_rect.x - gap - cw, fcy - ch / 2, cw, ch)));
@@ -417,15 +417,14 @@ pub fn solve_focal_placement(
     for (side, raw) in cands {
         let cand = clamp_rect(raw, work_area, screen_pad);
         let clamp_shift = ((cand.x - raw.x).abs() + (cand.y - raw.y).abs()) as f64;
-        let focal_ov = intersect_area(cand.inflate(12), focal_rect) as f64 * 800.0;
-        let placed_ov = overlap_total(cand, placed_rects, gutter) as f64 * 300.0;
+        let focal_ov = intersect_area(cand.inflate(12), focal_rect) as f64 * 900.0;
+        let placed_ov = overlap_total(cand, placed_rects, gutter) as f64 * 500.0;
+        // Always penalize overlapping explicit target/field obstacles even when busy_grid is present!
+        let obs_ov = overlap_total(cand, obstacles, 10) as f64 * 700.0;
         let dist = ((cand.cx() - fcx) as f64).hypot((cand.cy() - fcy) as f64);
-        let (busy_pen, win_ov) = match busy_grid {
-            Some(g) => (g.avg_busyness(cand, work_area) * 9000.0, 0.0),
-            None => (0.0, overlap_total(cand, obstacles, 6) as f64 * 1.5),
-        };
+        let busy_pen = busy_grid.map_or(0.0, |g| g.avg_busyness(cand, work_area) * 4500.0);
         let prefer_bonus = if prefer != "auto" && side.contains(prefer) { -140.0 } else { 0.0 };
-        let cost = focal_ov + placed_ov + busy_pen + win_ov + clamp_shift * 5.0 + dist * 1.2 + prefer_bonus;
+        let cost = focal_ov + placed_ov + obs_ov + busy_pen + clamp_shift * 5.0 + dist * 1.2 + prefer_bonus;
         if cost < best_cost {
             best_cost = cost;
             best_side = side;
@@ -457,6 +456,7 @@ fn segments_cross(p1: Point, p2: Point, p3: Point, p4: Point) -> bool {
 
 /// Deterministically separates overlapping cards with symmetric minimum-translation relaxation,
 /// and untangles crossing leader arrows when swapping two nearby cards reduces crossings.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn resolve_card_overlaps(
     cards: &[Rect],
     targets: &[Rect],
@@ -465,9 +465,25 @@ pub fn resolve_card_overlaps(
     screen_pad: i32,
     max_iters: usize,
 ) -> Vec<Rect> {
+    resolve_card_overlaps_with_obstacles(cards, targets, &[], work_area, gutter, screen_pad, max_iters)
+}
+
+/// Full collision solver: separates movable cards from each other, from ALL pointer target fields,
+/// AND from fixed obstacles (e.g. visible reply bubble stacks & UIA/OCR control bounding boxes),
+/// with a deterministic spiral free-slot fallback if MTV cannot clear a dense cluster.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_card_overlaps_with_obstacles(
+    cards: &[Rect],
+    targets: &[Rect],
+    fixed_obstacles: &[Rect],
+    work_area: Rect,
+    gutter: i32,
+    screen_pad: i32,
+    max_iters: usize,
+) -> Vec<Rect> {
     let n = cards.len();
-    if n <= 1 {
-        return cards.iter().map(|&c| clamp_rect(c, work_area, screen_pad)).collect();
+    if n == 0 {
+        return Vec::new();
     }
 
     let mut pos: Vec<[f64; 4]> = cards
@@ -489,6 +505,11 @@ pub fn resolve_card_overlaps(
         clamp_box(b);
     }
 
+    // Combined immutable keep-out zones: all pointer targets + all fixed bubbles/control boxes
+    let mut keepout: Vec<Rect> = Vec::with_capacity(targets.len() + fixed_obstacles.len());
+    keepout.extend_from_slice(targets);
+    keepout.extend_from_slice(fixed_obstacles);
+
     // 1. Untangle crossing leader arrows by swapping card positions when sizes match closely
     if n >= 2 && targets.len() == n {
         for _ in 0..4 {
@@ -500,7 +521,6 @@ pub fn resolve_card_overlaps(
                     let (fi, ti) = compute_leader_points(ri, targets[i]);
                     let (fj, tj) = compute_leader_points(rj, targets[j]);
                     if segments_cross(fi, ti, fj, tj) {
-                        // Swap centers while keeping each card's own dimensions
                         let cx_i = pos[i][0] + pos[i][2] * 0.5;
                         let cy_i = pos[i][1] + pos[i][3] * 0.5;
                         let cx_j = pos[j][0] + pos[j][2] * 0.5;
@@ -521,8 +541,8 @@ pub fn resolve_card_overlaps(
         }
     }
 
-    // 2. Symmetric 2D MTV relaxation
-    for _ in 0..max_iters {
+    // 2. Symmetric 2D MTV relaxation (card<->card AND card<->keepout)
+    for _ in 0..max_iters.max(36) {
         let mut moved = false;
         for i in 0..n {
             for j in (i + 1)..n {
@@ -561,11 +581,11 @@ pub fn resolve_card_overlaps(
             }
         }
 
-        // Keep separated cards off any target control/beacon
+        // Keep separated cards off every target control, input field, and fixed bubble stack!
         for b in &mut pos {
-            for &t in targets {
-                let ov_x = (b[0] + b[2]).min(t.right() as f64) - b[0].max(t.x as f64) + 8.0;
-                let ov_y = (b[1] + b[3]).min(t.bottom() as f64) - b[1].max(t.y as f64) + 8.0;
+            for &t in &keepout {
+                let ov_x = (b[0] + b[2]).min(t.right() as f64) - b[0].max(t.x as f64) + 10.0;
+                let ov_y = (b[1] + b[3]).min(t.bottom() as f64) - b[1].max(t.y as f64) + 10.0;
                 if ov_x <= 0.0 || ov_y <= 0.0 {
                     continue;
                 }
@@ -586,9 +606,66 @@ pub fn resolve_card_overlaps(
         }
     }
 
-    pos.into_iter()
+    // 3. Deterministic free-slot rescue: if a dense multi-field form still trapped any card
+    //    overlapping a sibling card or target/bubble keepout, search expanding radial rings
+    //    around its target to find the nearest 100% collision-free slot!
+    let mut out: Vec<Rect> = pos
+        .into_iter()
         .map(|b| Rect::new(b[0].round() as i32, b[1].round() as i32, b[2].round() as i32, b[3].round() as i32))
-        .collect()
+        .collect();
+
+    for i in 0..n {
+        let cur = out[i];
+        let hits_peer = out
+            .iter()
+            .enumerate()
+            .any(|(j, &r)| j != i && intersect_area(cur.inflate(gutter / 2), r) > 0);
+        let hits_keep = overlap_total(cur, &keepout, 6) > 0;
+        if !hits_peer && !hits_keep {
+            continue;
+        }
+        let anchor = targets.get(i).copied().unwrap_or(cur);
+        let cw = cur.w;
+        let ch = cur.h;
+        let mut best_cand = cur;
+        let mut best_cost = f64::INFINITY;
+        for step in 1..=14 {
+            let rx = step * 58;
+            let ry = step * 44;
+            let dirs = [
+                (rx, 0), (-rx, 0), (0, ry), (0, -ry),
+                (rx, -ry), (-rx, -ry), (rx, ry), (-rx, ry),
+                (rx * 2, 0), (-rx * 2, 0), (rx * 2, -ry), (-rx * 2, -ry),
+                (rx * 2, ry), (-rx * 2, ry),
+            ];
+            for (dx, dy) in dirs {
+                let raw = Rect::new(anchor.cx() - cw / 2 + dx, anchor.cy() - ch / 2 + dy, cw, ch);
+                let cand = clamp_rect(raw, work_area, screen_pad);
+                let peer_ov: i64 = out
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| j != i)
+                    .map(|(_, &r)| intersect_area(cand.inflate(gutter / 2), r))
+                    .sum();
+                let keep_ov = overlap_total(cand, &keepout, 8);
+                let dist = ((cand.cx() - anchor.cx()) as f64).hypot((cand.cy() - anchor.cy()) as f64);
+                let cost = (peer_ov as f64) * 5000.0 + (keep_ov as f64) * 3000.0 + dist;
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_cand = cand;
+                    if peer_ov == 0 && keep_ov == 0 {
+                        break;
+                    }
+                }
+            }
+            if best_cost < 3000.0 {
+                break;
+            }
+        }
+        out[i] = best_cand;
+    }
+
+    out
 }
 
 trait AddW {

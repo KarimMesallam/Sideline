@@ -3,8 +3,9 @@
 
 use crate::config::{parse_hotkey, ConfigPatch, VisualConfig};
 use crate::layout::{
-    clamp_rect, compute_leader_points, intersect_area, is_target_occluded, resolve_card_overlaps,
-    solve_bubble_stack_origin, solve_callout_placement, solve_focal_placement, Placement, Rect,
+    clamp_rect, compute_leader_points, intersect_area, is_target_occluded,
+    resolve_card_overlaps_with_obstacles, solve_bubble_stack_origin, solve_callout_placement,
+    solve_focal_placement, Placement, Rect,
 };
 use crate::platform::{Platform, WindowInfo};
 use serde::{Deserialize, Serialize};
@@ -1106,6 +1107,56 @@ impl OverlayState {
         let mut occ_cache: HashMap<i64, Vec<Rect>> = HashMap::new();
         let mut desktop_wins: Option<Vec<Rect>> = None;
 
+        // Pre-collect ALL live pointer target keep-out boxes (minimum 64x36 halo around beacon
+        // plus any exact UIA/OCR control bounding boxes in `rel_obstacles`) so NO sibling card
+        // or reply bubble ever lands on top of another pointer's input field!
+        let mut all_target_zones: Vec<Rect> = Vec::new();
+        for ann in &self.annotations {
+            if ann.kind == "bubble" {
+                continue;
+            }
+            if let Some(exp) = ann.expires_at
+                && now >= exp
+            {
+                continue;
+            }
+            if let Some(h) = ann.hwnd {
+                let wi = win_cache.entry(h).or_insert_with(|| plat.window_info(h));
+                if wi.exists && wi.visible && !wi.minimized && wi.rect.w > 0 && wi.rect.h > 0 {
+                    let tr = Rect::new(
+                        wi.rect.x.saturating_add(ann.rel_target.x),
+                        wi.rect.y.saturating_add(ann.rel_target.y),
+                        ann.rel_target.w.max(1),
+                        ann.rel_target.h.max(1),
+                    );
+                    all_target_zones.push(Rect::new(
+                        tr.cx() - tr.w.max(64) / 2,
+                        tr.cy() - tr.h.max(36) / 2,
+                        tr.w.max(64),
+                        tr.h.max(36),
+                    ));
+                    for o in &ann.rel_obstacles {
+                        if o.w <= 720 && o.h <= 220 {
+                            all_target_zones.push(Rect::new(wi.rect.x + o.x, wi.rect.y + o.y, o.w, o.h));
+                        }
+                    }
+                }
+            } else {
+                let tr = ann.rel_target;
+                all_target_zones.push(Rect::new(
+                    tr.cx() - tr.w.max(64) / 2,
+                    tr.cy() - tr.h.max(36) / 2,
+                    tr.w.max(64),
+                    tr.h.max(36),
+                ));
+                for &o in &ann.rel_obstacles {
+                    if o.w <= 720 && o.h <= 220 {
+                        all_target_zones.push(o);
+                    }
+                }
+            }
+        }
+
         let gutter = self.cfg.gutter;
         let self_hwnd = self.self_hwnd;
         let bubble_gap = 12i32;
@@ -1284,53 +1335,33 @@ impl OverlayState {
                 let mut placement: Option<Placement> = None;
 
                 if ann.kind == "callout" || ann.kind == "note" {
-                    let pl = if let Some((old_sz, ref old_pl)) = ann.locked_focal {
-                        if !placed_cards.iter().any(|&pr| intersect_area(old_pl.card_rect, pr) > 0) {
-                            if old_sz == card_size {
-                                old_pl.clone()
-                            } else {
-                                let grown = clamp_rect(
-                                    Rect::new(old_pl.card_rect.x, old_pl.card_rect.y, card_size.0, card_size.1),
-                                    work_area,
-                                    14,
-                                );
-                                let (pf, pt) = compute_leader_points(grown, target_rect);
-                                let updated = Placement {
-                                    card_rect: grown,
-                                    side: old_pl.side.clone(),
-                                    arrow_from: pf,
-                                    arrow_to: pt,
-                                    uses_leader: true,
-                                };
-                                ann.locked_focal = Some((card_size, updated.clone()));
-                                updated
-                            }
+                    let locked_clear = if let Some((_, ref old_pl)) = ann.locked_focal {
+                        !placed_cards.iter().any(|&pr| intersect_area(old_pl.card_rect.inflate(gutter / 2), pr) > 0)
+                            && !all_target_zones.iter().any(|&tz| intersect_area(old_pl.card_rect.inflate(4), tz) > 0)
+                    } else {
+                        false
+                    };
+                    let pl = if locked_clear
+                        && let Some((old_sz, ref old_pl)) = ann.locked_focal
+                    {
+                        if old_sz == card_size {
+                            old_pl.clone()
                         } else {
-                            let busy = plat.sample_visual_busy_grid(work_area);
-                            if busy.is_none() && desktop_wins.is_none() {
-                                desktop_wins = Some(
-                                    plat.list_visible_windows(self_hwnd)
-                                        .into_iter()
-                                        .map(|w| Rect::from_arr(w.rect))
-                                        .collect(),
-                                );
-                            }
-                            let mut obs = ann.rel_obstacles.clone();
-                            if let Some(ref dw) = desktop_wins {
-                                obs.extend_from_slice(dw);
-                            }
-                            let p = solve_focal_placement(
-                                target_rect,
-                                card_size,
+                            let grown = clamp_rect(
+                                Rect::new(old_pl.card_rect.x, old_pl.card_rect.y, card_size.0, card_size.1),
                                 work_area,
-                                &obs,
-                                &placed_cards,
-                                &ann.prefer,
-                                busy.as_ref(),
-                                gutter,
+                                14,
                             );
-                            ann.locked_focal = Some((card_size, p.clone()));
-                            p
+                            let (pf, pt) = compute_leader_points(grown, target_rect);
+                            let updated = Placement {
+                                card_rect: grown,
+                                side: old_pl.side.clone(),
+                                arrow_from: pf,
+                                arrow_to: pt,
+                                uses_leader: true,
+                            };
+                            ann.locked_focal = Some((card_size, updated.clone()));
+                            updated
                         }
                     } else {
                         let busy = plat.sample_visual_busy_grid(work_area);
@@ -1342,8 +1373,10 @@ impl OverlayState {
                                     .collect(),
                             );
                         }
-                        let mut obs = ann.rel_obstacles.clone();
-                        if let Some(ref dw) = desktop_wins {
+                        let mut obs = all_target_zones.clone();
+                        if busy.is_none()
+                            && let Some(ref dw) = desktop_wins
+                        {
                             obs.extend_from_slice(dw);
                         }
                         let p = solve_focal_placement(
@@ -1567,12 +1600,24 @@ impl OverlayState {
             });
         }
 
-        // --- Global self-correction pass per monitor (excludes stacked bubbles so thread alignment stays razor-straight) ---
+        // --- Global self-correction pass per monitor ---
+        // Keeps pointer callout cards strictly clear of:
+        //   (1) each other (`>= gutter`),
+        //   (2) ALL visible reply bubble stacks (fixed obstacles), AND
+        //   (3) ALL target control / input-field keep-out boxes!
         let mut by_monitor: HashMap<Rect, Vec<usize>> = HashMap::new();
+        let mut bubbles_by_monitor: HashMap<Rect, Vec<Rect>> = HashMap::new();
         for (i, s) in solved.iter().enumerate() {
-            if s.visible && s.placement.is_some() && s.kind != "bubble" {
+            if !s.visible {
+                continue;
+            }
+            if let Some(ref pl) = s.placement {
                 let wa = plat.monitor_work_area(s.target_rect);
-                by_monitor.entry(wa).or_default().push(i);
+                if s.kind == "bubble" {
+                    bubbles_by_monitor.entry(wa).or_default().push(pl.card_rect);
+                } else {
+                    by_monitor.entry(wa).or_default().push(i);
+                }
             }
         }
         for (wa, indices) in by_monitor {
@@ -1580,27 +1625,43 @@ impl OverlayState {
                 .into_iter()
                 .filter_map(|i| solved[i].placement.as_ref().map(|p| (i, p.card_rect)))
                 .collect();
-            if valid.len() <= 1 {
+            if valid.is_empty() {
                 continue;
             }
             let raw_cards: Vec<Rect> = valid.iter().map(|&(_, r)| r).collect();
             let all_targets: Vec<Rect> = valid.iter().map(|&(i, _)| solved[i].target_rect).collect();
-            let relaxed = resolve_card_overlaps(&raw_cards, &all_targets, wa, gutter, 12, 24);
+            let mut fixed_obs: Vec<Rect> = bubbles_by_monitor.get(&wa).cloned().unwrap_or_default();
+            for &tz in &all_target_zones {
+                if intersect_area(tz, wa) > 0 {
+                    fixed_obs.push(tz);
+                }
+            }
+            let relaxed = resolve_card_overlaps_with_obstacles(
+                &raw_cards,
+                &all_targets,
+                &fixed_obs,
+                wa,
+                gutter,
+                12,
+                48,
+            );
             for (idx_pos, &(si, _)) in valid.iter().enumerate() {
                 let new_r = relaxed[idx_pos];
                 let item = &mut solved[si];
                 if let Some(ref mut pl) = item.placement
-                    && new_r != pl.card_rect {
-                        let (pf, pt) = compute_leader_points(new_r, item.target_rect);
-                        pl.card_rect = new_r;
-                        pl.arrow_from = pf;
-                        pl.arrow_to = pt;
-                        if item.hwnd.is_none()
-                            && let Some(ann) = self.annotations.iter_mut().find(|a| a.id == item.ann_id)
-                                && let Some((sz, _)) = ann.locked_focal {
-                                    ann.locked_focal = Some((sz, pl.clone()));
-                                }
+                    && new_r != pl.card_rect
+                {
+                    let (pf, pt) = compute_leader_points(new_r, item.target_rect);
+                    pl.card_rect = new_r;
+                    pl.arrow_from = pf;
+                    pl.arrow_to = pt;
+                    if item.hwnd.is_none()
+                        && let Some(ann) = self.annotations.iter_mut().find(|a| a.id == item.ann_id)
+                        && let Some((sz, _)) = ann.locked_focal
+                    {
+                        ann.locked_focal = Some((sz, pl.clone()));
                     }
+                }
             }
         }
 
@@ -2492,6 +2553,101 @@ mod tests {
                 .find(|x| x["id"] == "mm-1")
                 .unwrap();
             assert_eq!(it_norm["visible"], true);
+        }
+    }
+
+    #[test]
+    fn dense_six_field_form_and_bubble_have_zero_card_or_field_overlaps() {
+        let p = std::env::temp_dir().join(format!("so-dense-6-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let mut st = OverlayState::new(p);
+        let plat = MockPlatform::new(Rect::new(0, 0, 1920, 1080));
+
+        // 1. Place a floating reply bubble stack in top-right (just like a real /ask reply)
+        st.say(
+            SayRequest {
+                thread: Some("sideline".into()),
+                text: Some("Here are the six form fields on this settings panel.".into()),
+                position: Some("top-right".into()),
+                stream_cps: Some(0.0),
+                ..Default::default()
+            },
+            &plat,
+        )
+        .unwrap();
+
+        // 2. Place 6 tightly stacked vertical input fields (like Wake Word, STT URL, Base URL, Model, API Key, Quick Ask)
+        let field_rects: Vec<[i32; 4]> = (0..6)
+            .map(|i| [720, 180 + i * 74, 420, 44])
+            .collect();
+        for (i, fr) in field_rects.iter().enumerate() {
+            st.upsert(
+                PointRequest {
+                    id: Some(format!("field-{i}")),
+                    kind: Some("callout".into()),
+                    focal_point: Some([fr[0] + fr[2] / 2, fr[1] + fr[3] / 2]),
+                    obstacles: Some(field_rects.clone()),
+                    text: Some(format!("Input Field #{i}")),
+                    ..Default::default()
+                },
+                &plat,
+            )
+            .unwrap();
+        }
+
+        let sc = st.debug_scene(&plat);
+        let items = sc["items"].as_array().unwrap();
+        let bubbles: Vec<Rect> = items
+            .iter()
+            .filter(|it| it["kind"] == "bubble")
+            .map(|it| {
+                let a = it["card_rect"].as_array().unwrap();
+                Rect::new(a[0].as_i64().unwrap() as i32, a[1].as_i64().unwrap() as i32, a[2].as_i64().unwrap() as i32, a[3].as_i64().unwrap() as i32)
+            })
+            .collect();
+        let cards: Vec<(String, Rect)> = items
+            .iter()
+            .filter(|it| it["kind"] != "bubble")
+            .map(|it| {
+                let a = it["card_rect"].as_array().unwrap();
+                (
+                    it["id"].as_str().unwrap().to_string(),
+                    Rect::new(a[0].as_i64().unwrap() as i32, a[1].as_i64().unwrap() as i32, a[2].as_i64().unwrap() as i32, a[3].as_i64().unwrap() as i32),
+                )
+            })
+            .collect();
+        assert_eq!(bubbles.len(), 1);
+        assert_eq!(cards.len(), 6);
+
+        // Zero card<->card overlap
+        for i in 0..cards.len() {
+            for j in (i + 1)..cards.len() {
+                assert_eq!(
+                    intersect_area(cards[i].1, cards[j].1),
+                    0,
+                    "Cards {} {:?} and {} {:?} overlapped!",
+                    cards[i].0, cards[i].1, cards[j].0, cards[j].1
+                );
+            }
+            // Zero card<->bubble overlap
+            for b in &bubbles {
+                assert_eq!(
+                    intersect_area(cards[i].1, *b),
+                    0,
+                    "Card {} {:?} overlapped reply bubble {:?}!",
+                    cards[i].0, cards[i].1, b
+                );
+            }
+            // Zero card<->ANY input field overlap!
+            for (fi, fr) in field_rects.iter().enumerate() {
+                let field_r = Rect::from_arr(*fr);
+                assert_eq!(
+                    intersect_area(cards[i].1, field_r),
+                    0,
+                    "Card {} {:?} covered input field #{fi} {:?}!",
+                    cards[i].0, cards[i].1, field_r
+                );
+            }
         }
     }
 }

@@ -874,6 +874,9 @@ impl BrainService {
                     ptr.rel_point = Some([nu, nv]);
                     ptr.rel_rect = None;
                     ptr.window = None;
+                    if hit.rect.w <= 720 && hit.rect.h <= 220 {
+                        ptr.protect_rect = Some(hit.rect.to_arr());
+                    }
                     ocr_snapped = true;
                     grounder_refined += 1;
                     self.log_event(
@@ -954,6 +957,9 @@ impl BrainService {
                         let compact_ctrl = uia_hit.rect.w <= 420 && uia_hit.rect.h <= 140;
                         if !ocr_snapped || compact_ctrl {
                             ptr.rel_point = Some([nu, nv]);
+                            if uia_hit.rect.w <= 720 && uia_hit.rect.h <= 220 {
+                                ptr.protect_rect = Some(uia_hit.rect.to_arr());
+                            }
                             self.log_event(
                                 "GROUNDER",
                                 "info",
@@ -1136,6 +1142,11 @@ impl BrainService {
             );
         }
         let mut rendered_ptrs = 0usize;
+        let all_protect_rects: Vec<[i32; 4]> = reply
+            .pointers
+            .iter()
+            .filter_map(|p| p.protect_rect)
+            .collect();
         for (i, ptr) in reply.pointers.iter().enumerate() {
             let body_text = if !ptr.text.trim().is_empty() {
                 ptr.text.trim().to_string()
@@ -1149,6 +1160,11 @@ impl BrainService {
             } else {
                 Some(ptr.title.clone())
             };
+            let obs = if all_protect_rects.is_empty() {
+                None
+            } else {
+                Some(all_protect_rects.clone())
+            };
             let make_req = |win: Option<String>| PointRequest {
                 id: Some(format!("brain-ptr-{reply_seq}-{i}")),
                 kind: Some("callout".into()),
@@ -1160,7 +1176,7 @@ impl BrainService {
                 rel_rect: ptr.rel_rect,
                 anchor: None,
                 target_style: ptr.target_style.clone(),
-                obstacles: None,
+                obstacles: obs.clone(),
                 title: title_opt.clone(),
                 text: Some(body_text.clone()),
                 style: ptr.style.clone().or_else(|| Some("action".into())),
@@ -1499,6 +1515,7 @@ mod tests {
                     window: None,
                     target_style: Some("beacon".into()),
                     style: Some("info".into()),
+                    protect_rect: None,
                 },
                 llm::SpatialPointerSpec {
                     text: "Theme".into(),
@@ -1508,6 +1525,7 @@ mod tests {
                     window: None,
                     target_style: Some("beacon".into()),
                     style: Some("info".into()),
+                    protect_rect: None,
                 },
             ],
             speak: None,
@@ -1551,6 +1569,7 @@ mod tests {
                 window: None,
                 target_style: Some("beacon".into()),
                 style: Some("danger".into()),
+                protect_rect: None,
             }],
             speak: None,
             retention: None,
@@ -1666,6 +1685,7 @@ mod tests {
                 window: None,
                 target_style: None,
                 style: None,
+                protect_rect: None,
             }],
             speak: None,
             retention: None,
@@ -1684,6 +1704,7 @@ mod tests {
                 window: None,
                 target_style: None,
                 style: None,
+                protect_rect: None,
             }],
             speak: None,
             retention: None,
