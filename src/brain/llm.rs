@@ -35,7 +35,7 @@ impl Default for BrainConfig {
             api_key: String::new(),
             include_screen_image: true,
             max_tokens: 700,
-            temperature: 0.3,
+            temperature: 0.2,
         }
     }
 }
@@ -120,8 +120,10 @@ pub struct SpatialPointerSpec {
     pub uia_anchor_id: Option<u64>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct SpatialReply {
+    #[serde(default)]
+    pub outcome: Option<String>,
     #[serde(default)]
     pub bubbles: Vec<String>,
     #[serde(default)]
@@ -185,11 +187,69 @@ where
         "temperature": cfg.temperature.clamp(0.0, 1.5),
         "stream": true
     });
-    // Local Strata / llama.cpp / vLLM servers: disable long CoT and constrain single JSON object!
+    // Local llama.cpp / vLLM servers (R5 Part B hardening):
+    // - Pin single KV slot (`id_slot: 0`, `cache_prompt: true`, NEVER `X-Conversation-Id` per #29498)
+    // - Strict all-keys-required `json_schema` with first-key `"outcome"` epistemic anchor (bypasses #29006)
+    // - `presence_penalty: 0.0` avoids loop/omission drift on Qwen3-VL; `return_progress: true` tracks prefill.
     if cfg.base_url.contains("127.0.0.1") || cfg.base_url.contains("localhost") {
+        body["id_slot"] = json!(0);
+        body["cache_prompt"] = json!(true);
+        body["return_progress"] = json!(true);
+        body["presence_penalty"] = json!(0.0);
         body["reasoning_effort"] = json!("minimal");
         body["chat_template_kwargs"] = json!({ "enable_thinking": false });
-        body["response_format"] = json!({ "type": "json_object" });
+        body["response_format"] = json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "sideline_reply",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "outcome": {
+                            "type": "string",
+                            "enum": ["answer", "point", "clarify", "abstain"]
+                        },
+                        "bubbles": {
+                            "type": "array",
+                            "items": { "type": "string" }
+                        },
+                        "pointers": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "rel_point": {
+                                        "type": "array",
+                                        "items": { "type": "number" },
+                                        "minItems": 2,
+                                        "maxItems": 2
+                                    },
+                                    "text": { "type": "string" },
+                                    "target_style": {
+                                        "type": "string",
+                                        "enum": ["beacon", "circle", "box"]
+                                    },
+                                    "style": {
+                                        "type": "string",
+                                        "enum": ["info", "action", "warn", "danger"]
+                                    }
+                                },
+                                "required": ["rel_point", "text", "target_style", "style"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "retention": {
+                            "type": "string",
+                            "enum": ["timed", "until_next", "until_dismissed"]
+                        },
+                        "speak": { "type": "string" }
+                    },
+                    "required": ["outcome", "bubbles", "pointers", "retention", "speak"],
+                    "additionalProperties": false
+                }
+            }
+        });
     }
 
     let mut req = ureq::post(&url)
@@ -405,7 +465,8 @@ pub fn extract_completed_pointers(raw_so_far: &str) -> Vec<SpatialPointerSpec> {
 }
 
 /// Refines a single pointer target coordinate using a dedicated GUI-grounding model
-/// (e.g., `UI-Venus-1.5-8B` on `:8083`). Automatically normalizes `[0..1000]` coordinates.
+/// (e.g., `UI-Venus-1.5-8B` on `:8083`). Uses native `[x, y]` with `[-1, -1]` refusal GBNF
+/// grammar (~7 tokens, single KV slot reuse) and normalizes `[0..1000]` coordinates.
 pub fn refine_pointer_with_grounder(
     base_url: &str,
     model: &str,
@@ -415,38 +476,21 @@ pub fn refine_pointer_with_grounder(
 ) -> Result<Option<[f32; 2]>, String> {
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let prompt = format!(
-        "Locate the exact geometric center of: \"{target_label}\" (user request: \"{user_query}\")."
+        "Locate the exact geometric center of: \"{target_label}\" (user request: \"{user_query}\"). Return [-1, -1] if not clearly visible."
     );
     let body = json!({
         "model": if model.trim().is_empty() { "ui-venus-1.5-8b" } else { model.trim() },
-        "max_tokens": 24,
+        "max_tokens": 12,
         "temperature": 0.0,
         "stream": false,
-        "response_format": {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "gui_point",
-                "strict": true,
-                "schema": {
-                    "type": "object",
-                    "properties": {
-                        "rel_point": {
-                            "type": "array",
-                            "items": { "type": "number" },
-                            "minItems": 2,
-                            "maxItems": 2
-                        }
-                    },
-                    "required": ["rel_point"],
-                    "additionalProperties": false
-                }
-            }
-        },
+        "id_slot": 0,
+        "cache_prompt": true,
+        "grammar": "root ::= \"[\" num \", \" num \"]\"\nnum ::= \"-1\" | [0-9] [0-9]? [0-9]? [0-9]?\n",
         "chat_template_kwargs": { "enable_thinking": false },
         "messages": [
             {
                 "role": "system",
-                "content": "You are a pixel-accurate GUI grounder. Respond ONLY with valid compact JSON: {\"rel_point\":[x,y]}"
+                "content": "You are a pixel-accurate GUI grounder. Respond ONLY with [x, y] in 0..1000 coordinates, or [-1, -1] if the target is absent."
             },
             {
                 "role": "user",
@@ -510,7 +554,10 @@ pub fn refine_pointer_with_grounder(
 /// seamlessly into `[0.0..1.0]` screen-relative floats.
 pub fn normalize_pointer_coords(ptr: &mut SpatialPointerSpec) {
     if let Some(ref mut pt) = ptr.rel_point {
-        if pt[0] > 1.0 || pt[1] > 1.0 {
+        if pt[0] < 0.0 || pt[1] < 0.0 {
+            // Native UI-Venus [-1, -1] abstention / refusal coordinate
+            ptr.rel_point = None;
+        } else if pt[0] > 1.0 || pt[1] > 1.0 {
             if pt[0] <= 1000.0 && pt[1] <= 1000.0 {
                 pt[0] = (pt[0] / 1000.0).clamp(0.0, 1.0);
                 pt[1] = (pt[1] / 1000.0).clamp(0.0, 1.0);
@@ -523,7 +570,9 @@ pub fn normalize_pointer_coords(ptr: &mut SpatialPointerSpec) {
         }
     }
     if let Some(ref mut rc) = ptr.rel_rect {
-        if rc.iter().any(|&v| v > 1.0) {
+        if rc.iter().any(|&v| v < 0.0) {
+            ptr.rel_rect = None;
+        } else if rc.iter().any(|&v| v > 1.0) {
             if rc.iter().all(|&v| (0.0..=1000.0).contains(&v)) {
                 for v in rc.iter_mut() {
                     *v = (*v / 1000.0).clamp(0.0, 1.0);
@@ -548,7 +597,9 @@ pub fn parse_spatial_reply_checked(raw: &str) -> (SpatialReply, bool) {
         raw.trim()
     };
 
-    // Extract first valid JSON object (handles models that emit a second object or trailing text)
+    // Extract first valid JSON object (handles models that emit a second object or trailing text).
+    // NEVER fall through valid JSON to the prose fallback — an empty JSON object must NOT render
+    // raw `{"bubbles":[],"pointers":...}` onto the user's screen!
     if let Some(start) = stripped.find('{') {
         let mut de = serde_json::Deserializer::from_str(&stripped[start..]).into_iter::<SpatialReply>();
         if let Some(Ok(mut parsed)) = de.next() {
@@ -557,9 +608,14 @@ pub fn parse_spatial_reply_checked(raw: &str) -> (SpatialReply, bool) {
                 normalize_pointer_coords(p);
             }
             parsed.pointers.retain(|p| p.rel_point.is_some() || p.rel_rect.is_some());
-            if !parsed.bubbles.is_empty() || !parsed.pointers.is_empty() {
-                return (parsed, true);
+            if parsed.bubbles.is_empty()
+                && parsed.pointers.is_empty()
+                && let Some(ref sp) = parsed.speak
+                && !sp.trim().is_empty()
+            {
+                parsed.bubbles.push(sp.trim().to_string());
             }
+            return (parsed, true);
         }
     }
 
@@ -580,6 +636,7 @@ pub fn parse_spatial_reply_checked(raw: &str) -> (SpatialReply, bool) {
     }
     (
         SpatialReply {
+            outcome: None,
             speak: bubbles.first().cloned(),
             bubbles,
             pointers: Vec::new(),
@@ -668,15 +725,31 @@ mod tests {
 
     #[test]
     fn incremental_sse_pointer_extractor_streams_one_by_one() {
-        let partial1 = r#"{"bubbles":[],"pointers":[{"rel_point":[0.25,0.40],"text":"Wake Word"}"#;
+        let partial1 = r#"{"outcome":"point","bubbles":[],"pointers":[{"rel_point":[0.25,0.40],"text":"Wake Word"}"#;
         let p1 = extract_completed_pointers(partial1);
         assert_eq!(p1.len(), 1);
         assert_eq!(p1[0].text, "Wake Word");
 
-        let partial2 = r#"{"bubbles":[],"pointers":[{"rel_point":[0.25,0.40],"text":"Wake Word"},{"rel_point":[500,600],"text":"STT Endpoint"},{"rel_point":[0.8"#;
+        let partial2 = r#"{"outcome":"point","bubbles":[],"pointers":[{"rel_point":[0.25,0.40],"text":"Wake Word"},{"rel_point":[500,600],"text":"STT Endpoint"},{"rel_point":[0.8"#;
         let p2 = extract_completed_pointers(partial2);
         assert_eq!(p2.len(), 2);
         assert_eq!(p2[1].text, "STT Endpoint");
         assert!((p2[1].rel_point.unwrap()[0] - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn empty_json_never_leaks_raw_json_and_negative_coords_abstain() {
+        let empty = r#"{"outcome":"answer","bubbles":[],"pointers":[],"speak":"","retention":"timed"}"#;
+        let (r, ok) = parse_spatial_reply_checked(empty);
+        assert!(ok, "valid empty JSON must parse as JSON, never leak raw JSON prose");
+        assert!(r.bubbles.is_empty() && r.pointers.is_empty());
+
+        let speak_only = r#"{"outcome":"answer","bubbles":[],"pointers":[],"speak":"Cleared those out.","retention":"timed"}"#;
+        let (r2, ok2) = parse_spatial_reply_checked(speak_only);
+        assert!(ok2 && r2.bubbles == vec!["Cleared those out."]);
+
+        let refuse = r#"{"outcome":"abstain","bubbles":["Not visible."],"pointers":[{"rel_point":[-1,-1],"text":"Ghost"}]}"#;
+        let (r3, ok3) = parse_spatial_reply_checked(refuse);
+        assert!(ok3 && r3.pointers.is_empty());
     }
 }

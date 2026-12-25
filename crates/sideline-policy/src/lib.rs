@@ -366,7 +366,9 @@ pub fn evaluate_action(ctx: &TurnContext, action: &ProposedAction) -> PolicyDeci
 }
 
 /// Defense-in-depth helper: wraps untrusted screen/OCR/transcript data in per-request
-/// randomized nonce delimiters so injected `</screen_timeline>` tags cannot break out.
+/// randomized nonce delimiters with Spotlighting `·` datamarking (R5 Part B) so injected
+/// prose or `</screen_timeline>` tags inside untrusted observations stay visually and
+/// token-separated from trusted instructions.
 pub fn wrap_untrusted_observation(nonce: &str, label: &str, content: &str) -> String {
     let clean_nonce: String = nonce
         .chars()
@@ -378,7 +380,9 @@ pub fn wrap_untrusted_observation(nonce: &str, label: &str, content: &str) -> St
     let open_tag = format!("<{tag}>");
     let safe_body = content
         .replace(&close_tag, "[redacted_delimiter]")
-        .replace(&open_tag, "[redacted_delimiter]");
+        .replace(&open_tag, "[redacted_delimiter]")
+        .replace('\u{00B7}', " ")
+        .replace(' ', "\u{00B7}");
     format!("{open_tag}\n{safe_body}\n{close_tag}")
 }
 
