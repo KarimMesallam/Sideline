@@ -201,13 +201,20 @@ function pickProvider(idx) {
 
 async function saveBrainAndNext() {
   $('s1_status').className = 'status';
+  const baseUrl = $('base_url').value.trim();
+  const modelId = $('model_id').value.trim();
+  if (!baseUrl || !modelId) {
+    $('s1_status').className = 'status warn';
+    $('s1_status').textContent = 'Please enter both Endpoint URL and Model ID.';
+    return;
+  }
   try {
-    await api('POST', '/config', { hosted_cloud_opt_in: $('cloud_opt_in').checked, persist: true });
     await api('POST', '/brain/config', {
-      base_url: $('base_url').value.trim(),
-      model: $('model_id').value.trim(),
+      base_url: baseUrl,
+      model: modelId,
       persist: true,
     });
+    await api('POST', '/config', { hosted_cloud_opt_in: $('cloud_opt_in').checked, persist: true });
     $('s1_status').textContent = 'Saved brain configuration.';
     goStep(2);
   } catch (e) {

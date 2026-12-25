@@ -390,7 +390,7 @@ impl SenseService {
                                 mem.drm_blackout = false;
                             } else {
                                 mem.drm_blackout = drm_blackout;
-                                let id = mem.record_frame(
+                                let _id = mem.record_frame(
                                     fg_hwnd,
                                     &title,
                                     frame.width,
@@ -402,7 +402,8 @@ impl SenseService {
                                     now_epoch_ms(),
                                     forced,
                                 );
-                                if id.is_some() && activity == memory::ActivityKind::VideoPlayback {
+                                // Refresh video throttle even if dHash deduped a paused video frame
+                                if activity == memory::ActivityKind::VideoPlayback {
                                     last_video_kf = Instant::now();
                                 }
                             }

@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import os
+import struct
 import sys
 import zipfile
 from pathlib import Path
@@ -30,14 +31,71 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def parse_pe_imported_dlls(raw: bytes) -> list[str]:
+    """Parses the real PE IMAGE_IMPORT_DESCRIPTOR table (PE32/PE32+) without external deps."""
+    if len(raw) < 64 or raw[:2] != b"MZ":
+        return []
+    pe_off = struct.unpack_from("<I", raw, 0x3C)[0]
+    if pe_off + 24 > len(raw) or raw[pe_off : pe_off + 4] != b"PE\x00\x00":
+        return []
+    num_sections = struct.unpack_from("<H", raw, pe_off + 6)[0]
+    opt_size = struct.unpack_from("<H", raw, pe_off + 20)[0]
+    opt_off = pe_off + 24
+    magic = struct.unpack_from("<H", raw, opt_off)[0]
+    # DataDirectory[1] (Import Table) offset: PE32 = opt+104, PE32+ = opt+120
+    imp_dir_off = opt_off + (120 if magic == 0x20B else 104)
+    if imp_dir_off + 8 > len(raw):
+        return []
+    imp_rva, _imp_sz = struct.unpack_from("<II", raw, imp_dir_off)
+    if imp_rva == 0:
+        return []
+
+    sec_off = opt_off + opt_size
+    sections: list[tuple[int, int, int]] = []
+    for i in range(num_sections):
+        s = sec_off + i * 40
+        if s + 40 > len(raw):
+            break
+        vsize, vaddr, raw_sz, raw_ptr = struct.unpack_from("<IIII", raw, s + 8)
+        sections.append((vaddr, max(vsize, raw_sz), raw_ptr))
+
+    def rva_to_off(rva: int) -> int | None:
+        for vaddr, span, raw_ptr in sections:
+            if vaddr <= rva < vaddr + span:
+                off = raw_ptr + (rva - vaddr)
+                return off if off < len(raw) else None
+        return None
+
+    desc_off = rva_to_off(imp_rva)
+    if desc_off is None:
+        return []
+    dlls: list[str] = []
+    while desc_off + 20 <= len(raw):
+        oft, _ts, _fc, name_rva, ft = struct.unpack_from("<IIIII", raw, desc_off)
+        if oft == 0 and name_rva == 0 and ft == 0:
+            break
+        name_off = rva_to_off(name_rva)
+        if name_off is not None:
+            end = raw.find(b"\x00", name_off, min(len(raw), name_off + 256))
+            if end > name_off:
+                dlls.append(raw[name_off:end].decode("ascii", errors="replace").lower())
+        desc_off += 20
+    return dlls
+
+
 def check_pe_hygiene(exe_path: Path) -> dict[str, object]:
     raw = exe_path.read_bytes()
     has_upx = b"UPX0" in raw or b"UPX1" in raw or b"UPX!" in raw
-    uses_dynamic_ucrt = b"api-ms-win-crt-" in raw or b"VCRUNTIME140.dll" in raw or b"ucrtbase.dll" in raw
+    imported = parse_pe_imported_dlls(raw)
+    uses_dynamic_ucrt = any(
+        d.startswith("api-ms-win-crt-") or d in ("ucrtbase.dll", "vcruntime140.dll", "vcruntime140_1.dll")
+        for d in imported
+    )
     return {
         "exe_bytes": len(raw),
         "upx_detected": has_upx,
         "dynamic_ucrt_detected": uses_dynamic_ucrt,
+        "imported_dll_count": len(imported),
     }
 
 

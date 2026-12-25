@@ -15,6 +15,8 @@ from __future__ import annotations
 import argparse
 import http.server
 import json
+import os
+import secrets
 import socketserver
 import subprocess
 import time
@@ -22,6 +24,9 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+DEPLOY_DIR = Path(os.environ.get("SIDELINE_DEPLOY_DIR", "/mnt/c/Users/user/AppData/Local/sideline"))
+MONITOR_CSRF_TOKEN = secrets.token_hex(24)
 
 
 _gpu_cache: tuple[float, dict[str, Any]] = (0.0, {})
@@ -121,7 +126,7 @@ def read_tail(path: Path, max_bytes: int = 32_000) -> str:
 
 
 def sideline_fetch_raw(port: int, path: str, method: str = "GET", timeout: float = 1.8) -> tuple[bytes, str] | None:
-    tok_p = Path(f"/mnt/c/Users/user/AppData/Local/sideline/session-{port}.token")
+    tok_p = DEPLOY_DIR / f"session-{port}.token"
     if not tok_p.exists():
         return None
     tok = tok_p.read_text(encoding="utf-8").strip()
@@ -394,7 +399,7 @@ async function clearLog(){
   turnsData = [];
   openTurns.clear();
   lastTurnSig = '';
-  await fetch('/api/clear', {method:'POST'}).catch(()=>{});
+  await fetch('/api/clear', {method:'POST', headers:{'X-Monitor-Token': '__MONITOR_CSRF_TOKEN__'}}).catch(()=>{});
   renderLog(true);
   renderTurns();
 }
@@ -653,7 +658,30 @@ def main() -> int:
             self.end_headers()
             self.wfile.write(body)
 
+        def _validate_request(self, require_csrf: bool = False) -> bool:
+            host = (self.headers.get("Host") or "").strip().lower()
+            host_only = host.split(":", 1)[0] if not host.startswith("[") else host.split("]", 1)[0] + "]"
+            allowed_host = (
+                host_only in ("127.0.0.1", "localhost", "[::1]")
+                or host_only.endswith(".ts.net")
+            )
+            if host and not allowed_host:
+                self._send(403, "application/json", b'{"error":"forbidden host"}')
+                return False
+            sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sfs and sfs not in ("same-origin", "none"):
+                self._send(403, "application/json", b'{"error":"cross-site request blocked"}')
+                return False
+            if require_csrf:
+                tok = (self.headers.get("X-Monitor-Token") or "").strip()
+                if not secrets.compare_digest(tok, MONITOR_CSRF_TOKEN):
+                    self._send(401, "application/json", b'{"error":"missing or invalid X-Monitor-Token"}')
+                    return False
+            return True
+
         def do_POST(self) -> None:
+            if not self._validate_request(require_csrf=True):
+                return
             if self.path.startswith("/api/clear"):
                 try:
                     sideline_fetch(18901, "/debug/events", method="DELETE")
@@ -664,6 +692,8 @@ def main() -> int:
             self._send(404, "application/json", b'{"error":"not found"}')
 
         def do_GET(self) -> None:
+            if not self._validate_request(require_csrf=False):
+                return
             parsed = urllib.parse.urlsplit(self.path)
             qs = urllib.parse.parse_qs(parsed.query)
             if parsed.path == "/api/state":
@@ -702,7 +732,8 @@ def main() -> int:
                     pass
                 self._send(404, "application/json", b'{"error":"no frame"}')
             else:
-                self._send(200, "text/html; charset=utf-8", HTML.encode("utf-8"))
+                page = HTML.replace("__MONITOR_CSRF_TOKEN__", MONITOR_CSRF_TOKEN)
+                self._send(200, "text/html; charset=utf-8", page.encode("utf-8"))
 
     with ReusableTCPServer(("127.0.0.1", args.port), Handler) as srv:
         print(f"[sideline-live-debugger] listening on http://127.0.0.1:{args.port}", flush=True)

@@ -317,21 +317,8 @@ fn handle_conn(
         }
     }
 
-    let max_body = if method == "POST" && path == "/context/attachments" {
-        44 * 1024 * 1024 // allows full 32 MB binary attachment base64-encoded (~43 MB JSON)
-    } else {
-        1024 * 1024
-    };
-    if content_len > max_body {
-        let out = serde_json::to_vec(&json!({ "error": "request body exceeds limit" }))
-            .unwrap_or_else(|_| b"{}".to_vec());
-        return write_resp(&mut stream, 413, "application/json", &out);
-    }
-    let mut body = vec![0u8; content_len];
-    if !body.is_empty() {
-        reader.read_exact(&mut body)?;
-    }
-
+    // Authenticate & check Host/Origin/Sec-Fetch-Site BEFORE allocating or reading any request body!
+    // Prevents unauthenticated/cross-origin 44 MB OOM DoS on POST /context/attachments.
     if let Err((code, msg)) = validate_loopback_request(
         method,
         path,
@@ -348,6 +335,21 @@ fn handle_conn(
 
     if method == "OPTIONS" {
         return write_resp(&mut stream, 204, "text/plain", b"");
+    }
+
+    let max_body = if method == "POST" && path == "/context/attachments" {
+        44 * 1024 * 1024 // allows full 32 MB binary attachment base64-encoded (~43 MB JSON)
+    } else {
+        1024 * 1024
+    };
+    if content_len > max_body {
+        let out = serde_json::to_vec(&json!({ "error": "request body exceeds limit" }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+        return write_resp(&mut stream, 413, "application/json", &out);
+    }
+    let mut body = vec![0u8; content_len];
+    if !body.is_empty() {
+        reader.read_exact(&mut body)?;
     }
 
     if method == "GET" && (path == "/" || path == "/settings") {
@@ -446,8 +448,10 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
             let req = serde_json::from_slice::<SenseWipeRequest>(body)
                 .unwrap_or(SenseWipeRequest { last_seconds: None });
             let audio_wiped = audio.wipe_transcripts(req.last_seconds);
+            let debug_wiped = brain.wipe_debug_turns(req.last_seconds);
             let mut v = sense.wipe(req);
             v["audio_wiped"] = json!(audio_wiped);
+            v["debug_turns_wiped"] = json!(debug_wiped);
             (200, v)
         }
         ("GET", "/audio/status") => (200, json!({ "ok": true, "audio": audio.status() })),
@@ -602,12 +606,23 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
         }
         ("DELETE", "/context/attachments") => {
             let id = query.split('&').find_map(|kv| kv.strip_prefix("id="));
+            brain.strip_debug_attachment_images();
             (200, sense.clear_attachments(id))
         }
         ("GET", "/executor/status") => (200, brain.executor.status_json()),
         ("POST", "/executor/config") => {
             let v: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
             if let Some(en) = v.get("enabled").and_then(Value::as_bool) {
+                let consent = v
+                    .get("desktop_actions_consent")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if en && !consent {
+                    return (
+                        403,
+                        json!({ "error": "Explicit desktop_actions_consent: true required before enabling live desktop input." }),
+                    );
+                }
                 brain.executor.set_enabled(en);
                 brain.log_event("ACTION", "info", format!("Desktop executor enabled={en}"));
             }
@@ -995,5 +1010,12 @@ mod tests {
         let client = LoopbackClient::with_token(addr.port(), tok);
         let h = client.request("GET", "/health", None).unwrap();
         assert_eq!(h["status"], "ok");
+
+        // 5. Unauthenticated 40 MB POST /context/attachments MUST return 401 BEFORE reading/allocating body!
+        let r5 = send_raw(&format!(
+            "POST /context/attachments HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 40000000\r\nConnection: close\r\n\r\n",
+            addr.port()
+        ));
+        assert!(r5.starts_with("HTTP/1.1 401"), "expected immediate 401 without body read, got {r5}");
     }
 }

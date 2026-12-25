@@ -13,6 +13,10 @@ use std::collections::VecDeque;
 const MAX_TRACES: usize = 256;
 const MAX_EVENTS: usize = 300;
 const MAX_DEBUG_TURNS: usize = 12;
+/// Hard 8 MB RAM ceiling on `debug_turns` (prevents 12 turns × 32 MB attachments blowing RAM!).
+const MAX_DEBUG_TURNS_BYTES: usize = 8 * 1024 * 1024;
+/// Cap individual attachment blobs stored in `debug_turns` so one big file can't evict all turns.
+pub const MAX_DEBUG_IMAGE_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct DebugTurnImage {
@@ -209,8 +213,43 @@ impl TelemetryStore {
 
     pub fn push_turn_detail(&mut self, rec: DebugTurnRecord) {
         self.debug_turns.push_back(rec);
-        while self.debug_turns.len() > MAX_DEBUG_TURNS {
-            self.debug_turns.pop_front();
+        let turn_bytes = |t: &DebugTurnRecord| -> usize {
+            t.system_prompt.len()
+                + t.user_payload.len()
+                + t.raw_llm_output.len()
+                + t.images.iter().map(|i| i.jpeg_bytes.len()).sum::<usize>()
+        };
+        let mut total: usize = self.debug_turns.iter().map(turn_bytes).sum();
+        while self.debug_turns.len() > MAX_DEBUG_TURNS
+            || (self.debug_turns.len() > 1 && total > MAX_DEBUG_TURNS_BYTES)
+        {
+            if let Some(old) = self.debug_turns.pop_front() {
+                total = total.saturating_sub(turn_bytes(&old));
+            }
+        }
+    }
+
+    /// Time-scoped privacy wipe of `debug_turns` (aligned with `POST /sense/wipe`).
+    pub fn wipe_debug_turns(&mut self, last_seconds: Option<u64>, now_ms: u64) -> usize {
+        match last_seconds {
+            None => {
+                let n = self.debug_turns.len();
+                self.debug_turns.clear();
+                n
+            }
+            Some(secs) => {
+                let cutoff = now_ms.saturating_sub(secs.saturating_mul(1000));
+                let before = self.debug_turns.len();
+                self.debug_turns.retain(|t| t.ts_epoch_ms < cutoff);
+                before.saturating_sub(self.debug_turns.len())
+            }
+        }
+    }
+
+    /// Strips any retained attachment image bytes from `debug_turns` when `DELETE /context/attachments` runs.
+    pub fn strip_attachment_images(&mut self) {
+        for t in &mut self.debug_turns {
+            t.images.retain(|im| !im.label.starts_with("[Attached image:"));
         }
     }
 
@@ -415,5 +454,60 @@ mod tests {
         assert_eq!(s.non_success_e2e.count, 2);
         assert_eq!(s.non_success_e2e.max_ms, 45_000);
         assert_eq!(s.recent.len(), 5);
+    }
+
+    #[test]
+    fn debug_turns_enforces_ram_byte_cap_and_time_scoped_wipe() {
+        let mut store = TelemetryStore::new();
+        for i in 1..=6u64 {
+            store.push_turn_detail(DebugTurnRecord {
+                turn_id: i,
+                ts_epoch_ms: i * 10_000,
+                source: "api".into(),
+                query: "q".into(),
+                model: "m".into(),
+                grounder_model: String::new(),
+                route: "live_screen".into(),
+                activity: "idle".into(),
+                drm_blackout: false,
+                recall_hits: 0,
+                capture_path: "fullscreen".into(),
+                capture_rect: None,
+                vscreen_rect: [0, 0, 1920, 1080],
+                context_ms: 1,
+                capture_ms: 1,
+                ttft_ms: Some(10),
+                llm_total_ms: 20,
+                grounder_ms: 0,
+                grounder_refined: 0,
+                render_ms: 1,
+                e2e_ms: 22,
+                retention: "timed".into(),
+                ttl_ms: Some(15_000),
+                parsed_json: true,
+                outcome: TurnOutcome::Success,
+                error: None,
+                system_prompt: String::new(),
+                user_payload: String::new(),
+                raw_llm_output: String::new(),
+                reply_json: json!({}),
+                images: vec![DebugTurnImage {
+                    label: "[Attached image: big.jpg]".into(),
+                    mime: "image/jpeg".into(),
+                    is_live: false,
+                    width: 100,
+                    height: 100,
+                    jpeg_bytes: vec![0u8; 3 * 1024 * 1024], // 3 MB each -> 6*3=18 MB without 8 MB cap!
+                }],
+            });
+        }
+        // Hard 8 MB cap evicts oldest turns so <= 2 turns (6 MB) remain!
+        assert!(store.debug_turns.len() <= 2);
+        // Deleting attachments strips attachment images cleanly
+        store.strip_attachment_images();
+        assert!(store.debug_turns.iter().all(|t| t.images.is_empty()));
+        // Time-scoped wipe removes recent turn(s)
+        let wiped = store.wipe_debug_turns(Some(15), 65_000);
+        assert!(wiped >= 1);
     }
 }

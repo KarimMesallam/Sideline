@@ -460,12 +460,12 @@ impl EpisodicMemory {
 
     /// Records a 3-gate DRM/hardware-overlay blackout state without storing bogus black OCR text.
     pub fn record_drm_blackout(&mut self, hwnd: i64, app_title: &str, ts_ms: u64) {
-        self.drm_blackout = true;
-        self.activity = ActivityKind::DrmBlackout;
         if self.paused || self.is_title_private(app_title) {
             self.privacy_blocked = self.is_title_private(app_title);
             return;
         }
+        self.drm_blackout = true;
+        self.activity = ActivityKind::DrmBlackout;
         if !self.record_focus(hwnd, app_title, ts_ms) {
             return;
         }
@@ -475,6 +475,10 @@ impl EpisodicMemory {
                 .last()
                 .is_some_and(|d| d.kind == "drm_blackout" && ts_ms.saturating_sub(d.ts_ms) < 30_000);
             if !already_marked {
+                if sess.deltas.len() >= 24 {
+                    let dropped = sess.deltas.remove(1);
+                    self.approx_bytes = self.approx_bytes.saturating_sub(dropped.summary.len() + 48);
+                }
                 let summary = format!("DRM-protected playback masked in {app_title}");
                 self.approx_bytes += summary.len() + 48;
                 sess.deltas.push(ScreenDelta {
@@ -486,6 +490,7 @@ impl EpisodicMemory {
                 });
             }
         }
+        self.evict_if_needed(ts_ms);
     }
 
     /// Pure-Rust RAM-only bilingual (EN + Arabic) BM25 + character-trigram episodic search
@@ -681,7 +686,7 @@ pub fn compact_whitespace(raw: &str, max_chars: usize) -> String {
             break;
         }
     }
-        out.trim().to_string()
+    out.trim().to_string()
 }
 
 /// Bilingual EN + Arabic tokenizer (strips Arabic tashkeel/tatweel, normalizes Alef/Teh-Marbuta/Yaa & stop words).
@@ -708,7 +713,7 @@ fn bilingual_tokens(text: &str) -> Vec<String> {
                     *w,
                     "the" | "and" | "for" | "that" | "this" | "with" | "was" | "are" | "you" | "what"
                         | "from" | "have" | "been" | "were" | "did" | "does" | "about" | "just"
-                        | "في" | "من" | "على" | "عن" | "هل" | "ما"
+                        | "في" | "من" | "علي" | "عن" | "هل" | "ما"
                 )
         })
         .map(String::from)

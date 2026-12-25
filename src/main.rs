@@ -36,8 +36,9 @@ fn main() {
     let cmd = resolve_command(&args, cfg!(windows));
     let tail: &[String] = if no_args { &[] } else { &args[1..] };
 
+    // Read-only config load in main(): CLI commands like `doctor` and dry-run `uninstall` NEVER mutate disk!
     let port = parse_u16_flag(&args, "--port")
-        .unwrap_or_else(|| VisualConfig::load_from(&VisualConfig::default_path()).port);
+        .unwrap_or_else(|| VisualConfig::load_readonly(&VisualConfig::default_path()).port);
 
     let res = match cmd {
         "serve" => {
@@ -330,6 +331,19 @@ fn build_doctor_report(port: u16, cfg_path: &std::path::Path) -> Value {
         .as_ref()
         .and_then(|(p, _)| p.parent().map(std::path::PathBuf::from))
         .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let ort_dll_candidates = [
+        exe_dir.join("onnxruntime.dll"),
+        exe_dir.join("models").join("onnxruntime.dll"),
+        model_dir.join("onnxruntime.dll"),
+        model_dir
+            .parent()
+            .map(|p| p.join("onnxruntime.dll"))
+            .unwrap_or_else(|| exe_dir.join("onnxruntime.dll")),
+    ];
+    let ort_dll_asset = ort_dll_candidates
+        .iter()
+        .find_map(|p| std::fs::metadata(p).ok().map(|m| json!({ "present": true, "bytes": m.len() })))
+        .unwrap_or_else(|| json!({ "present": false, "bytes": 0 }));
 
     let client = LoopbackClient::new(port);
     let health = client.request("GET", "/health", None).ok();
@@ -392,7 +406,7 @@ fn build_doctor_report(port: u16, cfg_path: &std::path::Path) -> Value {
             "consent": cfg.consent,
         },
         "onnx_assets": {
-            "onnxruntime_dll": check_asset(exe_dir.join("onnxruntime.dll")),
+            "onnxruntime_dll": ort_dll_asset,
             "silero_vad_onnx": check_asset(model_dir.join("silero_vad.onnx")),
             "smart_turn_onnx": check_asset(model_dir.join("smart-turn-v3.2-cpu.onnx")),
         },
@@ -410,6 +424,13 @@ fn cmd_doctor(port: u16) -> Result<(), String> {
     Ok(())
 }
 
+const KNOWN_SIDELINE_MODEL_FILES: &[&str] = &[
+    "silero_vad.onnx",
+    "smart-turn-v3.2-cpu.onnx",
+    "sideline.onnx",
+    "onnxruntime.dll",
+];
+
 fn execute_clean_uninstall(
     cfg_dir: &std::path::Path,
     local_dir: &std::path::Path,
@@ -417,7 +438,7 @@ fn execute_clean_uninstall(
     purge_models: bool,
     apply: bool,
 ) -> Value {
-    let models_nested_in_cfg = models_dir.starts_with(cfg_dir) && models_dir != cfg_dir;
+    let models_inside_cfg = models_dir.starts_with(cfg_dir);
     let mut targets: Vec<std::path::PathBuf> = Vec::new();
 
     // 1. All session-*.token files & DPAPI runs/ checkpoints under local_dir (0 orphans!)
@@ -437,29 +458,45 @@ fn execute_clean_uninstall(
         targets.push(runs_dir);
     }
 
-    // 2. Models directory (explicitly removed only when purge_models == true; removed BEFORE cfg_dir!)
-    if purge_models && models_dir.exists() {
-        targets.push(models_dir.to_path_buf());
+    // 2. Models purge: ONLY delete Sideline's known owned ONNX/runtime files (NEVER remove_dir_all
+    //    on an arbitrary shared or user-overridden SIDELINE_MODELS_DIR!). Remove empty dir afterward.
+    let mut try_rmdir_models = false;
+    if purge_models && models_dir.is_dir() {
+        for fname in KNOWN_SIDELINE_MODEL_FILES {
+            let p = models_dir.join(fname);
+            if p.is_file() {
+                targets.push(p);
+            }
+        }
+        try_rmdir_models = true;
     }
 
-    // 3. Config directory: if models_dir is nested inside cfg_dir (Unix) and !purge_models,
-    //    remove only config files inside cfg_dir so models_dir is preserved!
-    if cfg_dir.exists() {
-        if models_nested_in_cfg && !purge_models {
-            if let Ok(entries) = std::fs::read_dir(cfg_dir) {
-                for ent in entries.flatten() {
-                    let p = ent.path();
-                    if p != models_dir {
+    // 3. Config files: delete Sideline-owned config files explicitly; remove cfg_dir only if empty
+    //    (protects arbitrarily nested models_dir or shared user directories!).
+    let mut try_rmdir_cfg = false;
+    if cfg_dir.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(cfg_dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if !p.is_file() {
+                    continue;
+                }
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    let is_owned_cfg = matches!(
+                        name,
+                        "config.json" | "brain.json" | "modes.json"
+                    ) || name.starts_with("config.json.") && name.ends_with(".bak");
+                    if is_owned_cfg {
                         targets.push(p);
                     }
                 }
             }
-        } else {
-            targets.push(cfg_dir.to_path_buf());
+        }
+        if !models_inside_cfg || purge_models {
+            try_rmdir_cfg = true;
         }
     }
 
-    // Deduplicate targets while preserving order
     let mut dedup: Vec<std::path::PathBuf> = Vec::new();
     for t in targets {
         if !dedup.contains(&t) {
@@ -484,6 +521,13 @@ fn execute_clean_uninstall(
                 Err(e) => errors.push(format!("{}: {e}", p.display())),
             }
         }
+        // Only remove models_dir / cfg_dir when genuinely empty (0 risk to unrelated user files!)
+        if try_rmdir_models && models_dir.is_dir() && std::fs::remove_dir(models_dir).is_ok() {
+            removed.push(models_dir.display().to_string());
+        }
+        if try_rmdir_cfg && cfg_dir.is_dir() && std::fs::remove_dir(cfg_dir).is_ok() {
+            removed.push(cfg_dir.display().to_string());
+        }
     }
     json!({
         "ok": errors.is_empty(),
@@ -499,7 +543,16 @@ fn cmd_uninstall(port: u16, args: &[String]) -> Result<(), String> {
     let purge_models = args.iter().any(|a| a == "--purge-models");
     let apply = args.iter().any(|a| a == "--yes");
     if apply {
-        let _ = LoopbackClient::new(port).request("POST", "/shutdown", Some(&json!({})));
+        let client = LoopbackClient::new(port);
+        if client.request("POST", "/shutdown", Some(&json!({}))).is_ok() {
+            // Wait up to 600ms for daemon to exit & flush shutdown cleanup before deleting files
+            for _ in 0..12 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                if client.request("GET", "/health", None).is_err() {
+                    break;
+                }
+            }
+        }
         let _ = crate::secrets::delete_secret(crate::secrets::BRAIN_API_KEY_TARGET);
     }
     let cfg_path = VisualConfig::default_path();
@@ -678,7 +731,15 @@ mod tests {
         assert!(!win_runs.exists());
         assert!(!win_models.exists());
         assert!(!win_local.join("session-18901.token").exists());
-        assert!(!win_local.join("session-18902.token").exists());
+        // Case C: Shared models/ directory with unrelated user file MUST preserve unrelated file!
+        let shared_models = root.join("shared_models");
+        let _ = std::fs::create_dir_all(&shared_models);
+        std::fs::write(shared_models.join("silero_vad.onnx"), b"sideline").unwrap();
+        std::fs::write(shared_models.join("user_custom_weights.bin"), b"keepme").unwrap();
+        let shared_res = execute_clean_uninstall(&root.join("none"), &root.join("none"), &shared_models, true, true);
+        assert_eq!(shared_res["ok"], true);
+        assert!(!shared_models.join("silero_vad.onnx").exists());
+        assert!(shared_models.join("user_custom_weights.bin").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -16,6 +16,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const CHECKPOINT_TTL_MS: u64 = 15 * 60 * 1000; // 15 minutes hard ceiling
+const MAX_CHECKPOINTS: usize = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunCheckpoint {
@@ -79,34 +80,43 @@ impl CheckpointStore {
     }
 
     fn sanitize_run_id(raw: &str) -> Result<String, String> {
-        let clean: String = raw
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .take(40)
-            .collect();
-        if clean.is_empty() {
-            return Err("invalid run_id: must contain at least one alphanumeric character".into());
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > 40 {
+            return Err("invalid run_id: length must be 1..=40".into());
         }
-        Ok(clean)
+        if !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err("invalid run_id: only ASCII [A-Za-z0-9_-] permitted".into());
+        }
+        Ok(trimmed.to_string())
     }
 
     fn path_for(&self, clean_run_id: &str) -> PathBuf {
         self.dir.join(format!("{clean_run_id}.dpapi"))
     }
 
-    pub fn save(&self, cp: &RunCheckpoint) -> Result<RunCheckpoint, String> {
+    pub fn save(&mut self, cp: &RunCheckpoint) -> Result<RunCheckpoint, String> {
         let now = now_epoch_ms();
         let clean_id = Self::sanitize_run_id(&cp.run_id)?;
         if cp.is_expired(now) {
             return Err("refusing to persist already-expired checkpoint".into());
         }
+        let _ = self.sweep_expired();
+        let existing = self.list_valid();
+        let already_exists = existing.iter().any(|c| c.run_id == clean_id);
+        if !already_exists && existing.len() >= MAX_CHECKPOINTS {
+            return Err(format!("checkpoint limit ({MAX_CHECKPOINTS}) reached; clear old runs first"));
+        }
         // Strictly clamp TTL to 15 minutes max & sanitize metadata fields server-side!
         let max_exp = now.saturating_add(CHECKPOINT_TTL_MS);
+        let total = cp.total_steps.min(32);
         let sanitized = RunCheckpoint {
             run_id: clean_id.clone(),
             goal_label: cp.goal_label.trim().chars().take(120).collect(),
-            step_index: cp.step_index.min(64),
-            total_steps: cp.total_steps.min(64),
+            step_index: cp.step_index.min(total),
+            total_steps: total,
             step_kinds: cp
                 .step_kinds
                 .iter()
@@ -331,8 +341,10 @@ mod tests {
         assert_eq!(purged, 1);
         assert_eq!(store.list_valid().len(), 1);
 
-        // Path-traversal / empty run_id must be rejected; excessive TTL must be clamped to 15 min!
+        // Path-traversal / non-alphanumeric run_id (including "../foo"!) must be strictly rejected!
         let mut bad_id = RunCheckpoint::new("ok", "Goal", vec!["click".into()]);
+        bad_id.run_id = "../foo".into();
+        assert!(store.save(&bad_id).is_err());
         bad_id.run_id = "../..".into();
         assert!(store.save(&bad_id).is_err());
 

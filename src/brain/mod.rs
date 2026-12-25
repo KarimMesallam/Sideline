@@ -226,6 +226,22 @@ impl BrainService {
         json!({ "ok": true })
     }
 
+    pub fn wipe_debug_turns(&self, last_seconds: Option<u64>) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .telemetry
+            .wipe_debug_turns(last_seconds, crate::sense::memory::now_epoch_ms())
+    }
+
+    pub fn strip_debug_attachment_images(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .telemetry
+            .strip_attachment_images();
+    }
+
     fn set_pill(&self, st: &str, text: &str, level: f32) {
         let mode_id = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -894,7 +910,12 @@ impl BrainService {
             user_payload.push('\n');
         }
         let attachments_text = self.sense.attachments_text_prompt(3000);
-        let attachments_imgs = self.sense.attachments_images(2);
+        // Only copy/base64-encode attached images when vision is actually enabled on this turn!
+        let attachments_imgs = if cfg.include_screen_image && route != TemporalRoute::TextOnly {
+            self.sense.attachments_images(2)
+        } else {
+            Vec::new()
+        };
         if !attachments_text.is_empty() {
             user_payload.push_str(&wrap_untrusted_observation(
                 nonce,
@@ -1092,9 +1113,13 @@ impl BrainService {
         let norm_local_url = |u: &str| {
             u.trim()
                 .trim_end_matches('/')
+                .trim_end_matches("/v1")
                 .to_ascii_lowercase()
                 .replace("://localhost:", "://127.0.0.1:")
                 .replace("://[::1]:", "://127.0.0.1:")
+        };
+        let is_grounder_port = |u: &str| {
+            u.ends_with(":8083") || u.contains(":8083/")
         };
         let primary_norm = norm_local_url(&cfg.base_url);
         let grounder_norm = norm_local_url(&cfg.grounder_base_url);
@@ -1105,20 +1130,29 @@ impl BrainService {
                 v
             }
             Err(primary_err) => {
-                // Phase 4B Step 1: Try automatic loopback-only failover across ALL healthy local
-                // providers while keeping `busy = true` (never crosses into hosted cloud; strips
-                // primary api_key; skips dedicated grounder port :8083).
+                // Phase 4B Step 1: Try automatic loopback-only failover ONLY on connectivity/5xx/timeout
+                // errors (never on 400 invalid request/context overflow!), capped at <= 2 fallbacks.
+                let err_low = primary_err.to_ascii_lowercase();
+                let is_retryable_failover = !err_low.contains("status code 400")
+                    && !err_low.contains("status code 401")
+                    && !err_low.contains("status code 403")
+                    && !err_low.contains("context");
                 let mut failover_res = None;
-                if endpoint_class == EndpointClass::LocalLoopback {
+                if endpoint_class == EndpointClass::LocalLoopback && is_retryable_failover {
+                    let mut tried = 0usize;
                     for prov in discover_local_providers() {
+                        if tried >= 2 {
+                            break;
+                        }
                         let p_norm = norm_local_url(&prov.base_url);
                         if p_norm == primary_norm
                             || (!grounder_norm.is_empty() && p_norm == grounder_norm)
-                            || p_norm.contains(":8083")
+                            || is_grounder_port(&p_norm)
                             || prov.models.is_empty()
                         {
                             continue;
                         }
+                        tried += 1;
                         let mut fb_cfg = cfg.clone();
                         fb_cfg.base_url = prov.base_url.clone();
                         fb_cfg.model = prov.models[0].clone();
@@ -1191,25 +1225,63 @@ impl BrainService {
                     } else {
                         self.audio.mark_idle();
                     }
-                    self.inner.lock().unwrap_or_else(|e| e.into_inner()).telemetry.record(TurnTrace {
-                        turn_id,
-                        ts_epoch_ms: crate::sense::memory::now_epoch_ms(),
-                        model: cfg.model.clone(),
-                        endpoint_class,
-                        streaming: false,
-                        attached_screen: frame_b64.is_some(),
-                        frame_bytes,
-                        outcome: if is_to { TurnOutcome::Timeout } else { TurnOutcome::Error },
-                        capture_ms,
-                        context_ms,
-                        ttft_ms: ttft_ms.get(),
-                        llm_total_ms,
-                        render_ms,
-                        e2e_ms,
-                        pointers_requested: 0,
-                        pointers_rendered: 0,
-                        parsed_json: false,
-                    });
+                    let ts_fb = crate::sense::memory::now_epoch_ms();
+                    let fb_outcome = if is_to { TurnOutcome::Timeout } else { TurnOutcome::Error };
+                    {
+                        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        g.telemetry.record(TurnTrace {
+                            turn_id,
+                            ts_epoch_ms: ts_fb,
+                            model: cfg.model.clone(),
+                            endpoint_class,
+                            streaming: false,
+                            attached_screen: frame_b64.is_some(),
+                            frame_bytes,
+                            outcome: fb_outcome,
+                            capture_ms,
+                            context_ms,
+                            ttft_ms: ttft_ms.get(),
+                            llm_total_ms,
+                            render_ms,
+                            e2e_ms,
+                            pointers_requested: 0,
+                            pointers_rendered: 0,
+                            parsed_json: false,
+                        });
+                        g.telemetry.push_turn_detail(DebugTurnRecord {
+                            turn_id,
+                            ts_epoch_ms: ts_fb,
+                            source: req.source.clone().unwrap_or_else(|| "api".into()),
+                            query: query.clone(),
+                            model: cfg.model.clone(),
+                            grounder_model: cfg.grounder_model.clone(),
+                            route: "offline_ram_fallback".into(),
+                            activity: desktop_activity.as_str().into(),
+                            drm_blackout,
+                            recall_hits,
+                            capture_path: "text_only".into(),
+                            capture_rect: None,
+                            vscreen_rect: vscreen.to_arr(),
+                            context_ms,
+                            capture_ms,
+                            ttft_ms: ttft_ms.get(),
+                            llm_total_ms,
+                            grounder_ms: 0,
+                            grounder_refined: 0,
+                            render_ms,
+                            e2e_ms,
+                            retention: "timed".into(),
+                            ttl_ms: Some(18_000),
+                            parsed_json: false,
+                            outcome: fb_outcome,
+                            error: Some(primary_err.clone()),
+                            system_prompt,
+                            user_payload: final_payload,
+                            raw_llm_output: String::new(),
+                            reply_json: serde_json::to_value(&fb_reply).unwrap_or_else(|_| json!({})),
+                            images: Vec::new(),
+                        });
+                    }
                     return Ok(json!({
                         "ok": true,
                         "offline_fallback": true,
@@ -1571,14 +1643,16 @@ impl BrainService {
             });
         }
         for (lbl, mime, _, raw_img) in attachments_imgs {
-            debug_images.push(DebugTurnImage {
-                label: lbl,
-                mime,
-                is_live: false,
-                width: 0,
-                height: 0,
-                jpeg_bytes: raw_img,
-            });
+            if raw_img.len() <= crate::telemetry::MAX_DEBUG_IMAGE_BYTES {
+                debug_images.push(DebugTurnImage {
+                    label: lbl,
+                    mime,
+                    is_live: false,
+                    width: 0,
+                    height: 0,
+                    jpeg_bytes: raw_img,
+                });
+            }
         }
         if let Some((raw_jpg, iw, ih)) = live_debug_img {
             debug_images.push(DebugTurnImage {

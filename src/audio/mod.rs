@@ -1008,19 +1008,20 @@ fn is_thinking_aloud_hold(norm: &str) -> bool {
     if words.is_empty() {
         return false;
     }
+    // Never treat questions ("what are you thinking", "what is this ER?") as thinking-aloud holds!
+    if matches!(
+        words[0],
+        "what" | "whats" | "why" | "how" | "where" | "when" | "who" | "which" | "can" | "could"
+            | "do" | "does" | "is" | "are" | "show"
+    ) {
+        return false;
+    }
     let trailing_hesitation = matches!(
         words.last().copied(),
-        Some("um" | "uh" | "umm" | "uhh" | "hmm" | "hmmm" | "er" | "erm")
+        Some("um" | "uh" | "umm" | "uhh" | "hmm" | "hmmm" | "erm")
     );
     if trailing_hesitation && words.len() <= 10 {
         return true;
-    }
-    // Never treat questions ("what are you thinking", "what does hold on mean") as thinking-aloud holds!
-    if matches!(
-        words[0],
-        "what" | "why" | "how" | "where" | "when" | "who" | "which" | "can" | "could" | "do" | "does" | "is" | "are" | "show"
-    ) {
-        return false;
     }
     // Exact or short prefix-only hold phrases (never arbitrary substring like "let me see the error")
     matches!(
@@ -1169,10 +1170,11 @@ mod tests {
         assert!(svc.status().follow_up_active);
         assert!(lock_unpoisoned(&queries).is_empty());
 
-        // Real questions containing "thinking" / "let me see" / "hold on" must NOT be swallowed!
+        // Real questions containing "thinking" / "let me see" / "hold on" / "ER" must NOT be swallowed!
         assert!(!is_thinking_aloud_hold("what are you thinking"));
         assert!(!is_thinking_aloud_hold("let me see the error"));
         assert!(!is_thinking_aloud_hold("what does hold on mean"));
+        assert!(!is_thinking_aloud_hold("what is this er"));
 
         // "Hey sideline, stop it." cancels & clears follow-up without calling LLM!
         assert_eq!(svc.handle_transcribed_text("You", "Hey sideline, stop it."), None);

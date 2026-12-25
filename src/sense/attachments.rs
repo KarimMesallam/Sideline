@@ -109,7 +109,7 @@ impl AttachmentStore {
             let raw = base64::engine::general_purpose::STANDARD
                 .decode(b64)
                 .map_err(|e| format!("invalid base64 image: {e}"))?;
-            if raw.len() > MAX_ATTACHMENTS_RAM_BYTES {
+            if raw.len().saturating_add(name.len()) > MAX_ATTACHMENTS_RAM_BYTES {
                 return Err("attachment exceeds 32 MB RAM limit".into());
             }
             let detected = detect_image_mime(&raw)
@@ -121,7 +121,7 @@ impl AttachmentStore {
                 .map(|t| t.trim().to_string())
                 .filter(|t| !t.is_empty())
                 .ok_or_else(|| "text attachment requires non-empty text".to_string())?;
-            if txt.len() > MAX_ATTACHMENTS_RAM_BYTES {
+            if txt.len().saturating_add(name.len()) > MAX_ATTACHMENTS_RAM_BYTES {
                 return Err("attachment exceeds 32 MB RAM limit".into());
             }
             ("text/plain".to_string(), Some(txt), None)
@@ -208,10 +208,12 @@ impl AttachmentStore {
         out
     }
 
-    /// Returns up to `max_images` attached images as `(label, mime, base64, raw_bytes)`.
+    /// Returns up to `max_images` NEWEST attached images as `(label, mime, base64, raw_bytes)`.
     pub fn image_attachments(&self, max_images: usize) -> Vec<(String, String, String, Vec<u8>)> {
-        self.items
+        let mut out: Vec<_> = self
+            .items
             .iter()
+            .rev()
             .filter_map(|a| {
                 a.image_bytes.as_ref().map(|bytes| {
                     let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
@@ -224,7 +226,9 @@ impl AttachmentStore {
                 })
             })
             .take(max_images)
-            .collect()
+            .collect();
+        out.reverse();
+        out
     }
 }
 

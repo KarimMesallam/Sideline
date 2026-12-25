@@ -546,10 +546,10 @@ impl DxgiSensor {
         // 1. Compute 64-bit dHash directly from BGRA surface (< 0.05 ms)
         let dhash = sample_dhash_bgra(bgra_slice, w as usize, h as usize, pitch);
 
-        // Conjunction of Gate 1 (`ProtectedContentMaskedOut`) AND Gate 3 (localized dirty box pure black):
-        // catches Widevine/PlayReady/Netflix blackouts while ignoring benign `WDA_EXCLUDEFROMCAPTURE` overlays!
+        // Conjunction of Gate 1 (`ProtectedContentMaskedOut`) AND Gate 3 (dirty box or full-frame pure black):
+        // catches Widevine/PlayReady/Netflix blackouts (including full-frame metadata_bytes==0 updates!)
+        // while ignoring benign `WDA_EXCLUDEFROMCAPTURE` overlays!
         let protected_region_black = dxgi_protected_masked
-            && dirty_bbox.is_some()
             && dirty_bbox_area_px >= 40_000
             && is_region_pure_black(bgra_slice, w as usize, h as usize, pitch, dirty_bbox);
 
@@ -744,12 +744,16 @@ fn create_duplication() -> Result<(ID3D11Device, ID3D11DeviceContext, IDXGIOutpu
     Ok((device, context, dupl))
 }
 
+/// Gate 2: checks for `WDA_MONITOR` (`0x1`, DRM/protected monitor-only display affinity).
+/// Explicitly excludes `WDA_EXCLUDEFROMCAPTURE` (`0x11`, used by Zoom/Teams/Sideline overlays)
+/// so normal capture-excluded apps never false-trigger DRM blackout!
 fn window_has_display_affinity(hwnd: i64) -> bool {
     if hwnd == 0 {
         return false;
     }
     let mut affinity = 0u32;
-    unsafe { GetWindowDisplayAffinity(HWND(hwnd as _), &mut affinity).is_ok() && affinity != 0 }
+    const WDA_MONITOR: u32 = 0x0000_0001;
+    unsafe { GetWindowDisplayAffinity(HWND(hwnd as _), &mut affinity).is_ok() && affinity == WDA_MONITOR }
 }
 
 /// Gate 3 DRM check: samples a 16×16 interior grid of the active dirty bounding box.
