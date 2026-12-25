@@ -159,6 +159,7 @@ pub struct Annotation {
     pub retention: Retention,
     pub expires_at: Option<Instant>,
     pub anim_card: Option<[f64; 4]>,
+    pub anim_target: Option<[f64; 4]>,
     pub locked_focal: Option<((i32, i32), Placement)>,
 }
 
@@ -182,6 +183,7 @@ pub struct SolvedItem {
     pub target_rect: Rect,
     pub placement: Option<Placement>,
     pub anim_card: Option<[f64; 4]>,
+    pub anim_target: Option<[f64; 4]>,
     pub visible: bool,
     pub occluded: bool,
     pub minimized: bool,
@@ -778,6 +780,7 @@ impl OverlayState {
                 retention,
                 expires_at,
                 anim_card: None,
+                anim_target: None,
                 locked_focal: None,
             });
             created_ids.push(id);
@@ -795,7 +798,7 @@ impl OverlayState {
     }
 
     /// Sets the exact ground-truth target rect (from Tier-1 UIA `BuildUpdatedCache`) with
-    /// zero cumulative drift and smooth locked-side translation (no side-flipping jitter!).
+    /// zero cumulative drift and smooth glide (no arrow detachment and no teleport jitter!).
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn set_tracked_target_abs(
         &mut self,
@@ -806,12 +809,29 @@ impl OverlayState {
         let Some(ann) = self.annotations.iter_mut().find(|a| a.id == ann_id) else {
             return false;
         };
-        let new_rel = Rect::new(
-            abs_rect.x.saturating_sub(win_origin.0),
-            abs_rect.y.saturating_sub(win_origin.1),
-            abs_rect.w.max(1),
-            abs_rect.h.max(1),
-        );
+        // CRITICAL: For focal beacon pointers (initially 20x20 around target center), preserve
+        // the compact beacon rect centered at `(abs_rect.cx(), abs_rect.cy())` instead of
+        // replacing it with a 480x49 UIA control box — otherwise `compute_leader_points` aims
+        // the arrow at the outer box edge (240px away from the dot!) and breaks/hides the arrow!
+        let keep_beacon = ann.target_style == "beacon"
+            || (ann.rel_target.w <= 28 && ann.rel_target.h <= 28);
+        let new_rel = if keep_beacon {
+            let bw = ann.rel_target.w.clamp(12, 24);
+            let bh = ann.rel_target.h.clamp(12, 24);
+            Rect::new(
+                abs_rect.cx().saturating_sub(win_origin.0).saturating_sub(bw / 2),
+                abs_rect.cy().saturating_sub(win_origin.1).saturating_sub(bh / 2),
+                bw,
+                bh,
+            )
+        } else {
+            Rect::new(
+                abs_rect.x.saturating_sub(win_origin.0),
+                abs_rect.y.saturating_sub(win_origin.1),
+                abs_rect.w.max(1),
+                abs_rect.h.max(1),
+            )
+        };
         let dx = new_rel.cx() - ann.rel_target.cx();
         let dy = new_rel.cy() - ann.rel_target.cy();
         if dx.abs() < 2 && dy.abs() < 2 && (new_rel.w - ann.rel_target.w).abs() < 4 {
@@ -826,7 +846,9 @@ impl OverlayState {
             pl.arrow_to[0] = pl.arrow_to[0].saturating_add(dx);
             pl.arrow_to[1] = pl.arrow_to[1].saturating_add(dy);
         }
-        ann.rigid_snap = true;
+        // Do NOT set `rigid_snap = true` here: Chromium batches UIA BoundingRectangle updates
+        // during GPU-composited wheel scroll, so letting `anim_target` + `anim_card` smoothly
+        // glide (~40 ms critically damped) eliminates harsh teleport jumps!
         true
     }
 
@@ -1009,6 +1031,7 @@ impl OverlayState {
             retention,
             expires_at,
             anim_card: None,
+            anim_target: None,
             locked_focal: None,
         };
 
@@ -1183,6 +1206,12 @@ impl OverlayState {
                     return true;
                 }
             }
+            if let Some(anim_t) = s.anim_target {
+                let tr = s.target_rect.to_arr();
+                if (0..4).any(|i| (anim_t[i] - tr[i] as f64).abs() > 0.6) {
+                    return true;
+                }
+            }
         }
         false
     }
@@ -1212,12 +1241,20 @@ impl OverlayState {
                     let cr = pl.card_rect.to_arr();
                     let anim = ann.anim_card.get_or_insert([cr[0] as f64, cr[1] as f64, cr[2] as f64, cr[3] as f64]);
                     for i in 0..2 {
-                        anim[i] += (cr[i] as f64 - anim[i]) * 0.28;
+                        anim[i] += (cr[i] as f64 - anim[i]) * 0.34;
                     }
                     anim[2] = cr[2] as f64;
                     anim[3] = cr[3] as f64;
                     s.anim_card = Some(*anim);
                 }
+                let tr = s.target_rect.to_arr();
+                let anim_t = ann.anim_target.get_or_insert([tr[0] as f64, tr[1] as f64, tr[2] as f64, tr[3] as f64]);
+                for i in 0..2 {
+                    anim_t[i] += (tr[i] as f64 - anim_t[i]) * 0.34;
+                }
+                anim_t[2] = tr[2] as f64;
+                anim_t[3] = tr[3] as f64;
+                s.anim_target = Some(*anim_t);
             }
         }
         need_recompute
@@ -1428,6 +1465,7 @@ impl OverlayState {
                     target_rect: rect,
                     placement: if ready { Some(pl) } else { None },
                     anim_card: ann.anim_card,
+                    anim_target: ann.anim_target,
                     visible: ready,
                     occluded: false,
                     minimized: false,
@@ -1571,6 +1609,7 @@ impl OverlayState {
                     target_rect,
                     placement,
                     anim_card: ann.anim_card,
+                    anim_target: ann.anim_target,
                     visible: true,
                     occluded: false,
                     minimized: false,
@@ -1640,6 +1679,7 @@ impl OverlayState {
                     target_rect,
                     placement: None,
                     anim_card: ann.anim_card,
+                    anim_target: ann.anim_target,
                     visible: false,
                     occluded: false,
                     minimized: winfo.minimized || degenerate_min,
@@ -1674,6 +1714,7 @@ impl OverlayState {
                     target_rect,
                     placement: None,
                     anim_card: ann.anim_card,
+                    anim_target: ann.anim_target,
                     visible: false,
                     occluded: true,
                     minimized: false,
@@ -1770,6 +1811,7 @@ impl OverlayState {
                 target_rect,
                 placement,
                 anim_card: ann.anim_card,
+                anim_target: ann.anim_target,
                 visible: true,
                 occluded: false,
                 minimized: false,
@@ -1846,27 +1888,40 @@ impl OverlayState {
             }
         }
 
-        // Update spring-smoothed visual rects (0% spring lag on rigid window drags & content scrolls!)
+        // Update critically-damped visual glide rects for BOTH card & target beacon
+        // (0% lag on OS window drags via `rigid_snap`, silky ~40 ms glide on batched Chromium UIA scrolls!)
         for s in &mut solved {
             if s.visible
                 && let Some(pl) = &s.placement
             {
                 let cr = pl.card_rect.to_arr();
+                let tr = s.target_rect.to_arr();
                 if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == s.ann_id) {
-                    let target_arr = [cr[0] as f64, cr[1] as f64, cr[2] as f64, cr[3] as f64];
+                    let target_card = [cr[0] as f64, cr[1] as f64, cr[2] as f64, cr[3] as f64];
+                    let target_dot = [tr[0] as f64, tr[1] as f64, tr[2] as f64, tr[3] as f64];
                     if ann.rigid_snap {
-                        ann.anim_card = Some(target_arr);
+                        ann.anim_card = Some(target_card);
+                        ann.anim_target = Some(target_dot);
                         ann.rigid_snap = false;
-                        s.anim_card = Some(target_arr);
+                        s.anim_card = Some(target_card);
+                        s.anim_target = Some(target_dot);
                     } else {
-                        let anim = ann.anim_card.get_or_insert(target_arr);
+                        let anim = ann.anim_card.get_or_insert(target_card);
                         for i in 0..2 {
-                            anim[i] += (target_arr[i] - anim[i]) * 0.28;
+                            anim[i] += (target_card[i] - anim[i]) * 0.34;
                         }
                         // Never lag width/height smaller than measured text box (prevents extra wrap mid-stream!)
-                        anim[2] = target_arr[2];
-                        anim[3] = target_arr[3];
+                        anim[2] = target_card[2];
+                        anim[3] = target_card[3];
                         s.anim_card = Some(*anim);
+
+                        let anim_t = ann.anim_target.get_or_insert(target_dot);
+                        for i in 0..2 {
+                            anim_t[i] += (target_dot[i] - anim_t[i]) * 0.34;
+                        }
+                        anim_t[2] = target_dot[2];
+                        anim_t[3] = target_dot[3];
+                        s.anim_target = Some(*anim_t);
                     }
                 }
             }
@@ -2880,5 +2935,17 @@ mod tests {
         st.recompute_scene(&plat);
         assert_eq!(st.solved[0].scroll_pin, "");
         assert_eq!(st.solved[0].pin_badge, None);
+
+        // Tier-1 UIA tracking update on a 480x49 input box MUST preserve compact 20x20 beacon size
+        // centered on the input (never detaching the arrow 240px away!) and smoothly glide instead of teleporting!
+        assert!(st.set_tracked_target_abs("tracked-field", Rect::new(400, 420, 480, 49), (0, 0)));
+        st.recompute_scene(&plat);
+        let t_after = st.solved[0].target_rect;
+        assert!(t_after.w <= 24 && t_after.h <= 24, "beacon target must stay compact, got {}x{}", t_after.w, t_after.h);
+        assert_eq!(t_after.cx(), 400 + 240);
+        assert_eq!(t_after.cy(), 420 + 24);
+        let at = st.solved[0].anim_target.unwrap();
+        assert!((at[1] - t_after.y as f64).abs() > 1.0, "UIA scroll update should glide smoothly rather than teleporting");
+        assert!(st.has_active_animations(Instant::now()));
     }
 }

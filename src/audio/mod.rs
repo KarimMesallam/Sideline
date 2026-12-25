@@ -126,6 +126,7 @@ pub struct AudioState {
     pub follow_up_until: Option<Instant>,
     pub follow_up_window_ms: u64,
     pub queued_utterances: usize,
+    pub user_speaking: bool,
     pub stt: SttConfig,
     pub tts: TtsConfig,
     pub turn_silence_ms: u32,
@@ -152,6 +153,7 @@ impl Default for AudioState {
             follow_up_until: None,
             follow_up_window_ms: DEFAULT_FOLLOW_UP_WINDOW_MS,
             queued_utterances: 0,
+            user_speaking: false,
             stt: SttConfig::default(),
             tts: TtsConfig::default(),
             turn_silence_ms: 1150,
@@ -254,7 +256,12 @@ impl AudioService {
             let mut st = lock_unpoisoned(&self.inner);
             match st.voice_state {
                 VoiceState::WakeArmed | VoiceState::Listening => {
-                    if st.queued_utterances == 0
+                    // NEVER time out while the user is actively speaking a long follow-up!
+                    if st.user_speaking {
+                        let wms = st.follow_up_window_ms.max(100);
+                        st.follow_up_until = Some(now + Duration::from_millis(wms));
+                        None
+                    } else if st.queued_utterances == 0
                         && st.follow_up_until.is_some_and(|t| now >= t)
                     {
                         st.follow_up_until = None;
@@ -518,6 +525,21 @@ impl AudioService {
     /// Processes an STT outcome from the ordered FIFO mic queue, ensuring STT errors
     /// never leave the assistant stuck in `WakeArmed` / `Listening`.
     pub fn handle_mic_stt_result(&self, res: Result<String, String>) -> Option<String> {
+        self.handle_mic_stt_result_with_followup(res, false)
+    }
+
+    pub fn handle_mic_stt_result_with_followup(
+        &self,
+        res: Result<String, String>,
+        captured_in_follow_up: bool,
+    ) -> Option<String> {
+        if captured_in_follow_up {
+            let mut st = lock_unpoisoned(&self.inner);
+            if st.follow_up_until.is_none() {
+                let wms = st.follow_up_window_ms.max(100);
+                st.follow_up_until = Some(Instant::now() + Duration::from_millis(wms));
+            }
+        }
         match res {
             Ok(txt) if !txt.trim().is_empty() => {
                 lock_unpoisoned(&self.inner).last_error = None;
@@ -574,10 +596,10 @@ impl AudioService {
         let svc = Arc::clone(self);
 
         // Dedicated FIFO Mic STT worker: Utterance 1 ("Sideline") always completes before Utterance 2!
-        let (mic_stt_tx, mic_stt_rx) = std::sync::mpsc::sync_channel::<(SttConfig, Vec<u8>)>(8);
+        let (mic_stt_tx, mic_stt_rx) = std::sync::mpsc::sync_channel::<(SttConfig, Vec<u8>, bool)>(8);
         let svc_mic_stt = Arc::clone(&svc);
         std::thread::spawn(move || {
-            while let Ok((cfg, wav)) = mic_stt_rx.recv() {
+            while let Ok((cfg, wav, was_in_followup)) = mic_stt_rx.recv() {
                 if svc_mic_stt.stop.load(Ordering::Relaxed) {
                     break;
                 }
@@ -586,7 +608,7 @@ impl AudioService {
                     let mut st = lock_unpoisoned(&svc_mic_stt.inner);
                     st.queued_utterances = st.queued_utterances.saturating_sub(1);
                 }
-                svc_mic_stt.handle_mic_stt_result(res);
+                svc_mic_stt.handle_mic_stt_result_with_followup(res, was_in_followup);
             }
         });
 
@@ -777,7 +799,12 @@ impl AudioService {
                                 }
                                 VadEvent::UtteranceReady(utt) => {
                                     let wav = encode_wav_16k_mono(&utt);
-                                    if mic_stt_tx.try_send((stt_cfg.clone(), wav)).is_ok() {
+                                    let in_follow = {
+                                        let st = lock_unpoisoned(&svc.inner);
+                                        st.follow_up_until.is_some_and(|t| Instant::now() < t)
+                                            || matches!(st.voice_state, VoiceState::WakeArmed | VoiceState::Listening)
+                                    };
+                                    if mic_stt_tx.try_send((stt_cfg.clone(), wav, in_follow)).is_ok() {
                                         lock_unpoisoned(&svc.inner).queued_utterances += 1;
                                     } else {
                                         lock_unpoisoned(&svc.inner).last_error =
@@ -786,7 +813,16 @@ impl AudioService {
                                 }
                             }
                         }
-                        lock_unpoisoned(&svc.inner).mic_level = mic_vad.last_level;
+                        {
+                            let mut st = lock_unpoisoned(&svc.inner);
+                            st.mic_level = mic_vad.last_level;
+                            st.user_speaking = mic_vad.is_in_speech();
+                            // Keep follow-up window alive continuously while the user is actively speaking!
+                            if st.user_speaking && st.follow_up_until.is_some() {
+                                let wms = st.follow_up_window_ms.max(100);
+                                st.follow_up_until = Some(Instant::now() + Duration::from_millis(wms));
+                            }
+                        }
                     }
                 }
 
@@ -967,5 +1003,26 @@ mod tests {
         assert_eq!(svc.handle_transcribed_text("You", "Hey sideline, stop it."), None);
         assert!(lock_unpoisoned(&queries).is_empty());
         assert!(!svc.status().follow_up_active);
+
+        // Long follow-up (> 15s while user is actively speaking) must NEVER time out or drop!
+        let _ = svc.handle_transcribed_text("You", "Sideline");
+        {
+            let mut st = lock_unpoisoned(&svc.inner);
+            st.user_speaking = true;
+            st.follow_up_until = Some(Instant::now() - Duration::from_secs(2));
+        }
+        svc.tick(Instant::now());
+        assert_ne!(
+            svc.status().voice_state,
+            VoiceState::Timeout,
+            "must never time out while user is actively speaking"
+        );
+        lock_unpoisoned(&svc.inner).user_speaking = false;
+        lock_unpoisoned(&svc.inner).follow_up_until = None;
+        let q = svc.handle_mic_stt_result_with_followup(
+            Ok("Check the long explanation on this page".into()),
+            true,
+        );
+        assert_eq!(q.as_deref(), Some("Check the long explanation on this page"));
     }
 }

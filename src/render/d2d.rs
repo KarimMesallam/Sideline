@@ -660,12 +660,23 @@ impl D2DRenderer {
                     }
                 }
 
-                // Target rect shifted into overlay surface coordinates
+                // Target rect shifted into overlay surface coordinates (glides smoothly in lockstep with card!)
+                let target_abs = s
+                    .anim_target
+                    .map(|at| {
+                        Rect::new(
+                            at[0].round() as i32,
+                            at[1].round() as i32,
+                            at[2].round() as i32,
+                            at[3].round() as i32,
+                        )
+                    })
+                    .unwrap_or(s.target_rect);
                 let tr = Rect::new(
-                    s.target_rect.x - self.vrect.x,
-                    s.target_rect.y - self.vrect.y,
-                    s.target_rect.w,
-                    s.target_rect.h,
+                    target_abs.x - self.vrect.x,
+                    target_abs.y - self.vrect.y,
+                    target_abs.w,
+                    target_abs.h,
                 );
 
                 // Expanding dual-ring sonar pulse on entry (disabled for arrow-less reply bubbles)
@@ -717,7 +728,7 @@ impl D2DRenderer {
                     };
 
                     if pl.uses_leader {
-                        let (lfrom, lto) = compute_leader_points(card_abs, s.target_rect);
+                        let (lfrom, lto) = compute_leader_points(card_abs, target_abs);
                         let prog = if cfg.entrance_ms == 0 {
                             1.0
                         } else {
@@ -2016,9 +2027,14 @@ fn spawn_content_scroll_tracker(
                     let mut win_origins: HashMap<i64, (i32, i32)> = HashMap::new();
                     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                     for ((ann_id, hwnd_opt, _), (_, hit_opt)) in uia_items.iter().zip(updates) {
-                        let Some((abs_rect, _is_offscreen)) = hit_opt else {
+                        let Some((abs_rect, is_offscreen)) = hit_opt else {
                             continue;
                         };
+                        // Ignore degenerate collapsed offscreen (0,0,1,1) UIA rects so offscreen targets
+                        // stay pinned at the scrollport edge instead of teleporting to top-left (0,0).
+                        if is_offscreen && abs_rect.w <= 1 && abs_rect.h <= 1 {
+                            continue;
+                        }
                         let win_origin = if let Some(h) = *hwnd_opt {
                             *win_origins.entry(h).or_insert_with(|| {
                                 let wi = plat.window_info(h);

@@ -11,11 +11,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const SAMPLE_RATE: u32 = 16_000;
 const FRAME_SAMPLES: usize = 320; // 20 ms at 16 kHz
 const PRE_ROLL_FRAMES: usize = 16; // 320 ms pre-roll so wake word onset is never clipped
-const MAX_UTTERANCE_SAMPLES: usize = SAMPLE_RATE as usize * 25; // 25s safety cap
-const SMART_TURN_MIN_PAUSE_FRAMES: usize = 22; // 440 ms pause before first Smart Turn check
+const MAX_UTTERANCE_SAMPLES: usize = SAMPLE_RATE as usize * 45; // 45s cap so long spoken thoughts never chop
+const SMART_TURN_MIN_PAUSE_FRAMES: usize = 34; // 680 ms pause before first Smart Turn check (avoids cutting "uh...")
 const SMART_TURN_RECHECK_FRAMES: usize = 18; // re-check every 360 ms while holding open
-const SMART_TURN_MAX_HOLD_FRAMES: usize = 120; // 2400 ms hard patience ceiling when incomplete
-pub const DEFAULT_SMART_TURN_THRESHOLD: f32 = 0.70; // empirically calibrated: EN/AR mid-cuts 0.01-0.64 vs complete 0.94-0.99
+const SMART_TURN_MAX_HOLD_FRAMES: usize = 140; // 2800 ms hard patience ceiling when incomplete
+pub const DEFAULT_SMART_TURN_THRESHOLD: f32 = 0.78; // calibrated for natural pauses vs crisp terminal turns
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -89,6 +89,11 @@ impl VadTracker {
 
     pub fn set_smart_turn_threshold(&mut self, threshold: f32) {
         self.smart_turn_threshold = threshold.clamp(0.25, 0.90);
+    }
+
+    /// True while the speaker is actively mid-utterance (used to keep follow-up windows alive).
+    pub fn is_in_speech(&self) -> bool {
+        self.in_speech
     }
 
     /// Feed 16 kHz mono PCM16 samples using pure-Rust RMS hysteresis VAD.
@@ -180,7 +185,9 @@ impl VadTracker {
                     self.silence_frames += 1;
                 }
 
-                // Prosodic Smart Turn v3.2 check on pauses >= 440 ms (if utterance >= 400 ms)
+                // Prosodic Smart Turn v3.2 check on pauses >= 680 ms (if utterance >= 400 ms).
+                // Trim excess trailing silence (keep at most 160 ms = 8 frames) so Smart Turn hears
+                // the true terminal prosody ("which uh...") instead of a long dead-silence tail!
                 let mut smart_commit = false;
                 if self.silence_frames >= SMART_TURN_MIN_PAUSE_FRAMES
                     && self.utterance.len() >= (SAMPLE_RATE as usize * 2 / 5)
@@ -189,7 +196,10 @@ impl VadTracker {
                             >= SMART_TURN_RECHECK_FRAMES)
                 {
                     self.smart_turn_last_check = self.silence_frames;
-                    if let Some(p_complete) = smart_turn(&self.utterance) {
+                    let excess_sil = self.silence_frames.saturating_sub(8) * FRAME_SAMPLES;
+                    let trimmed_end = self.utterance.len().saturating_sub(excess_sil).max(SAMPLE_RATE as usize / 4);
+                    let eval_slice = &self.utterance[..trimmed_end.min(self.utterance.len())];
+                    if let Some(p_complete) = smart_turn(eval_slice) {
                         if p_complete >= self.smart_turn_threshold {
                             smart_commit = true;
                         } else {
@@ -476,15 +486,15 @@ mod tests {
 
     #[test]
     fn smart_turn_commits_fast_when_complete_and_holds_mid_thought_pauses() {
-        // 1. Complete turn (p_complete = 0.88 >= 0.62) commits at ~440 ms instead of waiting 1150 ms
+        // 1. Complete turn (p_complete = 0.88 >= 0.78) commits at ~680 ms instead of waiting 1150 ms
         let mut vad = VadTracker::new(1150);
         let speech = vec![2400i16; 9600]; // 600 ms speech
-        let short_pause = vec![20i16; 8000]; // 500 ms pause (< 1150 ms fixed timer!)
+        let short_pause = vec![20i16; 11_520]; // 720 ms pause (< 1150 ms fixed timer!)
         let _ = vad.push_samples_smart(&speech, |_| None, |_| Some(0.88));
         let evs = vad.push_samples_smart(&short_pause, |_| None, |_| Some(0.88));
         assert!(
             evs.iter().any(|e| matches!(e, VadEvent::UtteranceReady(_))),
-            "Smart Turn p=0.88 must commit quickly after 440 ms pause"
+            "Smart Turn p=0.88 must commit quickly after 680 ms pause"
         );
 
         // 2. Incomplete mid-thought pause (p_complete = 0.18 < 0.62) holds open past 1150 ms
