@@ -246,10 +246,26 @@ impl TelemetryStore {
         }
     }
 
-    /// Strips any retained attachment image bytes from `debug_turns` when `DELETE /context/attachments` runs.
+    /// Strips retained attachment image blobs AND `<sideline_obs_..._user_attachments>` text blocks
+    /// from `debug_turns` when `DELETE /context/attachments` runs (consistent deletion semantics!).
     pub fn strip_attachment_images(&mut self) {
         for t in &mut self.debug_turns {
             t.images.retain(|im| !im.label.starts_with("[Attached image:"));
+            while let Some(start) = t.user_payload.find("<sideline_obs_") {
+                let tail = &t.user_payload[start..];
+                if let Some(gt) = tail.find('>')
+                    && tail[..gt].ends_with("_user_attachments")
+                {
+                    let tag_name = &tail[1..gt];
+                    let close = format!("</{tag_name}>");
+                    if let Some(end_rel) = tail.find(&close) {
+                        t.user_payload
+                            .replace_range(start..start + end_rel + close.len(), "[attachments deleted]");
+                        continue;
+                    }
+                }
+                break;
+            }
         }
     }
 

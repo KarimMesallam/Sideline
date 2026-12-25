@@ -124,6 +124,9 @@ pub struct InputExecutor {
     /// Monotonic abort epoch incremented on every `abort()` / `set_enabled(false)` / `panic_abort_and_wipe()`.
     /// Every execution snapshots `start_epoch` and checks `abort_epoch == start_epoch` (zero flag-reset races!).
     abort_epoch: AtomicU64,
+    /// True while a native OS confirmation dialog is open; hard-blocks all concurrent `execute` calls
+    /// so a second request can NEVER self-approve `MessageBoxW` via synthetic `PressKey('Y')` or click!
+    confirmation_in_flight: AtomicBool,
     pub enabled: AtomicBool,
     active_action: Mutex<Option<String>>,
     last_probe: Mutex<Option<ProbeReport>>,
@@ -138,6 +141,7 @@ impl InputExecutor {
         Arc::new(Self {
             input_lock: Mutex::new(()),
             abort_epoch: AtomicU64::new(0),
+            confirmation_in_flight: AtomicBool::new(false),
             enabled: AtomicBool::new(false),
             active_action: Mutex::new(None),
             last_probe: Mutex::new(None),
@@ -264,12 +268,31 @@ impl InputExecutor {
                     .into(),
             );
         }
-        if !entry.req.dry_run && !prompt_os_hardware_confirmation(&entry.meta) {
-            return Ok(json!({
-                "ok": true,
-                "status": "rejected_by_os_prompt",
-                "token": token,
-            }));
+        if !entry.req.dry_run {
+            // Serialize confirmation dialogs & block ALL concurrent execute() calls while dialog is open!
+            if self.confirmation_in_flight.swap(true, Ordering::AcqRel) {
+                return Err("Another confirmation dialog is already active.".into());
+            }
+            struct ClearInFlight<'a>(&'a AtomicBool);
+            impl Drop for ClearInFlight<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _in_flight_guard = ClearInFlight(&self.confirmation_in_flight);
+            if matches!(&entry.req.action, DesktopActionKind::TypeText { text } if text.chars().count() > 512) {
+                return Err(
+                    "Refusing MessageBoxW confirmation for TypeText > 512 chars so the human can inspect 100% of typed text."
+                        .into(),
+                );
+            }
+            if !prompt_os_hardware_confirmation(&entry.meta) {
+                return Ok(json!({
+                    "ok": true,
+                    "status": "rejected_by_os_prompt",
+                    "token": token,
+                }));
+            }
         }
         if self.abort_epoch.load(Ordering::Acquire) != confirm_epoch {
             return Err("Action was aborted while awaiting confirmation.".into());
@@ -298,6 +321,10 @@ impl InputExecutor {
         plat: &dyn Platform,
     ) -> Result<Value, String> {
         validate_action_args(&req.action)?;
+        // Hard-block any concurrent desktop action while a confirmation dialog is active!
+        if !hardware_confirmed && self.confirmation_in_flight.load(Ordering::Acquire) {
+            return Err("Desktop actions are blocked while a confirmation dialog is open.".into());
+        }
         if !req.dry_run && !self.enabled.load(Ordering::Acquire) {
             return Err(
                 "Desktop actions are disabled (read-only mode). Enable desktop actions explicitly first."
@@ -310,6 +337,10 @@ impl InputExecutor {
             return Err("Action was aborted before dispatch.".into());
         }
         let cur_sig = live_target_signature(&req.action, plat);
+        // Never allow Sideline to send synthetic input into its own confirmation dialog or own process!
+        if is_self_confirmation_target(&cur_sig, &req.target_label) {
+            return Err("Policy blocked [SELF_TARGET_BLOCKED]: cannot target Sideline confirmation dialog or self process.".into());
+        }
         if let Some(ref exp_sig) = expected_target_sig
             && exp_sig != &cur_sig
         {
@@ -587,18 +618,42 @@ fn validate_action_args(action: &DesktopActionKind) -> Result<(), String> {
     Ok(())
 }
 
-/// Captures BOTH foreground `(hwnd, title)` AND (for pointer actions) the actual window `(hwnd, title)`
-/// directly under `(x, y)` so identical titles, empty titles, or background windows can NEVER bypass
-/// policy classification or TOCTOU confirmation checks!
+fn is_self_confirmation_target(target_sig: &str, target_label: &str) -> bool {
+    let low = format!("{target_sig} {target_label}").to_ascii_lowercase();
+    low.contains("sideline — confirm desktop action")
+        || low.contains("sideline - confirm desktop action")
+        || low.contains("[self_pid]")
+}
+
+/// Captures BOTH foreground `(hwnd, exe, title)` AND (for pointer actions) the actual window
+/// `(hwnd, exe, title)` directly under `(x, y)` so renamed titles (`cmd.exe` -> `title Notes`),
+/// identical titles, empty titles, or Sideline's own confirmation dialog can NEVER bypass policy!
 fn live_target_signature(action: &DesktopActionKind, plat: &dyn Platform) -> String {
     let visible = plat.list_visible_windows(0);
     let fg_hwnd = plat.foreground_window().unwrap_or(0);
-    let fg_title = visible
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut fg_title = visible
         .iter()
         .find(|w| w.hwnd == fg_hwnd)
         .map(|w| w.title.clone())
         .unwrap_or_default();
-    let fg_part = format!("fg:{fg_hwnd}:{fg_title}");
+    #[cfg(windows)]
+    if fg_title.is_empty()
+        && let Some(t) = win_hwnd_title(fg_hwnd)
+    {
+        fg_title = t;
+    }
+    let fg_exe = {
+        #[cfg(windows)]
+        {
+            win_hwnd_exe_tag(fg_hwnd)
+        }
+        #[cfg(not(windows))]
+        {
+            String::new()
+        }
+    };
+    let fg_part = format!("fg:{fg_hwnd}:{fg_title}{fg_exe}");
     let point_info = action_coords(action).and_then(|(x, y)| {
         #[cfg(windows)]
         {
@@ -610,9 +665,81 @@ fn live_target_signature(action: &DesktopActionKind, plat: &dyn Platform) -> Str
         }
     });
     match point_info {
-        Some((ph, pt)) if ph != fg_hwnd => format!("{fg_part} | at_xy:{ph}:{pt}"),
+        Some((ph, pt)) if ph != fg_hwnd => {
+            let p_exe = {
+                #[cfg(windows)]
+                {
+                    win_hwnd_exe_tag(ph)
+                }
+                #[cfg(not(windows))]
+                {
+                    String::new()
+                }
+            };
+            format!("{fg_part} | at_xy:{ph}:{pt}{p_exe}")
+        }
         _ => fg_part,
     }
+}
+
+#[cfg(windows)]
+fn win_hwnd_title(hwnd: i64) -> Option<String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+    if hwnd == 0 {
+        return None;
+    }
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetWindowTextW(HWND(hwnd as _), &mut buf) };
+    if len > 0 {
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn win_hwnd_exe_tag(hwnd: i64) -> String {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HWND};
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    if hwnd == 0 {
+        return String::new();
+    }
+    let mut pid = 0u32;
+    unsafe {
+        let _ = GetWindowThreadProcessId(HWND(hwnd as _), Some(&mut pid));
+    }
+    if pid == 0 {
+        return String::new();
+    }
+    if pid == std::process::id() {
+        return " [self_pid]".into();
+    }
+    let Ok(proc_h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return String::new();
+    };
+    let mut buf = [0u16; 260];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(proc_h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+            .is_ok()
+    };
+    unsafe {
+        let _ = CloseHandle(proc_h);
+    }
+    if ok && len > 0 {
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let base = full.rsplit(['\\', '/']).next().unwrap_or("");
+        if !base.is_empty() {
+            return format!(" [{base}]");
+        }
+    }
+    String::new()
 }
 
 fn window_at_point_from_list(
@@ -677,10 +804,12 @@ pub fn classify_hotkey_risk(action: &DesktopActionKind) -> TargetClass {
     let has_alt = modifiers.iter().any(|&m| m == 0x12 || m == 0xA4 || m == 0xA5);
     let has_shift = modifiers.iter().any(|&m| m == 0x10 || m == 0xA0 || m == 0xA1);
     if has_win
-        || (has_alt && (*vk == 0x73 || *vk == 0x09)) // Alt+F4, Alt+Tab
+        || (has_alt && (*vk == 0x73 || *vk == 0x09 || *vk == 0x44 || *vk == 0x20)) // Alt+F4, Alt+Tab, Alt+D, Alt+Space
         || (has_ctrl && *vk == 0x1B) // Ctrl+Esc (Start Menu) & Ctrl+Shift+Esc (Task Manager)
-        || (has_ctrl && (*vk == 0x56 || *vk == 0x43)) // Ctrl+V / Ctrl+C
-        || (has_shift && *vk == 0x2D) // Shift+Insert (paste clipboard)
+        || (has_ctrl && (*vk == 0x56 || *vk == 0x43 || *vk == 0x58 || *vk == 0x4C)) // Ctrl+V/C/X/L
+        || (has_shift && (*vk == 0x2D || *vk == 0x2E)) // Shift+Insert (paste), Shift+Delete (perm delete)
+        || *vk == 0x7B // F12 (DevTools)
+        || (has_ctrl && has_shift && (*vk == 0x49 || *vk == 0x4A)) // Ctrl+Shift+I/J (DevTools Console)
     {
         return TargetClass::SystemSettingsOrSecurity;
     }
@@ -845,9 +974,11 @@ fn classify_action(action: &DesktopActionKind) -> (Capability, String, String) {
         }
         DesktopActionKind::TypeText { text } => {
             let n = text.chars().count();
-            let display = if n > 120 {
-                let head: String = text.chars().take(120).collect();
-                format!("type({n} chars, truncated): {head}...")
+            // Show FULL text up to 512 chars in confirmation prompts (live confirmation refuses > 512 chars!)
+            let display = if n > 512 {
+                let head: String = text.chars().take(240).collect();
+                let tail: String = text.chars().skip(n - 240).collect();
+                format!("type({n} chars): {head}\n...[{} chars omitted]...\n{tail}", n - 480)
             } else {
                 format!("type({n} chars): {text}")
             };
@@ -1375,6 +1506,44 @@ mod tests {
             live_target_signature(&DesktopActionKind::TypeText { text: "a".into() }, &plat),
             live_target_signature(&DesktopActionKind::TypeText { text: "a".into() }, &notepad_b)
         );
+
+        // 3e. Self-approval attack while MessageBoxW is open MUST be hard-blocked!
+        exec.confirmation_in_flight.store(true, Ordering::Release);
+        let self_app = exec
+            .execute(
+                ActionRequest {
+                    action: DesktopActionKind::PressKey { vk: 0x59, modifiers: vec![] },
+                    target_label: "Yes".into(),
+                    target_class: TargetClass::BenignUserApp,
+                    dry_run: true,
+                },
+                &plat,
+            )
+            .unwrap_err();
+        assert!(self_app.contains("confirmation dialog is open"));
+        exec.confirmation_in_flight.store(false, Ordering::Release);
+
+        // 3f. Targeting Sideline's own confirmation dialog title is hard-denied!
+        let dlg_plat = MultiWinPlat {
+            fg: 77,
+            windows: vec![VisibleWindow {
+                hwnd: 77,
+                title: "Sideline — Confirm Desktop Action".into(),
+                rect: [400, 300, 420, 220],
+            }],
+        };
+        let self_dlg = exec
+            .execute(
+                ActionRequest {
+                    action: DesktopActionKind::PressKey { vk: 0x59, modifiers: vec![] },
+                    target_label: "Yes".into(),
+                    target_class: TargetClass::BenignUserApp,
+                    dry_run: true,
+                },
+                &dlg_plat,
+            )
+            .unwrap_err();
+        assert!(self_dlg.contains("SELF_TARGET_BLOCKED"));
 
         // 4. Typing "cmd" into Run dialog requires confirmation (never PolicyVerdict::Allow!)
         let run_plat = MultiWinPlat {

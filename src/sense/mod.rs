@@ -320,11 +320,17 @@ impl SenseService {
                 if focus_changed {
                     last_fg_hwnd = fg_hwnd;
                     last_fg_title = fg_title.clone();
+                    // Reset video throttle & stale DRM state cleanly on window switch!
+                    repeating_video_ticks = 0;
+                    last_dirty_bbox = None;
                 }
 
                 let capture_allowed = {
                     let mut mem = svc.mem.lock().unwrap_or_else(|e| e.into_inner());
                     mem.user_idle_ms = idle_ms;
+                    if focus_changed {
+                        mem.drm_blackout = dxgi::window_has_display_affinity(fg_hwnd);
+                    }
                     if !fg_title.is_empty() {
                         mem.record_focus(fg_hwnd, &fg_title, now_epoch_ms())
                     } else {

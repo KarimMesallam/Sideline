@@ -157,6 +157,33 @@ pub fn query_brain_streaming<F, P>(
     history: &[ChatTurn],
     user_text: &str,
     images: &[(&str, &str, &str)],
+    on_live_bubble: F,
+    on_live_pointer: P,
+) -> Result<(SpatialReply, String, bool, bool), String>
+where
+    F: FnMut(&str),
+    P: FnMut(usize, SpatialPointerSpec),
+{
+    query_brain_streaming_timeout(
+        cfg,
+        system_prompt,
+        history,
+        user_text,
+        images,
+        45,
+        on_live_bubble,
+        on_live_pointer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn query_brain_streaming_timeout<F, P>(
+    cfg: &BrainConfig,
+    system_prompt: &str,
+    history: &[ChatTurn],
+    user_text: &str,
+    images: &[(&str, &str, &str)],
+    timeout_secs: u64,
     mut on_live_bubble: F,
     mut on_live_pointer: P,
 ) -> Result<(SpatialReply, String, bool, bool), String>
@@ -260,7 +287,7 @@ where
     }
 
     let mut req = ureq::post(&url)
-        .timeout(Duration::from_secs(45))
+        .timeout(Duration::from_secs(timeout_secs.clamp(5, 60)))
         .set("Content-Type", "application/json")
         .set("Accept", "text/event-stream, application/json");
     if !cfg.api_key.trim().is_empty() {

@@ -22,8 +22,8 @@ use crate::state::{
 };
 use crate::telemetry::{DebugTurnImage, DebugTurnRecord, TelemetryStore, TurnOutcome, TurnTrace};
 use llm::{
-    discover_local_providers, query_brain_streaming, refine_pointer_with_grounder, BrainConfig,
-    ChatTurn, SpatialReply,
+    discover_local_providers, query_brain_streaming, query_brain_streaming_timeout,
+    refine_pointer_with_grounder, BrainConfig, ChatTurn, SpatialReply,
 };
 use modes::{ModeProfile, ModeRegistry};
 use serde::Deserialize;
@@ -90,6 +90,7 @@ pub struct BrainInner {
 pub struct BrainService {
     pub inner: Mutex<BrainInner>,
     pub executor: Arc<crate::executor::InputExecutor>,
+    wipe_epoch: std::sync::atomic::AtomicU64,
     overlay: Arc<Mutex<OverlayState>>,
     plat: Arc<dyn Platform>,
     sense: Arc<SenseService>,
@@ -146,6 +147,7 @@ impl BrainService {
                 telemetry: TelemetryStore::new(),
             }),
             executor: crate::executor::InputExecutor::new(),
+            wipe_epoch: std::sync::atomic::AtomicU64::new(0),
             overlay,
             plat,
             sense,
@@ -408,6 +410,8 @@ impl BrainService {
     /// Immediately pauses sensing, disables mic/loopback, interrupts TTS, wipes 100% of
     /// RAM keyframes/sessions/transcripts/history, and clears all overlay annotations.
     pub fn panic_pause_and_wipe(&self) -> Value {
+        // Bump wipe_epoch so any in-flight /ask turn abandons its stale screenshot/attachments instead of re-inserting!
+        self.wipe_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         // 1. Pause sensing + wipe all RAM episodic memory + RAM attachments + abort desktop executor & wipe DPAPI checkpoints
         let checkpoints_wiped = self.executor.panic_abort_and_wipe();
         let attachments_wiped = self
@@ -532,6 +536,7 @@ impl BrainService {
         }
 
         let t_start = Instant::now();
+        let start_wipe_epoch = self.wipe_epoch.load(std::sync::atomic::Ordering::Acquire);
         let hosted_cloud_opt_in = self
             .overlay
             .lock()
@@ -1173,12 +1178,13 @@ impl BrainService {
                                 fb_cfg.model, fb_cfg.base_url
                             ),
                         );
-                        if let Ok(ok) = query_brain_streaming(
+                        if let Ok(ok) = query_brain_streaming_timeout(
                             &fb_cfg,
                             &system_prompt,
                             &history,
                             &final_payload,
                             &llm_images,
+                            12,
                             |_| {},
                             |_, _| {},
                         ) {
@@ -1622,6 +1628,11 @@ impl BrainService {
             req.retention.as_deref(),
             req.ttl_ms,
         );
+
+        // If Panic Pause & Wipe fired while this turn was in-flight, drop stale media/reply silently!
+        if self.wipe_epoch.load(std::sync::atomic::Ordering::Acquire) != start_wipe_epoch {
+            return Err("Turn cancelled by Panic Pause & Wipe.".into());
+        }
 
         // Render finalized spatial bubbles + pointers directly in-process (< 1 ms!)
         let t_ren = Instant::now();
