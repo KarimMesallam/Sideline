@@ -64,6 +64,38 @@ pub fn open_loopback_stream(_tx: Sender<Vec<i16>>, _stream_failed: Arc<AtomicBoo
     Err("system loopback capture is currently implemented on Windows WASAPI".into())
 }
 
+/// Checks whether the Windows default console microphone is currently muted at the OS/hardware
+/// endpoint level (`IAudioEndpointVolume::GetMute`, `< 0.2 ms`, zero subprocesses).
+#[cfg(windows)]
+pub fn is_default_mic_muted() -> Option<bool> {
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use windows::Win32::Media::Audio::{
+        eCapture, eConsole, IMMDeviceEnumerator, MMDeviceEnumerator,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
+    unsafe {
+        let hr_init = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let res = (|| -> Option<bool> {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+            let dev = enumerator.GetDefaultAudioEndpoint(eCapture, eConsole).ok()?;
+            let vol: IAudioEndpointVolume = dev.Activate(CLSCTX_ALL, None).ok()?;
+            Some(vol.GetMute().ok()?.as_bool())
+        })();
+        if hr_init.is_ok() {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_default_mic_muted() -> Option<bool> {
+    None
+}
+
 fn build_input_stream(
     device: &cpal::Device,
     supported: &cpal::SupportedStreamConfig,

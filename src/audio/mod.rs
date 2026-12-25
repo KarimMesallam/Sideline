@@ -91,6 +91,7 @@ pub struct AudioConfigPatch {
 pub struct AudioStatus {
     pub enabled: bool,
     pub mic_active: bool,
+    pub mic_muted: bool,
     pub loopback_enabled: bool,
     pub loopback_active: bool,
     pub continuous_listen: bool,
@@ -115,6 +116,7 @@ pub struct AudioStatus {
 pub struct AudioState {
     pub enabled: bool,
     pub mic_active: bool,
+    pub mic_muted: bool,
     pub loopback_enabled: bool,
     pub loopback_active: bool,
     pub continuous_listen: bool,
@@ -142,6 +144,7 @@ impl Default for AudioState {
         Self {
             enabled: false, // Opt-in toggle (starts cleanly without surprising mic icon in unit/CI tests)
             mic_active: false,
+            mic_muted: false,
             loopback_enabled: false,
             loopback_active: false,
             continuous_listen: false,
@@ -300,6 +303,7 @@ impl AudioService {
         AudioStatus {
             enabled: st.enabled,
             mic_active: st.mic_active,
+            mic_muted: st.mic_muted,
             loopback_enabled: st.loopback_enabled,
             loopback_active: st.loopback_active,
             continuous_listen: st.continuous_listen,
@@ -633,6 +637,9 @@ impl AudioService {
             let mut mic_rx: Option<std::sync::mpsc::Receiver<Vec<i16>>> = None;
             let mut mic_failed = Arc::new(AtomicBool::new(false));
             let mut mic_last_pcm = Instant::now();
+            let mut mic_last_nonzero = Instant::now();
+            let mut last_mute_poll = Instant::now() - Duration::from_secs(5);
+            let mut was_muted = false;
             let mut lb_stream: Option<cpal::Stream> = None;
             let mut lb_rx: Option<std::sync::mpsc::Receiver<Vec<i16>>> = None;
             let mut lb_failed = Arc::new(AtomicBool::new(false));
@@ -664,18 +671,42 @@ impl AudioService {
                 };
                 mic_vad.set_turn_silence_ms(turn_ms);
 
-                // Auto-recover WASAPI mic stream if cpal reported an error or callbacks stalled > 4s
+                // Poll Windows hardware/OS mute state every ~1.2s so Sideline warns immediately if
+                // muted AND immediately reopens a stuck silent WASAPI handle the instant you unmute!
+                let mut unmuted_edge = false;
+                if enabled && last_mute_poll.elapsed() >= Duration::from_millis(1200) {
+                    last_mute_poll = Instant::now();
+                    let cur_muted = capture::is_default_mic_muted().unwrap_or(false);
+                    if was_muted && !cur_muted {
+                        unmuted_edge = true;
+                    }
+                    was_muted = cur_muted;
+                    lock_unpoisoned(&svc.inner).mic_muted = cur_muted;
+                }
+
+                // Auto-recover WASAPI mic stream if:
+                //  (a) cpal reported an error or callbacks stalled > 4s,
+                //  (b) user just unmuted the Windows/hardware mic (prevents stuck AUDCLNT_BUFFERFLAGS_SILENT), or
+                //  (c) unmuted mic delivered > 6s of exact digital zeros (0 thermal noise = stuck USB WASAPI handle).
+                let stuck_zero_handle = !was_muted && mic_last_nonzero.elapsed() > Duration::from_secs(6);
                 if enabled
                     && mic_stream.is_some()
                     && (mic_failed.load(Ordering::Acquire)
-                        || mic_last_pcm.elapsed() > Duration::from_secs(4))
+                        || mic_last_pcm.elapsed() > Duration::from_secs(4)
+                        || unmuted_edge
+                        || stuck_zero_handle)
                 {
                     mic_stream = None;
                     mic_rx = None;
                     mic_vad.reset();
+                    if let Some(ref mut sv) = silero_vad {
+                        sv.reset();
+                    }
                     let mut st = lock_unpoisoned(&svc.inner);
                     st.mic_active = false;
-                    st.last_error = Some("Mic stream interrupted — reconnecting...".into());
+                    if !unmuted_edge && !stuck_zero_handle {
+                        st.last_error = Some("Mic stream interrupted — reconnecting...".into());
+                    }
                 }
 
                 // Manage Mic stream lifecycle dynamically
@@ -688,7 +719,11 @@ impl AudioService {
                             mic_rx = Some(rx);
                             mic_failed = flag;
                             mic_last_pcm = Instant::now();
+                            mic_last_nonzero = Instant::now();
                             mic_vad.reset();
+                            if let Some(ref mut sv) = silero_vad {
+                                sv.reset();
+                            }
                             let mut st = lock_unpoisoned(&svc.inner);
                             st.mic_active = true;
                             st.last_error = None;
@@ -765,6 +800,9 @@ impl AudioService {
                 if let Some(ref rx) = mic_rx {
                     while let Ok(raw_pcm) = rx.try_recv() {
                         mic_last_pcm = Instant::now();
+                        if raw_pcm.iter().any(|&s| s != 0) {
+                            mic_last_nonzero = Instant::now();
+                        }
                         let pcm = aec.process_capture(&raw_pcm);
                         if pcm.is_empty() {
                             continue;

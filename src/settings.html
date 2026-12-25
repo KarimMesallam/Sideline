@@ -666,7 +666,9 @@ async function loadAudio() {
   $("stt_url").value = a.stt_url || "";
   $("tts_mode").value = a.tts_mode || "visual_only";
   const dsp = [a.aec3_active && "AEC3", a.silero_vad_active && "Silero VAD", a.smart_turn_active && "Smart Turn v3.2"].filter(Boolean).join(" + ");
-  $("audio_status").textContent = (a.mic_active ? "Mic active" : "Mic idle") + (a.loopback_active ? " · Loopback active" : "") + (dsp ? " · " + dsp : "") + (a.last_error ? " · " + a.last_error : "");
+  const muteWarn = a.mic_muted ? " · ⚠ Windows mic is muted!" : "";
+  $("audio_status").textContent = (a.mic_active ? "Mic active" : "Mic idle") + muteWarn + (a.loopback_active ? " · Loopback active" : "") + (dsp ? " · " + dsp : "") + (a.last_error ? " · " + a.last_error : "");
+  $("audio_status").style.color = a.mic_muted ? "var(--danger)" : "";
 }
 
 async function saveAudio() {
