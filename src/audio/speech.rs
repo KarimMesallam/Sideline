@@ -101,8 +101,14 @@ impl Default for TtsConfig {
     }
 }
 
-/// Speaks text according to `TtsConfig`, polling `cancel` so barge-in stops audio immediately.
-pub fn speak_text(cfg: &TtsConfig, text: &str, cancel: &Arc<AtomicBool>) -> Result<(), String> {
+/// Speaks text according to `TtsConfig`, polling `cancel` so barge-in stops audio in `~10–20 ms`.
+/// Optional `aec_render_tx` receives 16 kHz mono playback PCM frames for `sonora-aec3` echo cancellation.
+pub fn speak_text(
+    cfg: &TtsConfig,
+    text: &str,
+    cancel: &Arc<AtomicBool>,
+    aec_render_tx: Option<&std::sync::mpsc::Sender<Vec<i16>>>,
+) -> Result<(), String> {
     let clean = text.trim();
     if clean.is_empty() || cfg.mode == "visual_only" || cancel.load(Ordering::Relaxed) {
         return Ok(());
@@ -129,19 +135,27 @@ pub fn speak_text(cfg: &TtsConfig, text: &str, cancel: &Arc<AtomicBool>) -> Resu
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
-        return play_wav_cancellable(&wav_bytes, cancel);
+        return play_wav_cancellable(&wav_bytes, cancel, aec_render_tx);
     }
 
-    // Native Windows SAPI / PowerShell-free cancellable fallback
+    // 0-MB native in-process WinRT SpeechSynthesizer (EN + Arabic OneCore voices, ~10-20ms barge-in flush!)
     #[cfg(windows)]
     if cfg.mode == "native" {
-        return speak_windows_native(clean, cancel);
+        let wav = synthesize_winrt_wav(clean, &cfg.voice)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        return play_wav_cancellable(&wav, cancel, aec_render_tx);
     }
 
     Ok(())
 }
 
-fn play_wav_cancellable(wav: &[u8], cancel: &Arc<AtomicBool>) -> Result<(), String> {
+fn play_wav_cancellable(
+    wav: &[u8],
+    cancel: &Arc<AtomicBool>,
+    aec_render_tx: Option<&std::sync::mpsc::Sender<Vec<i16>>>,
+) -> Result<(), String> {
     if wav.len() < 44 || &wav[0..4] != b"RIFF" {
         return Err("invalid WAV audio".into());
     }
@@ -183,6 +197,8 @@ fn play_wav_cancellable(wav: &[u8], cancel: &Arc<AtomicBool>) -> Result<(), Stri
     let idx_c = Arc::clone(&idx);
     let done_c = Arc::clone(&done);
     let cancel_c = Arc::clone(cancel);
+    let aec_tx = aec_render_tx.cloned();
+    let ch_usize = channels as usize;
     let stream = device
         .build_output_stream(
             &cfg,
@@ -203,6 +219,10 @@ fn play_wav_cancellable(wav: &[u8], cancel: &Arc<AtomicBool>) -> Result<(), Stri
                     }
                 }
                 idx_c.store(cur, Ordering::Relaxed);
+                if let Some(ref tx) = aec_tx {
+                    let ref_16k = crate::audio::capture::resample_to_16k_mono(out, ch_usize, sample_rate);
+                    let _ = tx.send(ref_16k);
+                }
             },
             |_| {},
             None,
@@ -210,32 +230,81 @@ fn play_wav_cancellable(wav: &[u8], cancel: &Arc<AtomicBool>) -> Result<(), Stri
         .map_err(|e| format!("output stream: {e}"))?;
     stream.play().map_err(|e| format!("play: {e}"))?;
     while !done.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(10));
     }
     drop(stream);
     Ok(())
 }
 
+/// Synthesizes text directly to an in-memory RIFF WAV using 0-MB native WinRT
+/// `Windows.Media.SpeechSynthesis` OneCore voices — auto-selecting installed `ar-*`
+/// (e.g. Microsoft Hoda `ar-EG`) when Arabic script is detected, and `en-US` otherwise.
 #[cfg(windows)]
-fn speak_windows_native(text: &str, cancel: &Arc<AtomicBool>) -> Result<(), String> {
-    let safe = text.replace('\'', "''").replace('\n', " ");
-    let script = format!(
-        "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate = 1; $s.Speak('{safe}')"
-    );
-    let mut child = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
-        .spawn()
-        .map_err(|e| format!("native tts spawn: {e}"))?;
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(());
-        }
-        match child.try_wait() {
-            Ok(Some(_)) => return Ok(()),
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-            Err(_) => return Ok(()),
+pub fn synthesize_winrt_wav(text: &str, preferred_voice: &str) -> Result<Vec<u8>, String> {
+    use windows::core::HSTRING;
+    use windows::Media::SpeechSynthesis::SpeechSynthesizer;
+    use windows::Storage::Streams::DataReader;
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    struct ComGuard;
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CoUninitialize();
+            }
         }
     }
+    let _guard = ComGuard;
+
+    let synth = SpeechSynthesizer::new().map_err(|e| format!("WinRT SpeechSynthesizer::new: {e}"))?;
+    let has_arabic = text.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c));
+    if let Ok(voices) = SpeechSynthesizer::AllVoices() {
+        let pref_low = preferred_voice.trim().to_ascii_lowercase();
+        let mut chosen = None;
+        for i in 0..voices.Size().unwrap_or(0) {
+            let Ok(v) = voices.GetAt(i) else { continue };
+            let lang = v.Language().map(|s| s.to_string().to_ascii_lowercase()).unwrap_or_default();
+            let name = v.DisplayName().map(|s| s.to_string().to_ascii_lowercase()).unwrap_or_default();
+            if has_arabic {
+                if lang.starts_with("ar") {
+                    chosen = Some(v);
+                    break;
+                }
+            } else if !pref_low.is_empty() && (name.contains(&pref_low) || lang == pref_low) {
+                chosen = Some(v);
+                break;
+            } else if chosen.is_none() && lang.starts_with("en") {
+                chosen = Some(v);
+            }
+        }
+        if let Some(v) = chosen {
+            let _ = synth.SetVoice(&v);
+        }
+    }
+
+    let op = synth
+        .SynthesizeTextToStreamAsync(&HSTRING::from(text))
+        .map_err(|e| format!("WinRT SynthesizeTextToStreamAsync: {e}"))?;
+    let stream = op.get().map_err(|e| format!("WinRT synth await: {e}"))?;
+    let size = stream.Size().map_err(|e| format!("WinRT stream size: {e}"))? as u32;
+    if size == 0 {
+        return Err("WinRT synthesizer returned empty stream".into());
+    }
+    let input = stream
+        .GetInputStreamAt(0)
+        .map_err(|e| format!("WinRT GetInputStreamAt: {e}"))?;
+    let reader = DataReader::CreateDataReader(&input).map_err(|e| format!("WinRT DataReader: {e}"))?;
+    let loaded = reader
+        .LoadAsync(size)
+        .map_err(|e| format!("WinRT LoadAsync: {e}"))?
+        .get()
+        .map_err(|e| format!("WinRT LoadAsync await: {e}"))?;
+    let mut wav = vec![0u8; loaded as usize];
+    reader
+        .ReadBytes(&mut wav)
+        .map_err(|e| format!("WinRT ReadBytes: {e}"))?;
+    Ok(wav)
 }

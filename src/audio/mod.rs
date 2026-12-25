@@ -9,7 +9,9 @@
 
 #![allow(dead_code)]
 
+pub mod aec;
 pub mod capture;
+pub mod onnx_turn;
 pub mod speech;
 pub mod vad;
 
@@ -104,6 +106,9 @@ pub struct AudioStatus {
     pub turn_silence_ms: u32,
     pub follow_up_window_ms: u64,
     pub transcript_count: usize,
+    pub aec3_active: bool,
+    pub silero_vad_active: bool,
+    pub smart_turn_active: bool,
     pub last_error: Option<String>,
 }
 
@@ -125,6 +130,9 @@ pub struct AudioState {
     pub tts: TtsConfig,
     pub turn_silence_ms: u32,
     pub transcripts: TranscriptLog,
+    pub aec3_active: bool,
+    pub silero_vad_active: bool,
+    pub smart_turn_active: bool,
     pub last_error: Option<String>,
 }
 
@@ -148,6 +156,9 @@ impl Default for AudioState {
             tts: TtsConfig::default(),
             turn_silence_ms: 1150,
             transcripts: TranscriptLog::new(1800),
+            aec3_active: false,
+            silero_vad_active: false,
+            smart_turn_active: false,
             last_error: None,
         }
     }
@@ -160,6 +171,7 @@ pub struct AudioService {
     pub stop: AtomicBool,
     on_query: Mutex<Option<UtteranceCallback>>,
     on_pill: Mutex<Option<PillLevelCallback>>,
+    aec_render_tx: Mutex<Option<std::sync::mpsc::Sender<Vec<i16>>>>,
 }
 
 impl AudioService {
@@ -171,6 +183,7 @@ impl AudioService {
             stop: AtomicBool::new(false),
             on_query: Mutex::new(None),
             on_pill: Mutex::new(None),
+            aec_render_tx: Mutex::new(None),
         })
     }
 
@@ -295,6 +308,9 @@ impl AudioService {
             turn_silence_ms: st.turn_silence_ms,
             follow_up_window_ms: st.follow_up_window_ms,
             transcript_count: st.transcripts.entries.len(),
+            aec3_active: st.aec3_active,
+            silero_vad_active: st.silero_vad_active,
+            smart_turn_active: st.smart_turn_active,
             last_error: st.last_error.clone(),
         }
     }
@@ -402,9 +418,10 @@ impl AudioService {
             return;
         }
         self.transition_state(VoiceState::Speaking, "Speaking...", 0.72, None);
+        let aec_tx = lock_unpoisoned(&self.aec_render_tx).clone();
         std::thread::spawn(move || {
             svc.speaking.store(true, Ordering::Relaxed);
-            let res = speak_text(&cfg, &text, &svc.cancel_tts);
+            let res = speak_text(&cfg, &text, &svc.cancel_tts, aec_tx.as_ref());
             svc.speaking.store(false, Ordering::Relaxed);
             if svc.cancel_tts.load(Ordering::Acquire) {
                 svc.transition_state(
@@ -598,6 +615,21 @@ impl AudioService {
             let mut lb_rx: Option<std::sync::mpsc::Receiver<Vec<i16>>> = None;
             let mut lb_failed = Arc::new(AtomicBool::new(false));
 
+            // Phase 2C Slice 3 embedded audio pipeline:
+            //   - Pure-Rust WebRTC AEC3 (`sonora-aec3`, BSD-3-Clause)
+            //   - Optional shared-DLL ONNX Silero VAD v6 (MIT) + Pipecat Smart Turn v3.2 (BSD-2-Clause)
+            let mut aec = aec::Aec3Processor::new();
+            let (aec_tx, aec_rx) = std::sync::mpsc::channel::<Vec<i16>>();
+            *lock_unpoisoned(&svc.aec_render_tx) = Some(aec_tx);
+            let mut silero_vad = onnx_turn::SileroVadOnnx::load_default();
+            let mut smart_turn = onnx_turn::SmartTurnOnnx::load_default();
+            {
+                let mut st = lock_unpoisoned(&svc.inner);
+                st.aec3_active = true;
+                st.silero_vad_active = silero_vad.is_some();
+                st.smart_turn_active = smart_turn.is_some();
+            }
+
             let mut mic_vad = VadTracker::new(1150);
             let mut lb_vad = VadTracker::new(1150);
 
@@ -689,11 +721,37 @@ impl AudioService {
                     continue;
                 }
 
-                // Drain mic chunks
-                if let Some(ref rx) = mic_rx {
+                // Drain TTS / far-end render samples first (causal render-before-capture for AEC3!)
+                while let Ok(render_pcm) = aec_rx.try_recv() {
+                    aec.feed_render(&render_pcm);
+                }
+
+                // Drain loopback chunks (also feeds AEC3 render reference so open speakers never self-wake!)
+                if let Some(ref rx) = lb_rx {
                     while let Ok(pcm) = rx.try_recv() {
+                        aec.feed_render(&pcm);
+                        for ev in lb_vad.push_samples(&pcm) {
+                            if let VadEvent::UtteranceReady(utt) = ev {
+                                let wav = encode_wav_16k_mono(&utt);
+                                let _ = lb_stt_tx.try_send((stt_cfg.clone(), wav));
+                            }
+                        }
+                    }
+                }
+
+                // Drain mic chunks through pure-Rust WebRTC AEC3 -> Silero VAD + Smart Turn v3.2!
+                if let Some(ref rx) = mic_rx {
+                    while let Ok(raw_pcm) = rx.try_recv() {
                         mic_last_pcm = Instant::now();
-                        for ev in mic_vad.push_samples(&pcm) {
+                        let pcm = aec.process_capture(&raw_pcm);
+                        if pcm.is_empty() {
+                            continue;
+                        }
+                        for ev in mic_vad.push_samples_smart(
+                            &pcm,
+                            |win| silero_vad.as_mut().and_then(|v| v.predict_chunk_512(win)),
+                            |utt| smart_turn.as_mut().and_then(|st| st.predict_complete(utt)),
+                        ) {
                             match ev {
                                 VadEvent::SpeechStart => {
                                     if svc.speaking.load(Ordering::Relaxed) {
@@ -729,18 +787,6 @@ impl AudioService {
                             }
                         }
                         lock_unpoisoned(&svc.inner).mic_level = mic_vad.last_level;
-                    }
-                }
-
-                // Drain loopback chunks (Meeting Copilot / Learning video speaker audio)
-                if let Some(ref rx) = lb_rx {
-                    while let Ok(pcm) = rx.try_recv() {
-                        for ev in lb_vad.push_samples(&pcm) {
-                            if let VadEvent::UtteranceReady(utt) = ev {
-                                let wav = encode_wav_16k_mono(&utt);
-                                let _ = lb_stt_tx.try_send((stt_cfg.clone(), wav));
-                            }
-                        }
                     }
                 }
 

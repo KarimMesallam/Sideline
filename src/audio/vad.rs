@@ -12,6 +12,10 @@ pub const SAMPLE_RATE: u32 = 16_000;
 const FRAME_SAMPLES: usize = 320; // 20 ms at 16 kHz
 const PRE_ROLL_FRAMES: usize = 16; // 320 ms pre-roll so wake word onset is never clipped
 const MAX_UTTERANCE_SAMPLES: usize = SAMPLE_RATE as usize * 25; // 25s safety cap
+const SMART_TURN_MIN_PAUSE_FRAMES: usize = 22; // 440 ms pause before first Smart Turn check
+const SMART_TURN_RECHECK_FRAMES: usize = 18; // re-check every 360 ms while holding open
+const SMART_TURN_MAX_HOLD_FRAMES: usize = 120; // 2400 ms hard patience ceiling when incomplete
+pub const DEFAULT_SMART_TURN_THRESHOLD: f32 = 0.70; // empirically calibrated: EN/AR mid-cuts 0.01-0.64 vs complete 0.94-0.99
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -26,7 +30,7 @@ pub enum VadEvent {
     UtteranceReady(Vec<i16>),
 }
 
-/// Adaptive RMS + noise-floor VAD with pre-roll buffer & configurable turn-end patience.
+/// Adaptive RMS / Neural Silero VAD + Pipecat Smart Turn v3.2 prosodic turn-end tracker.
 pub struct VadTracker {
     noise_rms: f32,
     in_speech: bool,
@@ -34,6 +38,11 @@ pub struct VadTracker {
     silence_frames: usize,
     onset_frames: usize,
     end_silence_frames: usize,
+    smart_turn_threshold: f32,
+    smart_turn_last_check: usize,
+    smart_turn_holding: bool,
+    neural_acc: Vec<i16>,
+    last_neural_prob: Option<f32>,
     pre_roll: VecDeque<Vec<i16>>,
     utterance: Vec<i16>,
     pub last_level: f32,
@@ -49,6 +58,11 @@ impl VadTracker {
             silence_frames: 0,
             onset_frames: 4, // 80 ms sustained speech so first syllable ("Side-") is never clipped
             end_silence_frames: end_frames,
+            smart_turn_threshold: DEFAULT_SMART_TURN_THRESHOLD,
+            smart_turn_last_check: 0,
+            smart_turn_holding: false,
+            neural_acc: Vec::with_capacity(1024),
+            last_neural_prob: None,
             pre_roll: VecDeque::with_capacity(PRE_ROLL_FRAMES + 1),
             utterance: Vec::new(),
             last_level: 0.0,
@@ -60,6 +74,10 @@ impl VadTracker {
         self.in_speech = false;
         self.speech_frames = 0;
         self.silence_frames = 0;
+        self.smart_turn_last_check = 0;
+        self.smart_turn_holding = false;
+        self.neural_acc.clear();
+        self.last_neural_prob = None;
         self.pre_roll.clear();
         self.utterance.clear();
         self.last_level = 0.0;
@@ -69,10 +87,30 @@ impl VadTracker {
         self.end_silence_frames = (ms.clamp(300, 2500) / 20) as usize;
     }
 
-    /// Feed 16 kHz mono PCM16 samples; emits SpeechStart (for barge-in) and UtteranceReady.
-    /// Uses dual-threshold hysteresis (higher onset threshold to reject background noise,
-    /// lower hold threshold so trailing soft syllables are never chopped mid-sentence).
+    pub fn set_smart_turn_threshold(&mut self, threshold: f32) {
+        self.smart_turn_threshold = threshold.clamp(0.25, 0.90);
+    }
+
+    /// Feed 16 kHz mono PCM16 samples using pure-Rust RMS hysteresis VAD.
     pub fn push_samples(&mut self, samples: &[i16]) -> Vec<VadEvent> {
+        self.push_samples_smart(samples, |_| None, |_| None)
+    }
+
+    /// Feed 16 kHz mono PCM16 samples with optional embedded neural Silero VAD (`512`-sample
+    /// chunks) and Pipecat Smart Turn v3.2 prosodic end-of-turn detection (`p_complete` in `0..1`).
+    /// - When `neural_vad` returns `Some(p)`, uses neural probability (`>=0.50` onset / `>=0.35` hold).
+    /// - When `smart_turn` returns `Some(p)` after a 440 ms pause: commits IMMEDIATELY if
+    ///   `p >= threshold`, or holds the turn open up to 2400 ms if the speaker paused mid-thought!
+    pub fn push_samples_smart<V, T>(
+        &mut self,
+        samples: &[i16],
+        mut neural_vad: V,
+        mut smart_turn: T,
+    ) -> Vec<VadEvent>
+    where
+        V: FnMut(&[i16]) -> Option<f32>,
+        T: FnMut(&[i16]) -> Option<f32>,
+    {
         let mut events = Vec::new();
         for chunk in samples.chunks(FRAME_SAMPLES) {
             if chunk.is_empty() {
@@ -83,12 +121,28 @@ impl VadTracker {
             let norm = ((rms - 60.0) / 3600.0).clamp(0.0, 1.0);
             self.last_level = self.last_level * 0.55 + norm * 0.45;
 
-            let onset_thresh = (self.noise_rms * 2.4).clamp(180.0, 1400.0);
-            let hold_thresh = (onset_thresh * 0.50).max(100.0);
-            let is_voice = if self.in_speech {
-                rms >= hold_thresh
+            // Feed 512-sample chunks to optional Silero VAD ONNX whenever available
+            self.neural_acc.extend_from_slice(chunk);
+            while self.neural_acc.len() >= 512 {
+                let win = &self.neural_acc[..512];
+                if let Some(prob) = neural_vad(win) {
+                    self.last_neural_prob = Some(prob);
+                } else {
+                    self.last_neural_prob = None;
+                }
+                self.neural_acc.drain(0..512);
+            }
+
+            let is_voice = if let Some(p) = self.last_neural_prob {
+                if self.in_speech { p >= 0.35 } else { p >= 0.50 }
             } else {
-                rms >= onset_thresh
+                let onset_thresh = (self.noise_rms * 2.4).clamp(180.0, 1400.0);
+                let hold_thresh = (onset_thresh * 0.50).max(100.0);
+                if self.in_speech {
+                    rms >= hold_thresh
+                } else {
+                    rms >= onset_thresh
+                }
             };
 
             if !self.in_speech {
@@ -108,6 +162,8 @@ impl VadTracker {
                 if self.speech_frames >= self.onset_frames {
                     self.in_speech = true;
                     self.silence_frames = 0;
+                    self.smart_turn_last_check = 0;
+                    self.smart_turn_holding = false;
                     self.utterance.clear();
                     for f in self.pre_roll.drain(..) {
                         self.utterance.extend_from_slice(&f);
@@ -118,17 +174,47 @@ impl VadTracker {
                 self.utterance.extend_from_slice(chunk);
                 if is_voice {
                     self.silence_frames = 0;
+                    self.smart_turn_last_check = 0;
+                    self.smart_turn_holding = false;
                 } else {
                     self.silence_frames += 1;
                 }
 
-                if self.silence_frames >= self.end_silence_frames
+                // Prosodic Smart Turn v3.2 check on pauses >= 440 ms (if utterance >= 400 ms)
+                let mut smart_commit = false;
+                if self.silence_frames >= SMART_TURN_MIN_PAUSE_FRAMES
+                    && self.utterance.len() >= (SAMPLE_RATE as usize * 2 / 5)
+                    && (self.smart_turn_last_check == 0
+                        || self.silence_frames.saturating_sub(self.smart_turn_last_check)
+                            >= SMART_TURN_RECHECK_FRAMES)
+                {
+                    self.smart_turn_last_check = self.silence_frames;
+                    if let Some(p_complete) = smart_turn(&self.utterance) {
+                        if p_complete >= self.smart_turn_threshold {
+                            smart_commit = true;
+                        } else {
+                            // Mid-thought hesitation detected -> hold turn open past fixed silence timer!
+                            self.smart_turn_holding = true;
+                        }
+                    }
+                }
+
+                let max_silence = if self.smart_turn_holding {
+                    SMART_TURN_MAX_HOLD_FRAMES.max(self.end_silence_frames)
+                } else {
+                    self.end_silence_frames
+                };
+
+                if smart_commit
+                    || self.silence_frames >= max_silence
                     || self.utterance.len() >= MAX_UTTERANCE_SAMPLES
                 {
                     let pcm = std::mem::take(&mut self.utterance);
                     self.in_speech = false;
                     self.speech_frames = 0;
                     self.silence_frames = 0;
+                    self.smart_turn_last_check = 0;
+                    self.smart_turn_holding = false;
                     if pcm.len() >= (SAMPLE_RATE as usize / 4) {
                         events.push(VadEvent::UtteranceReady(pcm));
                     }
@@ -209,6 +295,10 @@ pub fn match_wake_word(transcript: &str, custom_wake: &str) -> Option<String> {
         "side, line",
         "site line",
         "sidelines",
+        "يا سايدلاين",
+        "يا سايد لاين",
+        "سايدلاين",
+        "سايد لاين",
     ] {
         aliases.push(base.to_string());
     }
@@ -226,7 +316,9 @@ pub fn match_wake_word(transcript: &str, custom_wake: &str) -> Option<String> {
             }
             let after_idx = pos + alias.len();
             let rest = trimmed[after_idx..]
-                .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | ':' | ';' | '!' | '?' | '-'))
+                .trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | '،' | '.' | ':' | ';' | '!' | '?' | '؟' | '-')
+                })
                 .trim()
                 .to_string();
             return Some(rest);
@@ -376,6 +468,43 @@ mod tests {
             match_wake_word("Hey Atlas summarize this", "atlas"),
             Some("summarize this".into())
         );
+        assert_eq!(
+            match_wake_word("يا سايدلاين، شاور على الزرار", "sideline"),
+            Some("شاور على الزرار".into())
+        );
+    }
+
+    #[test]
+    fn smart_turn_commits_fast_when_complete_and_holds_mid_thought_pauses() {
+        // 1. Complete turn (p_complete = 0.88 >= 0.62) commits at ~440 ms instead of waiting 1150 ms
+        let mut vad = VadTracker::new(1150);
+        let speech = vec![2400i16; 9600]; // 600 ms speech
+        let short_pause = vec![20i16; 8000]; // 500 ms pause (< 1150 ms fixed timer!)
+        let _ = vad.push_samples_smart(&speech, |_| None, |_| Some(0.88));
+        let evs = vad.push_samples_smart(&short_pause, |_| None, |_| Some(0.88));
+        assert!(
+            evs.iter().any(|e| matches!(e, VadEvent::UtteranceReady(_))),
+            "Smart Turn p=0.88 must commit quickly after 440 ms pause"
+        );
+
+        // 2. Incomplete mid-thought pause (p_complete = 0.18 < 0.62) holds open past 1150 ms
+        //    so a 1300 ms thinking pause stitches both halves into ONE utterance!
+        let mut vad2 = VadTracker::new(1150);
+        let mid_pause = vec![20i16; 20_800]; // 1300 ms thinking pause (> 1150 ms!)
+        let _ = vad2.push_samples_smart(&speech, |_| None, |_| Some(0.18));
+        let ev_mid = vad2.push_samples_smart(&mid_pause, |_| None, |_| Some(0.18));
+        assert!(
+            !ev_mid.iter().any(|e| matches!(e, VadEvent::UtteranceReady(_))),
+            "Smart Turn p=0.18 must hold mid-thought 1300 ms pause open without splitting!"
+        );
+        let _ = vad2.push_samples_smart(&speech, |_| None, |_| Some(0.91));
+        let ev_done = vad2.push_samples_smart(&short_pause, |_| None, |_| Some(0.91));
+        let utt = ev_done.into_iter().find_map(|e| match e {
+            VadEvent::UtteranceReady(pcm) => Some(pcm),
+            _ => None,
+        });
+        let pcm = utt.expect("expected single stitched utterance after speaker resumes and finishes");
+        assert!(pcm.len() > 35_000, "stitched utterance should preserve both halves, got {}", pcm.len());
     }
 
     #[test]

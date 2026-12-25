@@ -63,6 +63,16 @@ fn main() {
         "health" => print_json(LoopbackClient::new(port).request("GET", "/health", None)),
         "shutdown" => print_json(LoopbackClient::new(port).request("POST", "/shutdown", Some(&json!({})))),
         "settings" => cmd_open_settings(port),
+        #[cfg(windows)]
+        "synth-wav" => (|| -> Result<(), String> {
+            if tail.len() < 2 {
+                return Err("usage: sideline synth-wav <out.wav> <text>".into());
+            }
+            let wav = crate::audio::speech::synthesize_winrt_wav(&tail[1], "")?;
+            std::fs::write(&tail[0], &wav).map_err(|e| format!("write {}: {e}", tail[0]))?;
+            println!("wrote {} bytes to {}", wav.len(), tail[0]);
+            Ok(())
+        })(),
         "help" | "--help" | "-h" => {
             print_help();
             Ok(())
