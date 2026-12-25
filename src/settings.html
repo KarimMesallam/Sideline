@@ -182,6 +182,10 @@
         <button onclick="fetch('/brain/reset',{method:'POST'}).then(()=>$('brain_status').textContent='Conversation reset.')">Reset Chat</button>
       </div>
       <div class="status" id="brain_status"></div>
+      <div style="margin-top:8px;padding:8px 10px;border-radius:8px;background:rgba(15,23,42,.55);border:1px solid var(--border);font-size:12px;color:var(--muted);display:flex;justify-content:space-between;align-items:center;gap:8px">
+        <span id="telemetry_line">Telemetry: no turns yet (outcomes &amp; p50/p95 tracked separately)</span>
+        <button style="padding:4px 8px;font-size:11px" onclick="resetTelemetry()">Reset</button>
+      </div>
       <hr style="border:0;border-top:1px solid var(--border);margin:14px 0" />
       <div class="field">
         <label id="ask_label">Quick Ask Sideline (or press Ctrl+Shift+Space anywhere!)</label>
@@ -693,13 +697,34 @@ async function saveBrain() {
   $("brain_status").textContent = "Brain saved.";
 }
 
+async function refreshTelemetry() {
+  const r = await fetch("/telemetry/summary");
+  if (!r.ok) return;
+  const j = await r.json();
+  const t = j.telemetry;
+  if (!t || !t.outcomes || t.outcomes.total === 0) {
+    $("telemetry_line").textContent = "Telemetry: no turns yet (outcomes & p50/p95 tracked separately)";
+    return;
+  }
+  const o = t.outcomes;
+  const ttft = t.success_ttft.count ? (t.success_ttft.p50_ms + "/" + t.success_ttft.p95_ms + "ms") : "—";
+  const e2e = t.success_e2e.count ? (t.success_e2e.p50_ms + "/" + t.success_e2e.p95_ms + "ms") : "—";
+  $("telemetry_line").textContent = "Turns: " + o.total + " (" + o.success_pct.toFixed(0) + "% ok, " + (o.timeout + o.error) + " fail) · Success TTFT p50/p95: " + ttft + " · E2E p50/p95: " + e2e;
+}
+
+async function resetTelemetry() {
+  await fetch("/telemetry", { method: "DELETE" });
+  await refreshTelemetry();
+}
+
 async function askNow() {
   const q = $("ask_input").value.trim();
   if (!q) return;
   $("brain_status").textContent = "Thinking & capturing screen...";
   const r = await fetch("/ask", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ query: q, attach_screen: true }) });
   const j = await r.json();
-  $("brain_status").textContent = j.ok ? ("Answered on screen (" + (j.reply?.bubbles?.length || 0) + " bubbles, " + (j.reply?.pointers?.length || 0) + " pointers, visibility: " + (j.retention || "until_next") + ").") : ("Error: " + j.error);
+  $("brain_status").textContent = j.ok ? ("Answered on screen (TTFT " + j.ttft_ms + "ms · E2E " + j.e2e_ms + "ms · " + (j.reply?.bubbles?.length || 0) + " bubbles, " + (j.reply?.pointers?.length || 0) + " pointers, " + (j.retention || "until_next") + ").") : ("Error: " + j.error);
+  refreshTelemetry().catch(() => {});
 }
 
 async function boot() {
@@ -709,7 +734,7 @@ async function boot() {
   await loadFonts();
   applyConfig(j.config);
   if (j.quick_ask_hotkey_status) renderHotkeyStatus(j.quick_ask_hotkey_status);
-  await Promise.all([loadWindows(), refreshSense(), loadBrainAndModes(), loadAudio()]);
+  await Promise.all([loadWindows(), refreshSense(), loadBrainAndModes(), loadAudio(), refreshTelemetry()]);
   setInterval(() => refreshSense().catch(() => {}), 3000);
   for (const k of keys) $(k).addEventListener("input", () => saveConfig(false));
   $("pulse_enabled").addEventListener("change", () => saveConfig(false));

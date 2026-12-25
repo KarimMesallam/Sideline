@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::io::{BufRead, BufReader};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,15 +120,20 @@ pub struct ChatTurn {
     pub content: String,
 }
 
-/// Calls any OpenAI-compatible `/chat/completions` endpoint (local Strata/Ollama OR cloud BYOK),
-/// attaching the clean screen JPEG when `jpeg_base64` is provided.
-pub fn query_brain(
+/// Calls any OpenAI-compatible `/chat/completions` endpoint with live SSE streaming (`stream: true`),
+/// invoking `on_live_bubble(partial_text)` as soon as the first visible bubble tokens arrive!
+/// Automatically falls back to non-streaming JSON if the server returns `application/json`.
+pub fn query_brain_streaming<F>(
     cfg: &BrainConfig,
     system_prompt: &str,
     history: &[ChatTurn],
     user_text: &str,
     jpeg_base64: Option<&str>,
-) -> Result<(SpatialReply, String, bool), String> {
+    mut on_live_bubble: F,
+) -> Result<(SpatialReply, String, bool, bool), String>
+where
+    F: FnMut(&str),
+{
     let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
     let mut messages: Vec<Value> = vec![json!({ "role": "system", "content": system_prompt })];
     for t in history.iter().rev().take(8).rev() {
@@ -154,9 +160,9 @@ pub fn query_brain(
         "messages": messages,
         "max_tokens": cfg.max_tokens.clamp(128, 4096),
         "temperature": cfg.temperature.clamp(0.0, 1.5),
-        "stream": false
+        "stream": true
     });
-    // Local Strata / llama.cpp / vLLM servers: disable long CoT for Skydive-speed replies!
+    // Local Strata / llama.cpp / vLLM servers: disable long CoT for low-latency replies!
     if cfg.base_url.contains("127.0.0.1") || cfg.base_url.contains("localhost") {
         body["reasoning_effort"] = json!("minimal");
         body["chat_template_kwargs"] = json!({ "enable_thinking": false });
@@ -164,7 +170,8 @@ pub fn query_brain(
 
     let mut req = ureq::post(&url)
         .timeout(Duration::from_secs(45))
-        .set("Content-Type", "application/json");
+        .set("Content-Type", "application/json")
+        .set("Accept", "text/event-stream, application/json");
     if !cfg.api_key.trim().is_empty() {
         req = req.set("Authorization", &format!("Bearer {}", cfg.api_key.trim()));
     }
@@ -172,17 +179,127 @@ pub fn query_brain(
     let resp = req
         .send_json(body)
         .map_err(|e| format!("LLM request to {url} failed: {e}"))?;
-    let v: Value = resp
-        .into_json()
-        .map_err(|e| format!("LLM JSON parse failed: {e}"))?;
-    let raw = v["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let ctype = resp.content_type().to_ascii_lowercase();
+
+    let (raw, used_stream) = if ctype.contains("event-stream") {
+        let mut reader = BufReader::new(resp.into_reader());
+        let mut accum = String::new();
+        let mut last_emitted = String::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader
+                .read_line(&mut line)
+                .map_err(|e| format!("LLM SSE stream read failed: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with(':') {
+                continue;
+            }
+            let Some(data) = trimmed.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data == "[DONE]" {
+                break;
+            }
+            if let Ok(chunk) = serde_json::from_str::<Value>(data)
+                && let Some(delta) = chunk["choices"][0]["delta"]["content"].as_str()
+                && !delta.is_empty()
+            {
+                accum.push_str(delta);
+                if let Some(partial) = extract_live_first_bubble(&accum)
+                    && !partial.is_empty()
+                    && partial != last_emitted
+                {
+                    on_live_bubble(&partial);
+                    last_emitted = partial;
+                }
+            }
+        }
+        (accum.trim().to_string(), true)
+    } else {
+        let v: Value = resp
+            .into_json()
+            .map_err(|e| format!("LLM JSON parse failed: {e}"))?;
+        let raw = v["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        (raw, false)
+    };
 
     let (parsed, parsed_json) = parse_spatial_reply_checked(&raw);
-    Ok((parsed, raw, parsed_json))
+    Ok((parsed, raw, parsed_json, used_stream))
+}
+
+/// Incrementally extracts the first visible bubble string from a partial SSE JSON stream
+/// (e.g. `{"bubbles":["Hello wor` -> `Some("Hello wor")`) without waiting for the closing `}`.
+/// Returns `None` while inside an unclosed `<think>` block or before bubble text begins.
+pub fn extract_live_first_bubble(raw_so_far: &str) -> Option<String> {
+    let s = if let Some(think_start) = raw_so_far.find("<think>") {
+        if let Some(think_end) = raw_so_far[think_start..].find("</think>") {
+            raw_so_far[think_start + think_end + "</think>".len()..].trim_start()
+        } else {
+            return None;
+        }
+    } else {
+        raw_so_far.trim_start()
+    };
+    let s = s
+        .strip_prefix("```json")
+        .or_else(|| s.strip_prefix("```"))
+        .unwrap_or(s)
+        .trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    if !s.starts_with('{') {
+        let plain = s.trim_matches('`').replace("**", "");
+        let first = plain.split("\n\n").next().unwrap_or("").trim();
+        return if first.is_empty() { None } else { Some(first.to_string()) };
+    }
+
+    let b_idx = s.find("\"bubbles\"")?;
+    let after_key = &s[b_idx + "\"bubbles\"".len()..];
+    let arr_idx = after_key.find('[')?;
+    let after_arr = after_key[arr_idx + 1..].trim_start();
+    if !after_arr.starts_with('"') {
+        return None;
+    }
+    let chars_slice = &after_arr[1..];
+    let mut out = String::new();
+    let mut chars = chars_slice.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => break,
+            '\\' => match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('/') => out.push('/'),
+                Some('n') => out.push('\n'),
+                Some('r') => {}
+                Some('t') => out.push('\t'),
+                Some('u') => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    if hex.len() == 4
+                        && let Ok(code) = u32::from_str_radix(&hex, 16)
+                        && let Some(ch) = char::from_u32(code)
+                    {
+                        out.push(ch);
+                    }
+                }
+                None => break, // incomplete escape at end of current chunk
+                Some(other) => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    let clean = out.trim_start();
+    if clean.is_empty() { None } else { Some(clean.to_string()) }
 }
 
 /// Calls `parse_spatial_reply_checked` and returns `(SpatialReply, parsed_as_json)`.
@@ -275,5 +392,23 @@ mod tests {
         assert_eq!(r.pointers[0].text, "Theme Preset");
         assert_eq!(r.pointers[0].rel_point, Some([0.2, 0.3]));
         assert_eq!(r.pointers[1].rel_rect, Some([0.2, 0.4, 0.4, 0.45]));
+    }
+
+    #[test]
+    fn incremental_sse_bubble_extractor_handles_partial_json_escapes_and_think() {
+        assert_eq!(extract_live_first_bubble("<think>reasoning..."), None);
+        assert_eq!(extract_live_first_bubble("{\"bubbles\":["), None);
+        assert_eq!(
+            extract_live_first_bubble("{\"bubbles\":[\"Hello \\\"world"),
+            Some("Hello \"world".into())
+        );
+        assert_eq!(
+            extract_live_first_bubble("<think>ok</think>\n```json\n{\"bubbles\":[\"Line 1\\nLine 2\"],\"pointers\":[]}"),
+            Some("Line 1\nLine 2".into())
+        );
+        assert_eq!(
+            extract_live_first_bubble("Plain streaming prose"),
+            Some("Plain streaming prose".into())
+        );
     }
 }

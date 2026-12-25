@@ -755,10 +755,25 @@ def main() -> int:
         )
         ask_ms = (time.perf_counter() - ask_t0) * 1000.0
         assert ask_res.get("ok") is True and ask_res.get("attached_screen") is True, f"Live ask failed: {ask_res}"
+        assert ask_res.get("streaming") is True, f"Expected live SSE streaming, got {ask_res}"
+        assert ask_res.get("ttft_ms") is not None and ask_res["ttft_ms"] <= ask_res["e2e_ms"], f"Invalid TTFT/E2E: {ask_res}"
         assert len(ask_res["reply"].get("bubbles", [])) >= 1
         _pump(app, 700)
         _capture(out_dir / "sideline_live_ask.png")
-        print(f"PASS check12_brain_modes_and_live_ask: provider={providers[0]['name']} ({providers[0]['models'][0]}) latency={ask_ms:.0f}ms retention={ask_res.get('retention')} bubbles={len(ask_res['reply']['bubbles'])}")
+
+        # Check 12b: Smart non-visual router + privacy-preserving telemetry summary
+        math_res = client.req("POST", "/ask", {"query": "what is 2 + 2?", "attach_screen": True}, timeout=25)
+        assert math_res.get("ok") is True and math_res.get("attached_screen") is False, f"Expected non-visual fast-path to skip screen image: {math_res}"
+        tel = client.req("GET", "/telemetry/summary")["telemetry"]
+        assert tel["outcomes"]["total"] >= 2 and tel["outcomes"]["success"] >= 2, f"Unexpected telemetry: {tel}"
+        assert tel["success_ttft"]["count"] >= 2 and tel["success_e2e"]["p50_ms"] > 0
+        tel_raw = json.dumps(tel).lower()
+        assert "desktop screen" not in tel_raw and "what is 2 + 2" not in tel_raw, "Raw user query leaked into telemetry!"
+        print(
+            f"PASS check12_brain_modes_streaming_and_telemetry: provider={providers[0]['name']} ({providers[0]['models'][0]}) "
+            f"visual_ttft={ask_res['ttft_ms']}ms visual_e2e={ask_res['e2e_ms']}ms math_e2e={math_res['e2e_ms']}ms "
+            f"(screen_skipped={not math_res['attached_screen']}) tel_ok={tel['outcomes']['success']}/{tel['outcomes']['total']}"
+        )
 
         # Check 13: Smart Reply Visibility (timed vs until_next vs until_dismissed + explicit POST /ack)
         client.clear()

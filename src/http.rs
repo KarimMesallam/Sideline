@@ -484,6 +484,8 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
             Err(e) => (400, json!({ "error": format!("invalid json: {e}") })),
         },
         ("POST", "/brain/reset") => (200, brain.reset_history()),
+        ("GET", "/telemetry/summary") => (200, brain.telemetry_summary_json()),
+        ("DELETE", "/telemetry") => (200, brain.clear_telemetry()),
         ("POST", "/ask") => match serde_json::from_slice::<AskRequest>(body) {
             Ok(req) => match brain.ask(req) {
                 Ok(v) => (200, v),

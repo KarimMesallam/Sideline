@@ -12,6 +12,7 @@ mod render;
 mod secrets;
 mod sense;
 mod state;
+mod telemetry;
 
 use crate::config::VisualConfig;
 use crate::http::LoopbackClient;

@@ -16,10 +16,11 @@ use crate::secrets::{
 use crate::sense::memory::SenseMode;
 use crate::sense::SenseService;
 use crate::state::{
-    parse_retention, OverlayState, PointRequest, Retention, SayRequest, StatusRequest,
-    DEFAULT_TIMED_TTL_MS,
+    parse_retention, OverlayState, PatchRequest, PointRequest, Retention, SayRequest,
+    StatusRequest, DEFAULT_TIMED_TTL_MS,
 };
-use llm::{discover_local_providers, query_brain, BrainConfig, ChatTurn, SpatialReply};
+use crate::telemetry::{TelemetryStore, TurnOutcome, TurnTrace};
+use llm::{discover_local_providers, query_brain_streaming, BrainConfig, ChatTurn, SpatialReply};
 use modes::{ModeProfile, ModeRegistry};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -73,6 +74,7 @@ pub struct BrainInner {
     pub last_parse_json: bool,
     pub last_pointers_requested: usize,
     pub last_pointers_rendered: usize,
+    pub telemetry: TelemetryStore,
 }
 
 pub struct BrainService {
@@ -128,6 +130,7 @@ impl BrainService {
                 last_parse_json: true,
                 last_pointers_requested: 0,
                 last_pointers_rendered: 0,
+                telemetry: TelemetryStore::new(),
             }),
             overlay,
             plat,
@@ -294,6 +297,16 @@ impl BrainService {
         json!({ "ok": true })
     }
 
+    pub fn telemetry_summary_json(&self) -> Value {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        json!({ "ok": true, "telemetry": g.telemetry.summary(32) })
+    }
+
+    pub fn clear_telemetry(&self) -> Value {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).telemetry.clear();
+        json!({ "ok": true })
+    }
+
     /// Global Panic Pause & Wipe (`Ctrl+Alt+P` / `POST /panic_wipe`):
     /// Immediately pauses sensing, disables mic/loopback, interrupts TTS, wipes 100% of
     /// RAM keyframes/sessions/transcripts/history, and clears all overlay annotations.
@@ -408,6 +421,7 @@ impl BrainService {
             return Err("query cannot be empty".into());
         }
 
+        let t_start = Instant::now();
         let hosted_cloud_opt_in = self
             .overlay
             .lock()
@@ -415,17 +429,39 @@ impl BrainService {
             .cfg
             .consent
             .hosted_cloud_opt_in;
-        let (cfg, profile, history) = {
+        let (turn_id, cfg, profile, history) = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.busy = true;
-            (g.cfg.clone(), g.modes.active(), g.history.clone())
+            let tid = g.telemetry.next_turn_id();
+            (tid, g.cfg.clone(), g.modes.active(), g.history.clone())
         };
 
         // Outside-the-model Rust egress gate: hosted non-loopback endpoints strictly require opt-in!
         let endpoint_class = match check_egress_allowed(&cfg.base_url, hosted_cloud_opt_in) {
             Ok(cls) => cls,
             Err(e) => {
-                self.inner.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                g.busy = false;
+                g.telemetry.record(TurnTrace {
+                    turn_id,
+                    ts_epoch_ms: crate::sense::memory::now_epoch_ms(),
+                    model: cfg.model.clone(),
+                    endpoint_class: classify_endpoint(&cfg.base_url),
+                    streaming: false,
+                    attached_screen: false,
+                    frame_bytes: 0,
+                    outcome: TurnOutcome::Error,
+                    capture_ms: 0,
+                    context_ms: 0,
+                    ttft_ms: None,
+                    llm_total_ms: 0,
+                    render_ms: 0,
+                    e2e_ms: t_start.elapsed().as_millis() as u64,
+                    pointers_requested: 0,
+                    pointers_rendered: 0,
+                    parsed_json: false,
+                });
+                drop(g);
                 self.audio.mark_failed("Cloud route blocked");
                 return Err(e);
             }
@@ -433,7 +469,8 @@ impl BrainService {
 
         self.audio.mark_processing("Thinking...");
 
-        // Gather rich local context (timeline + audio transcript + fresh clean screenshot)
+        // Gather rich local context (timeline + audio transcript + full Task View inventory)
+        let t_ctx = Instant::now();
         let timeline = self
             .sense
             .recent_context_json(3500)
@@ -449,13 +486,19 @@ impl BrainService {
         } else {
             String::new()
         };
+        let context_ms = t_ctx.elapsed().as_millis() as u64;
 
-        let frame_b64 = if req.attach_screen && cfg.include_screen_image {
+        // Smart visual router: skip heavy 1920x803 image prefill on pure math / open-window-count queries!
+        let want_image = should_attach_screen(&query, req.attach_screen, cfg.include_screen_image);
+        let t_cap = Instant::now();
+        let (frame_b64, frame_bytes) = if want_image {
             let f = self.sense.latest_frame_json(true);
-            f.get("data_base64").and_then(Value::as_str).map(String::from)
+            let bytes = f.get("bytes").and_then(Value::as_u64).unwrap_or(0) as usize;
+            (f.get("data_base64").and_then(Value::as_str).map(String::from), bytes)
         } else {
-            None
+            (None, 0)
         };
+        let capture_ms = t_cap.elapsed().as_millis() as u64;
 
         let system_prompt = format!(
             "{}\n\nYou are rendering directly onto the user's desktop via Sideline.\n\
@@ -496,18 +539,101 @@ impl BrainService {
         };
         let _ = scrubbed_secrets;
 
-        let llm_res = query_brain(&cfg, &system_prompt, &history, &final_payload, frame_b64.as_deref());
+        // Live SSE streaming: pop up & stream the first bubble directly onto the overlay
+        // as tokens arrive (zero focus steal, cuts perceived latency to true TTFT!).
+        let clear_first = req.clear_first.unwrap_or(true);
+        let t_llm = Instant::now();
+        let mut ttft_ms: Option<u64> = None;
+        let mut live_bubble_id: Option<String> = None;
+        let mut last_live_push = Instant::now() - Duration::from_secs(1);
+
+        let llm_res = query_brain_streaming(
+            &cfg,
+            &system_prompt,
+            &history,
+            &final_payload,
+            frame_b64.as_deref(),
+            |partial| {
+                if ttft_ms.is_none() {
+                    ttft_ms = Some(t_start.elapsed().as_millis() as u64);
+                    let mut st = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
+                    if clear_first {
+                        st.clear_for_next_request();
+                    }
+                    if let Ok(v) = st.say(
+                        SayRequest {
+                            thread: Some("sideline".into()),
+                            title: None,
+                            text: Some(partial.to_string()),
+                            messages: None,
+                            style: Some("info".into()),
+                            position: Some(profile.overlay_position.clone()),
+                            pause_ms: Some(0),
+                            width: None,
+                            stream_cps: Some(0.0),
+                            ttl_ms: None,
+                            retention: Some("until_next".into()),
+                        },
+                        self.plat.as_ref(),
+                    ) {
+                        live_bubble_id = v["ids"]
+                            .as_array()
+                            .and_then(|a| a.first())
+                            .and_then(Value::as_str)
+                            .map(String::from);
+                    }
+                    drop(st);
+                    (self.on_dirty)();
+                    last_live_push = Instant::now();
+                } else if last_live_push.elapsed() >= Duration::from_millis(28)
+                    && let Some(ref bid) = live_bubble_id
+                {
+                    let mut st = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = st.patch(
+                        bid,
+                        PatchRequest {
+                            text: Some(partial.to_string()),
+                            ..Default::default()
+                        },
+                    );
+                    drop(st);
+                    (self.on_dirty)();
+                    last_live_push = Instant::now();
+                }
+            },
+        );
+        let llm_total_ms = t_llm.elapsed().as_millis() as u64;
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
 
-        let (reply, raw_text, parsed_json) = match llm_res {
+        let (reply, raw_text, parsed_json, used_stream) = match llm_res {
             Ok(v) => v,
             Err(e) => {
                 let low = e.to_ascii_lowercase();
-                if low.contains("timed out") || low.contains("timeout") {
+                let is_to = low.contains("timed out") || low.contains("timeout");
+                if is_to {
                     self.audio.mark_timeout("Request timed out");
                 } else {
                     self.audio.mark_failed("Request failed");
                 }
+                self.inner.lock().unwrap_or_else(|e| e.into_inner()).telemetry.record(TurnTrace {
+                    turn_id,
+                    ts_epoch_ms: crate::sense::memory::now_epoch_ms(),
+                    model: cfg.model.clone(),
+                    endpoint_class,
+                    streaming: false,
+                    attached_screen: frame_b64.is_some(),
+                    frame_bytes,
+                    outcome: if is_to { TurnOutcome::Timeout } else { TurnOutcome::Error },
+                    capture_ms,
+                    context_ms,
+                    ttft_ms,
+                    llm_total_ms,
+                    render_ms: 0,
+                    e2e_ms: t_start.elapsed().as_millis() as u64,
+                    pointers_requested: 0,
+                    pointers_rendered: 0,
+                    parsed_json: false,
+                });
                 return Err(e);
             }
         };
@@ -521,7 +647,8 @@ impl BrainService {
             req.ttl_ms,
         );
 
-        // Render spatial bubbles + pointers directly in-process (< 1 ms!)
+        // Render finalized spatial bubbles + pointers directly in-process (< 1 ms!)
+        let t_ren = Instant::now();
         let reply_seq = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.reply_seq += 1;
@@ -530,19 +657,41 @@ impl BrainService {
         let rendered_ptrs = self.render_spatial_reply(
             &reply,
             &profile,
-            req.clear_first.unwrap_or(true),
+            clear_first || live_bubble_id.is_some(),
             retention,
             ttl_ms,
             reply_seq,
+            live_bubble_id.is_some(),
         );
+        let render_ms = t_ren.elapsed().as_millis() as u64;
+        let e2e_ms = t_start.elapsed().as_millis() as u64;
+        let final_ttft = ttft_ms.unwrap_or(e2e_ms);
 
-        // Save valid compact JSON assistant turn to rolling history so prior turns NEVER
-        // poison the model into replying in plain prose (which drops `pointers`).
+        // Save valid compact JSON assistant turn to rolling history & record numeric telemetry
         {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.last_parse_json = parsed_json;
             g.last_pointers_requested = reply.pointers.len();
             g.last_pointers_rendered = rendered_ptrs;
+            g.telemetry.record(TurnTrace {
+                turn_id,
+                ts_epoch_ms: crate::sense::memory::now_epoch_ms(),
+                model: cfg.model.clone(),
+                endpoint_class,
+                streaming: used_stream,
+                attached_screen: frame_b64.is_some(),
+                frame_bytes,
+                outcome: TurnOutcome::Success,
+                capture_ms,
+                context_ms,
+                ttft_ms: Some(final_ttft),
+                llm_total_ms,
+                render_ms,
+                e2e_ms,
+                pointers_requested: reply.pointers.len(),
+                pointers_rendered: rendered_ptrs,
+                parsed_json,
+            });
             g.history.push(ChatTurn { role: "user".into(), content: query });
             let assistant_json = serde_json::to_string(&reply).unwrap_or(raw_text);
             g.history.push(ChatTurn { role: "assistant".into(), content: assistant_json });
@@ -568,8 +717,14 @@ impl BrainService {
 
         Ok(json!({
             "ok": true,
+            "turn_id": turn_id,
             "mode": profile.id,
             "attached_screen": frame_b64.is_some(),
+            "streaming": used_stream,
+            "ttft_ms": final_ttft,
+            "e2e_ms": e2e_ms,
+            "capture_ms": capture_ms,
+            "llm_total_ms": llm_total_ms,
             "parsed_json": parsed_json,
             "pointers_rendered": rendered_ptrs,
             "retention": retention.as_str(),
@@ -578,6 +733,7 @@ impl BrainService {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_spatial_reply(
         &self,
         reply: &SpatialReply,
@@ -586,6 +742,7 @@ impl BrainService {
         retention: Retention,
         ttl_ms: Option<u64>,
         reply_seq: u64,
+        already_streamed_live: bool,
     ) -> usize {
         let mut st = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
         if clear_first {
@@ -616,14 +773,14 @@ impl BrainService {
             let _ = st.say(
                 SayRequest {
                     thread: Some(thread_name),
-                    title: None, // Title-less clean bubbles by default!
+                    title: None,
                     text: None,
                     messages: Some(reply.bubbles.clone()),
                     style: Some("info".into()),
                     position: Some(profile.overlay_position.clone()),
-                    pause_ms: Some(420),
+                    pause_ms: Some(if already_streamed_live { 120 } else { 420 }),
                     width: None,
-                    stream_cps: None,
+                    stream_cps: if already_streamed_live { Some(0.0) } else { None },
                     ttl_ms,
                     retention: ret_str.clone(),
                 },
@@ -676,6 +833,46 @@ impl BrainService {
         (self.on_dirty)();
         rendered_ptrs
     }
+}
+
+/// Decides whether to attach a `1920px` DXGI JPEG to the LLM turn.
+/// Defaults to `true` for all visual/ambiguous queries; skips vision encoding ONLY on
+/// clearly non-visual queries (e.g. open-window/app inventory where `<open_windows>` is
+/// already exact ground truth, or pure short arithmetic) to avoid multi-second vision prefill.
+pub fn should_attach_screen(query: &str, req_attach: bool, cfg_include: bool) -> bool {
+    if !req_attach || !cfg_include {
+        return false;
+    }
+    let low = query.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return true;
+    }
+    let visual_cues = [
+        "screen", "see", "look", "point", "click", "show", "highlight", "page", "browser",
+        "field", "button", "slider", "dropdown", "error", "chart", "image", "font", "read",
+        "scroll", "color", "settings", "this", "here", "there", "above", "below", "visible",
+    ];
+    if visual_cues.iter().any(|kw| low.contains(kw)) {
+        return true;
+    }
+    if (low.contains("how many") || low.contains("list") || low.contains("what apps"))
+        && (low.contains("window") || low.contains("app"))
+    {
+        return false;
+    }
+    let has_digit = low.chars().any(|c| c.is_ascii_digit());
+    let has_math_op = low.contains('+')
+        || low.contains('-')
+        || low.contains('*')
+        || low.contains('/')
+        || low.contains("plus")
+        || low.contains("minus")
+        || low.contains("times")
+        || low.contains("divided");
+    if has_digit && has_math_op && low.len() <= 48 {
+        return false;
+    }
+    true
 }
 
 /// Resolves deterministic visibility policy (`timed`, `until_next`, `until_dismissed`)
@@ -943,7 +1140,7 @@ mod tests {
             retention: None,
             ttl_ms: None,
         };
-        brain.render_spatial_reply(&r1, &ambient, true, Retention::UntilDismissed, None, 1);
+        brain.render_spatial_reply(&r1, &ambient, true, Retention::UntilDismissed, None, 1, false);
 
         // Turn 2: until_next reply -> must NOT clear Turn 1's pinned bubble or pointer!
         let r2 = SpatialReply {
@@ -953,7 +1150,7 @@ mod tests {
             retention: None,
             ttl_ms: None,
         };
-        brain.render_spatial_reply(&r2, &ambient, true, Retention::UntilNext, None, 2);
+        brain.render_spatial_reply(&r2, &ambient, true, Retention::UntilNext, None, 2, false);
         assert_eq!(ov.lock().unwrap_or_else(|e| e.into_inner()).annotations.len(), 3);
 
         // Turn 3: timed reply -> replaces Turn 2's until_next, STILL preserves Turn 1's pinned items!
@@ -964,7 +1161,7 @@ mod tests {
             retention: None,
             ttl_ms: None,
         };
-        brain.render_spatial_reply(&r3, &ambient, true, Retention::Timed, Some(15_000), 3);
+        brain.render_spatial_reply(&r3, &ambient, true, Retention::Timed, Some(15_000), 3, false);
         let st = ov.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(st.annotations.len(), 3);
         assert_eq!(
@@ -1026,5 +1223,16 @@ mod tests {
         assert_eq!(audio.status().transcript_count, 0);
         assert!(brain.inner.lock().unwrap().history.is_empty());
         assert!(ov.lock().unwrap().annotations.is_empty());
+    }
+
+    #[test]
+    fn smart_visual_router_skips_image_on_pure_math_and_window_counts_only() {
+        assert!(!should_attach_screen("what is 2+2?", true, true));
+        assert!(!should_attach_screen("and times 2?", true, true));
+        assert!(!should_attach_screen("How many apps and windows do I have open right now?", true, true));
+        assert!(should_attach_screen("Point to the Theme Preset dropdown", true, true));
+        assert!(should_attach_screen("What is on my screen right now?", true, true));
+        assert!(should_attach_screen("Why is this Rust test failing?", true, true));
+        assert!(!should_attach_screen("What is on my screen?", false, true));
     }
 }
