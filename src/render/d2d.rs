@@ -495,9 +495,15 @@ impl D2DRenderer {
                     } else {
                         visible_text
                     };
+                    let eff_title = if let Some(badge) = s.pin_badge {
+                        badge
+                    } else {
+                        s.title.as_str()
+                    };
+                    let eff_fade = if s.pin_badge.is_some() { fade * 0.88 } else { fade };
                     self.draw_card(
                         card_surf,
-                        &s.title,
+                        eff_title,
                         &display_txt,
                         (ar, ag, ab),
                         &cfg.theme,
@@ -507,7 +513,7 @@ impl D2DRenderer {
                         s.centered,
                         title_fmt,
                         body_fmt,
-                        fade,
+                        eff_fade,
                     );
                 }
             }
@@ -987,13 +993,26 @@ impl D2DRenderer {
             _ => return,
         };
 
-        // Compact, unobtrusive capsule anchored at bottom-center (never covers browser tabs/titlebars
-        // and never echoes stale truncated speech back to the user).
+        // Minimal voice-reactive capsule anchored at bottom-center-right (62% rcWork width,
+        // 12 DIP above bottom) with automatic +56 DIP cursor-dodge nudge!
         let text_w = (label.chars().count() as f32 * 8.4).clamp(64.0, 120.0);
         let pill_w = 36.0 + text_w + 16.0;
         let pill_h = 34.0;
-        let cx = (primary_wa.cx() - self.vrect.x) as f32;
-        let top = (primary_wa.bottom() - 54 - self.vrect.y) as f32;
+        let cx = (primary_wa.x as f32 + primary_wa.w as f32 * 0.62 - self.vrect.x as f32)
+            .clamp(pill_w * 0.5 + 16.0, (self.vrect.w as f32 - pill_w * 0.5 - 16.0).max(pill_w * 0.5 + 16.0));
+        let mut top = (primary_wa.bottom() - 12 - self.vrect.y) as f32 - pill_h;
+        let mut cur_pt = POINT::default();
+        if unsafe { GetCursorPos(&mut cur_pt) }.is_ok() {
+            let lx = (cur_pt.x - self.vrect.x) as f32;
+            let ly = (cur_pt.y - self.vrect.y) as f32;
+            if lx >= cx - pill_w * 0.5 - 24.0
+                && lx <= cx + pill_w * 0.5 + 24.0
+                && ly >= top - 24.0
+                && ly <= top + pill_h + 24.0
+            {
+                top -= 56.0;
+            }
+        }
         let rc = D2D_RECT_F {
             left: cx - pill_w * 0.5,
             top,
@@ -1421,6 +1440,7 @@ pub fn run_windows_overlay(port: u16, open_settings: bool) -> Result<(), String>
     );
     sense.spawn_windows_sensor(Arc::clone(&plat_dyn), hwnd.0 as isize as i64);
     audio.spawn_worker();
+    spawn_content_scroll_tracker(Arc::clone(&state), Arc::clone(&plat_dyn), Arc::clone(&on_dirty));
     let addr = spawn_http_server(
         "127.0.0.1",
         port,
@@ -1645,4 +1665,138 @@ pub fn run_windows_overlay(port: u16, open_settings: bool) -> Result<(), String>
         let _ = DestroyWindow(hwnd);
     }
     Ok(())
+}
+
+/// Background Tier-3 content-anchored scroll & resize-reflow tracker (`<= 20 Hz`, `0%` CPU idle).
+/// Uses `luma_roi_checksum` (MPO false-dirty rejection) -> `128×256` Hann FFT phase correlation
+/// -> 3-Gate ZNCC / 6-scale zoom pyramid refinement so pinned callouts track live scrolling
+/// inside browsers, PDFs, Obsidian, and editors and automatically edge-pin when scrolled out of view.
+fn spawn_content_scroll_tracker(
+    state: Arc<Mutex<OverlayState>>,
+    plat: Arc<dyn Platform>,
+    on_dirty: Arc<dyn Fn() + Send + Sync>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("sideline-scroll-tracker".into())
+        .spawn(move || {
+            use crate::grounding::tracker::{ScrollTrackerSession, PHASE_H, PHASE_W};
+            use crate::sense::dxgi::capture_region_bgra_native;
+            let mut session = ScrollTrackerSession::new();
+            let mut seeded_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+            loop {
+                // Snapshot tracked pointers that have an active scrollport `clip_rect_rel`
+                let snapshot: Vec<(String, Option<i64>, Rect, Rect)> = {
+                    let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.annotations
+                        .iter()
+                        .filter(|a| a.kind != "bubble" && a.clip_rect_rel.is_some())
+                        .filter_map(|a| Some((a.id.clone(), a.hwnd, a.rel_target, a.clip_rect_rel?)))
+                        .collect()
+                };
+
+                if snapshot.is_empty() {
+                    if !seeded_ids.is_empty() {
+                        session.reset();
+                        seeded_ids.clear();
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(180));
+                    continue;
+                }
+
+                // Resolve primary active scrollport in screen coordinates
+                let (_, primary_hwnd, _, primary_clip_rel) = snapshot[0];
+                let (clip_abs, win_origin) = if let Some(h) = primary_hwnd {
+                    let wi = plat.window_info(h);
+                    if !wi.exists || !wi.visible || wi.minimized || wi.rect.w < 160 || wi.rect.h < 160 {
+                        std::thread::sleep(std::time::Duration::from_millis(120));
+                        continue;
+                    }
+                    (
+                        Rect::new(
+                            wi.rect.x + primary_clip_rel.x,
+                            wi.rect.y + primary_clip_rel.y,
+                            primary_clip_rel.w.min(wi.rect.w),
+                            primary_clip_rel.h.min(wi.rect.h),
+                        ),
+                        (wi.rect.x, wi.rect.y),
+                    )
+                } else {
+                    (primary_clip_rel, (0, 0))
+                };
+
+                if clip_abs.w < PHASE_W as i32 || clip_abs.h < PHASE_H as i32 {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    continue;
+                }
+
+                let prev_size = session.last_clip_size();
+                let resized = prev_size.is_some_and(|(pw, ph)| {
+                    (pw - clip_abs.w).abs() >= 16 || (ph - clip_abs.h).abs() >= 16
+                });
+
+                // Capture center column band (`PHASE_W x PHASE_H`) inside `R_clip` for sticky-header-immune FFT
+                let band_rect = Rect::new(
+                    clip_abs.cx() - (PHASE_W as i32 / 2),
+                    clip_abs.cy() - (PHASE_H as i32 / 2),
+                    PHASE_W as i32,
+                    PHASE_H as i32,
+                );
+                let mut any_moved = false;
+                if let Some((bgra, bw, bh)) = capture_region_bgra_native(band_rect)
+                    && let Some((dx, dy)) =
+                        session.update_band_bgra(clip_abs, &bgra, bw as usize, bh as usize)
+                {
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    for (id, hwnd, _, _) in &snapshot {
+                        if *hwnd == primary_hwnd && st.apply_scroll_delta(id, dx, dy) {
+                            any_moved = true;
+                        }
+                    }
+                }
+
+                // Seed 48x48 patch templates for newly tracked targets & run ZNCC/zoom refinement on resize!
+                for (id, hwnd, rel_t, _) in &snapshot {
+                    if *hwnd != primary_hwnd {
+                        continue;
+                    }
+                    let abs_cx = win_origin.0 + rel_t.cx();
+                    let abs_cy = win_origin.1 + rel_t.cy();
+                    let inside = abs_cx >= clip_abs.x + 32
+                        && abs_cx <= clip_abs.right() - 32
+                        && abs_cy >= clip_abs.y + 32
+                        && abs_cy <= clip_abs.bottom() - 32;
+                    if !inside {
+                        continue;
+                    }
+                    if !seeded_ids.contains(id) {
+                        let patch_roi = Rect::new(abs_cx - 32, abs_cy - 32, 64, 64);
+                        if let Some((pb, pw, ph)) = capture_region_bgra_native(patch_roi) {
+                            session.register_target_patch(id, &pb, pw as usize, ph as usize, 32, 32);
+                            seeded_ids.insert(id.clone());
+                        }
+                    } else if resized {
+                        let search_roi = Rect::new(abs_cx - 72, abs_cy - 72, 144, 144);
+                        if let Some((sb, sw, sh)) = capture_region_bgra_native(search_roi)
+                            && let Some(lock) =
+                                session.refine_target_in_bgra(id, &sb, sw as usize, sh as usize, true)
+                        {
+                            let ddx = (lock.cx - 72.0).round() as i32;
+                            let ddy = (lock.cy - 72.0).round() as i32;
+                            if ddx.abs() >= 2 || ddy.abs() >= 2 {
+                                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                                if st.apply_scroll_delta(id, ddx, ddy) {
+                                    any_moved = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if any_moved {
+                    (on_dirty)();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        });
 }

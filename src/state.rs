@@ -3,9 +3,9 @@
 
 use crate::config::{parse_hotkey, ConfigPatch, VisualConfig};
 use crate::layout::{
-    clamp_rect, compute_leader_points, intersect_area, is_target_occluded,
-    resolve_card_overlaps_with_obstacles, solve_bubble_stack_origin_sticky,
-    solve_callout_placement, solve_focal_placement, Placement, Rect,
+    clamp_rect, clip_target_to_scrollport, compute_leader_points, intersect_area,
+    is_target_occluded, resolve_card_overlaps_with_obstacles, solve_bubble_stack_origin_sticky,
+    solve_callout_placement, solve_focal_placement, Placement, Rect, ScrollEdgePin,
 };
 use crate::platform::{Platform, WindowInfo};
 use serde::{Deserialize, Serialize};
@@ -85,6 +85,7 @@ pub struct PointRequest {
     pub anchor: Option<String>,
     pub target_style: Option<String>, // "auto" | "beacon" | "ring" | "underline" | "none"
     pub obstacles: Option<Vec<[i32; 4]>>,
+    pub clip_rect: Option<[i32; 4]>,
     pub title: Option<String>,
     pub text: Option<String>,
     pub style: Option<String>,
@@ -137,6 +138,10 @@ pub struct Annotation {
     pub hwnd: Option<i64>,
     pub rel_target: Rect,
     pub rel_obstacles: Vec<Rect>,
+    pub clip_rect_rel: Option<Rect>,
+    pub scroll_pin: ScrollEdgePin,
+    pub rigid_snap: bool,
+    pub last_win_origin: Option<(i32, i32)>,
     pub title: String,
     pub text: String,
     pub style: String, // "info" | "action" | "warn" | "danger"
@@ -179,6 +184,8 @@ pub struct SolvedItem {
     pub revealed_chars: usize,
     pub effective_font_size: f32,
     pub centered: bool,
+    pub scroll_pin: &'static str,
+    pub pin_badge: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -206,6 +213,8 @@ pub struct DebugSceneItem {
     pub card_rect: Option<[i32; 4]>,
     pub arrow_from: Option<[i32; 2]>,
     pub arrow_to: Option<[i32; 2]>,
+    pub scroll_pin: &'static str,
+    pub pin_badge: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -745,6 +754,10 @@ impl OverlayState {
                 hwnd: None,
                 rel_target: Rect::new(0, 0, 0, 0),
                 rel_obstacles: Vec::new(),
+                clip_rect_rel: None,
+                scroll_pin: ScrollEdgePin::None,
+                rigid_snap: false,
+                last_win_origin: None,
                 title,
                 text: msg,
                 style: style.clone(),
@@ -772,6 +785,23 @@ impl OverlayState {
             "retention": retention.as_str(),
             "ttl_ms": eff_ttl_ms,
         }))
+    }
+
+    /// Applies a live content-scroll delta `(dx, dy)` (from Tier-3 FFT/ZNCC tracker) to a tracked
+    /// pointer annotation, triggering immediate 0%-lag repositioning and 4-way edge pinning.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn apply_scroll_delta(&mut self, ann_id: &str, dx: i32, dy: i32) -> bool {
+        if dx == 0 && dy == 0 {
+            return false;
+        }
+        let Some(ann) = self.annotations.iter_mut().find(|a| a.id == ann_id) else {
+            return false;
+        };
+        ann.rel_target.x = ann.rel_target.x.saturating_add(dx);
+        ann.rel_target.y = ann.rel_target.y.saturating_add(dy);
+        ann.locked_focal = None;
+        ann.rigid_snap = true;
+        true
     }
 
     pub fn remove_thread(&mut self, thread: &str) -> Value {
@@ -893,6 +923,15 @@ impl OverlayState {
         };
         let expires_at = eff_ttl_ms.map(|ms| now + Duration::from_millis(stream_ms + ms));
 
+        let clip_rect_rel = req.clip_rect.map(|c| {
+            let cr = Rect::from_arr(c);
+            if let Some(wr) = win_rect_out {
+                Rect::new(cr.x - wr[0], cr.y - wr[1], cr.w, cr.h)
+            } else {
+                cr
+            }
+        });
+
         let ann = Annotation {
             id: id.clone(),
             kind,
@@ -901,6 +940,10 @@ impl OverlayState {
             hwnd: resolved_hwnd,
             rel_target,
             rel_obstacles,
+            clip_rect_rel,
+            scroll_pin: ScrollEdgePin::None,
+            rigid_snap: false,
+            last_win_origin: win_rect_out.map(|w| (w[0], w[1])),
             title: req.title.unwrap_or_default(),
             text,
             style: req.style.unwrap_or_else(|| "info".into()),
@@ -1337,6 +1380,8 @@ impl OverlayState {
                     revealed_chars: rev,
                     effective_font_size: eff_sz,
                     centered,
+                    scroll_pin: "",
+                    pin_badge: None,
                 });
                 continue;
             }
@@ -1359,7 +1404,12 @@ impl OverlayState {
 
             if ann.hwnd.is_none() {
                 // --- Windowless focal-point mode (locked once placed so our own card never causes bounce!) ---
-                let target_rect = ann.rel_target;
+                let (target_rect, scroll_pin) = if let Some(clip) = ann.clip_rect_rel {
+                    clip_target_to_scrollport(ann.rel_target, clip)
+                } else {
+                    (ann.rel_target, ScrollEdgePin::None)
+                };
+                ann.scroll_pin = scroll_pin;
                 let work_area = plat.monitor_work_area(target_rect);
                 let mut placement: Option<Placement> = None;
 
@@ -1449,6 +1499,8 @@ impl OverlayState {
                     revealed_chars: rev,
                     effective_font_size: eff_sz,
                     centered: false,
+                    scroll_pin: scroll_pin.as_str(),
+                    pin_badge: scroll_pin.badge_text(),
                 });
                 continue;
             }
@@ -1467,12 +1519,28 @@ impl OverlayState {
             }
             let wr = winfo.rect;
             let degenerate_min = wr.w <= 0 || wr.h <= 0 || wr.x <= -30_000 || wr.y <= -30_000;
-            let target_rect = Rect::new(
+            if !degenerate_min && ann.last_win_origin != Some((wr.x, wr.y)) {
+                ann.rigid_snap = true;
+                ann.last_win_origin = Some((wr.x, wr.y));
+            }
+            let raw_target = Rect::new(
                 wr.x.saturating_add(ann.rel_target.x),
                 wr.y.saturating_add(ann.rel_target.y),
                 ann.rel_target.w.max(1),
                 ann.rel_target.h.max(1),
             );
+            let (target_rect, scroll_pin) = if let Some(cr_rel) = ann.clip_rect_rel {
+                let clip_abs = Rect::new(
+                    wr.x.saturating_add(cr_rel.x),
+                    wr.y.saturating_add(cr_rel.y),
+                    cr_rel.w,
+                    cr_rel.h,
+                );
+                clip_target_to_scrollport(raw_target, clip_abs)
+            } else {
+                (raw_target, ScrollEdgePin::None)
+            };
+            ann.scroll_pin = scroll_pin;
 
             if !winfo.visible || winfo.minimized || degenerate_min {
                 ann.locked_focal = None;
@@ -1500,6 +1568,8 @@ impl OverlayState {
                     revealed_chars: rev,
                     effective_font_size: eff_sz,
                     centered: false,
+                    scroll_pin: scroll_pin.as_str(),
+                    pin_badge: scroll_pin.badge_text(),
                 });
                 continue;
             }
@@ -1532,6 +1602,8 @@ impl OverlayState {
                     revealed_chars: rev,
                     effective_font_size: eff_sz,
                     centered: false,
+                    scroll_pin: scroll_pin.as_str(),
+                    pin_badge: scroll_pin.badge_text(),
                 });
                 continue;
             }
@@ -1626,6 +1698,8 @@ impl OverlayState {
                 revealed_chars: rev,
                 effective_font_size: eff_sz,
                 centered: false,
+                scroll_pin: scroll_pin.as_str(),
+                pin_badge: scroll_pin.badge_text(),
             });
         }
 
@@ -1694,24 +1768,27 @@ impl OverlayState {
             }
         }
 
-        // Update spring-smoothed visual rects
+        // Update spring-smoothed visual rects (0% spring lag on rigid window drags & content scrolls!)
         for s in &mut solved {
             if s.visible
-                && let Some(pl) = &s.placement {
-                    let cr = pl.card_rect.to_arr();
-                    if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == s.ann_id) {
-                        let anim = ann.anim_card.get_or_insert([
-                            cr[0] as f64,
-                            cr[1] as f64,
-                            cr[2] as f64,
-                            cr[3] as f64,
-                        ]);
+                && let Some(pl) = &s.placement
+            {
+                let cr = pl.card_rect.to_arr();
+                if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == s.ann_id) {
+                    let target_arr = [cr[0] as f64, cr[1] as f64, cr[2] as f64, cr[3] as f64];
+                    if ann.rigid_snap {
+                        ann.anim_card = Some(target_arr);
+                        ann.rigid_snap = false;
+                        s.anim_card = Some(target_arr);
+                    } else {
+                        let anim = ann.anim_card.get_or_insert(target_arr);
                         for i in 0..4 {
-                            anim[i] += (cr[i] as f64 - anim[i]) * 0.28;
+                            anim[i] += (target_arr[i] - anim[i]) * 0.28;
                         }
                         s.anim_card = Some(*anim);
                     }
                 }
+            }
         }
 
         if !dead_ids.is_empty() {
@@ -1753,6 +1830,8 @@ impl OverlayState {
                 card_rect: s.placement.as_ref().map(|p| p.card_rect.to_arr()),
                 arrow_from: s.placement.as_ref().map(|p| p.arrow_from),
                 arrow_to: s.placement.as_ref().map(|p| p.arrow_to),
+                scroll_pin: s.scroll_pin,
+                pin_badge: s.pin_badge,
             })
             .collect();
         json!({
@@ -1873,7 +1952,7 @@ mod tests {
                     rel_rect: None,
                     anchor: Some("center".into()),
                     target_style: None,
-                    obstacles: None,
+                    obstacles: None, clip_rect: None,
                     title: Some("NAV".into()),
                     text: Some("Check the second invoice".into()),
                     style: Some("info".into()),
@@ -1920,7 +1999,7 @@ mod tests {
                     rel_rect: None,
                     anchor: None,
                     target_style: None,
-                    obstacles: None,
+                    obstacles: None, clip_rect: None,
                     title: Some(format!("PT {i}")),
                     text: Some("Initial chunk ".into()),
                     style: Some("action".into()),
@@ -1986,7 +2065,7 @@ mod tests {
                 rel_rect: None,
                 anchor: Some("center".into()),
                 target_style: None,
-                obstacles: None,
+                obstacles: None, clip_rect: None,
                 title: Some("MAXIMIZED".into()),
                 text: Some("Short arrow near target instead of far corner!".into()),
                 style: Some("info".into()),
@@ -2189,7 +2268,7 @@ mod tests {
                     rel_rect: None,
                     anchor: None,
                     target_style: None,
-                    obstacles: None,
+                    obstacles: None, clip_rect: None,
                     title: Some(format!("POINT #{i}")),
                     text: Some("All four cards point at the exact same pixel while cards never overlap.".into()),
                     style: Some("info".into()),
@@ -2242,7 +2321,7 @@ mod tests {
                 rel_rect: Some([0.2, 0.4, 0.5, 0.5]),
                 anchor: None,
                 target_style: Some("underline".into()),
-                obstacles: None,
+                obstacles: None, clip_rect: None,
                 title: Some("METRIC".into()),
                 text: Some("Important line underlined".into()),
                 style: Some("warn".into()),
@@ -2678,5 +2757,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn t1_t6_scroll_delta_pins_edges_and_snaps_rigidly_with_zero_spring_lag() {
+        let plat = MockPlatform::new(Rect::new(100, 100, 1200, 800));
+        let mut st = OverlayState::new(PathBuf::from("/tmp/sideline-scroll-test.json"));
+        st.upsert(
+            PointRequest {
+                id: Some("tracked-field".into()),
+                kind: Some("callout".into()),
+                focal_point: Some([500, 300]),
+                clip_rect: Some([100, 160, 1000, 700]),
+                text: Some("Font Family".into()),
+                ..Default::default()
+            },
+            &plat,
+        )
+        .unwrap();
+        st.recompute_scene(&plat);
+        assert_eq!(st.solved[0].scroll_pin, "");
+        assert_eq!(st.solved[0].pin_badge, None);
+
+        // Scroll content UP by 220 px -> target moves from y=300 to y=80 (above clip.y=160)
+        assert!(st.apply_scroll_delta("tracked-field", 0, -220));
+        st.recompute_scene(&plat);
+        assert_eq!(st.solved[0].scroll_pin, "top");
+        assert_eq!(st.solved[0].pin_badge, Some("↑ Scrolled out of view"));
+        // Rigid snap: anim_card matches placement.card_rect with ZERO spring lag!
+        let pl_r = st.solved[0].placement.as_ref().unwrap().card_rect.to_arr();
+        let anim = st.solved[0].anim_card.unwrap();
+        assert!((anim[0] - pl_r[0] as f64).abs() < 0.01 && (anim[1] - pl_r[1] as f64).abs() < 0.01);
+
+        // Scroll back DOWN by 220 px -> cleanly re-enters scrollport!
+        assert!(st.apply_scroll_delta("tracked-field", 0, 220));
+        st.recompute_scene(&plat);
+        assert_eq!(st.solved[0].scroll_pin, "");
+        assert_eq!(st.solved[0].pin_badge, None);
     }
 }

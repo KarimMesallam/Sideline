@@ -13,6 +13,8 @@ license = "MIT"
 base64 = "0.22"
 cpal = "0.15"
 jpeg-encoder = "0.6"
+realfft = "3"
+rustfft = "6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sideline-policy = { path = "crates/sideline-policy" }

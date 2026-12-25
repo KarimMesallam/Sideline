@@ -77,6 +77,84 @@ pub fn inside_rect(inner: Rect, outer: Rect, margin: i32) -> bool {
         && inner.bottom() <= outer.bottom() - margin
 }
 
+/// Direction in which a content-anchored target has scrolled past its scrollport (`R_clip`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScrollEdgePin {
+    #[default]
+    None,
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl ScrollEdgePin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    pub fn badge_text(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Top => Some("↑ Scrolled out of view"),
+            Self::Bottom => Some("↓ Scrolled out of view"),
+            Self::Left => Some("← Scrolled out of view"),
+            Self::Right => Some("→ Scrolled out of view"),
+        }
+    }
+}
+
+/// Clips a tracked `target` against its active scrollport `clip` (`R_clip`).
+/// When the target scrolls outside `clip`, pins the beacon cleanly to the nearest
+/// scrollport boundary edge and reports the 4-way `ScrollEdgePin` direction.
+pub fn clip_target_to_scrollport(target: Rect, clip: Rect) -> (Rect, ScrollEdgePin) {
+    if clip.w < 32 || clip.h < 32 {
+        return (target, ScrollEdgePin::None);
+    }
+    let cx = target.cx();
+    let cy = target.cy();
+    let inset = 10;
+    let clamped_x = cx.clamp(clip.x + inset, (clip.right() - inset).max(clip.x + inset));
+    let clamped_y = cy.clamp(clip.y + inset, (clip.bottom() - inset).max(clip.y + inset));
+
+    let dx_out = if cx < clip.x {
+        clip.x - cx
+    } else if cx > clip.right() {
+        cx - clip.right()
+    } else {
+        0
+    };
+    let dy_out = if cy < clip.y {
+        clip.y - cy
+    } else if cy > clip.bottom() {
+        cy - clip.bottom()
+    } else {
+        0
+    };
+
+    if dx_out == 0 && dy_out == 0 {
+        return (target, ScrollEdgePin::None);
+    }
+
+    if dy_out >= dx_out {
+        if cy < clip.y {
+            (Rect::new(clamped_x - 8, clip.y + 4, 16, 16), ScrollEdgePin::Top)
+        } else {
+            (Rect::new(clamped_x - 8, clip.bottom() - 20, 16, 16), ScrollEdgePin::Bottom)
+        }
+    } else if cx < clip.x {
+        (Rect::new(clip.x + 4, clamped_y - 8, 16, 16), ScrollEdgePin::Left)
+    } else {
+        (Rect::new(clip.right() - 20, clamped_y - 8, 16, 16), ScrollEdgePin::Right)
+    }
+}
+
 pub fn clamp_rect(r: Rect, bounds: Rect, margin: i32) -> Rect {
     let min_x = bounds.x + margin;
     let min_y = bounds.y + margin;
@@ -862,5 +940,36 @@ mod tests {
         let grid2 = BusyGrid { cols: 48, rows: 24, cells: cells2 };
         let (_r2, z2) = solve_bubble_stack_origin_sticky((420, 140), work, &[], Some(&grid2), "auto", Some(z1));
         assert_eq!(z2, "top-right");
+    }
+
+    #[test]
+    fn t1_scrollport_4way_edge_pinning_top_bottom_left_right_and_reentry() {
+        // Scrollport inset below a 64px sticky header: [100, 164, 1000, 700]
+        let clip = Rect::new(100, 164, 1000, 700);
+        // Inside viewport -> no pin
+        let inside = Rect::new(400, 320, 120, 36);
+        let (r_in, p_in) = clip_target_to_scrollport(inside, clip);
+        assert_eq!(p_in, ScrollEdgePin::None);
+        assert_eq!(r_in, inside);
+
+        // Scrolled above sticky header -> Top edge pin
+        let above = Rect::new(400, 110, 120, 36);
+        let (r_top, p_top) = clip_target_to_scrollport(above, clip);
+        assert_eq!(p_top, ScrollEdgePin::Top);
+        assert_eq!(p_top.badge_text(), Some("↑ Scrolled out of view"));
+        assert!((r_top.y - (clip.y + 4)).abs() <= 2);
+
+        // Scrolled below bottom -> Bottom edge pin
+        let below = Rect::new(400, 920, 120, 36);
+        let (r_bot, p_bot) = clip_target_to_scrollport(below, clip);
+        assert_eq!(p_bot, ScrollEdgePin::Bottom);
+        assert_eq!(p_bot.badge_text(), Some("↓ Scrolled out of view"));
+        assert!((r_bot.bottom() - (clip.bottom() - 4)).abs() <= 2);
+
+        // Scrolled left / right
+        let left = Rect::new(10, 400, 40, 30);
+        assert_eq!(clip_target_to_scrollport(left, clip).1, ScrollEdgePin::Left);
+        let right = Rect::new(1180, 400, 40, 30);
+        assert_eq!(clip_target_to_scrollport(right, clip).1, ScrollEdgePin::Right);
     }
 }

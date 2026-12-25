@@ -111,6 +111,10 @@ pub struct SpatialPointerSpec {
     /// so sibling cards & bubbles never cover this input field or button.
     #[serde(skip)]
     pub protect_rect: Option<[i32; 4]>,
+    /// Populated by Tier 1 UIA scrollport discovery (`R_clip` `[x,y,w,h]` in screen coords)
+    /// for 4-way edge pinning (`↑/↓/←/→ Scrolled out of view`) during live scrolling.
+    #[serde(skip)]
+    pub clip_rect: Option<[i32; 4]>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -134,18 +138,21 @@ pub struct ChatTurn {
 }
 
 /// Calls any OpenAI-compatible `/chat/completions` endpoint with live SSE streaming (`stream: true`),
-/// invoking `on_live_bubble(partial_text)` as soon as the first visible bubble tokens arrive!
+/// invoking `on_live_bubble(partial_text)` as soon as the first visible bubble tokens arrive and
+/// `on_live_pointer(index, ptr)` as soon as each pointer object `{...}` finishes streaming!
 /// Automatically falls back to non-streaming JSON if the server returns `application/json`.
-pub fn query_brain_streaming<F>(
+pub fn query_brain_streaming<F, P>(
     cfg: &BrainConfig,
     system_prompt: &str,
     history: &[ChatTurn],
     user_text: &str,
     jpeg_base64: Option<&str>,
     mut on_live_bubble: F,
+    mut on_live_pointer: P,
 ) -> Result<(SpatialReply, String, bool, bool), String>
 where
     F: FnMut(&str),
+    P: FnMut(usize, SpatialPointerSpec),
 {
     let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
     let mut messages: Vec<Value> = vec![json!({ "role": "system", "content": system_prompt })];
@@ -199,6 +206,7 @@ where
         let mut reader = BufReader::new(resp.into_reader());
         let mut accum = String::new();
         let mut last_emitted = String::new();
+        let mut emitted_ptrs = 0usize;
         let mut line = String::new();
         loop {
             line.clear();
@@ -230,6 +238,13 @@ where
                 {
                     on_live_bubble(&partial);
                     last_emitted = partial;
+                }
+                if delta.contains('}') {
+                    let done_ptrs = extract_completed_pointers(&accum);
+                    while emitted_ptrs < done_ptrs.len() {
+                        on_live_pointer(emitted_ptrs, done_ptrs[emitted_ptrs].clone());
+                        emitted_ptrs += 1;
+                    }
                 }
             }
         }
@@ -314,6 +329,76 @@ pub fn extract_live_first_bubble(raw_so_far: &str) -> Option<String> {
     }
     let clean = out.trim_start();
     if clean.is_empty() { None } else { Some(clean.to_string()) }
+}
+
+/// Incrementally extracts every completed `{...}` pointer object inside `"pointers":[...]`
+/// from an in-progress SSE JSON stream so multi-pointer replies appear one-by-one (~1.5 s first
+/// callout) instead of blocking until the entire JSON finishes!
+pub fn extract_completed_pointers(raw_so_far: &str) -> Vec<SpatialPointerSpec> {
+    let s = if let Some(think_start) = raw_so_far.find("<think>") {
+        if let Some(think_end) = raw_so_far[think_start..].find("</think>") {
+            raw_so_far[think_start + think_end + "</think>".len()..].trim_start()
+        } else {
+            return Vec::new();
+        }
+    } else {
+        raw_so_far.trim_start()
+    };
+    let Some(p_idx) = s.find("\"pointers\"") else {
+        return Vec::new();
+    };
+    let after_key = &s[p_idx + "\"pointers\"".len()..];
+    let Some(arr_idx) = after_key.find('[') else {
+        return Vec::new();
+    };
+    let body = &after_key[arr_idx + 1..];
+    let bytes = body.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut depth = 0i32;
+    let mut obj_start: Option<usize> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => {
+                if depth == 0 {
+                    obj_start = Some(i);
+                }
+                depth += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0
+                    && let Some(st) = obj_start.take()
+                    && let Ok(mut ptr) = serde_json::from_str::<SpatialPointerSpec>(&body[st..=i])
+                {
+                    normalize_pointer_coords(&mut ptr);
+                    if ptr.rel_point.is_some() || ptr.rel_rect.is_some() {
+                        out.push(ptr);
+                    }
+                }
+            }
+            b']' if depth == 0 => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    out
 }
 
 /// Refines a single pointer target coordinate using a dedicated GUI-grounding model
@@ -409,6 +494,7 @@ pub fn refine_pointer_with_grounder(
             target_style: None,
             style: None,
             protect_rect: None,
+            clip_rect: None,
         };
         normalize_pointer_coords(&mut p);
         return Ok(p.rel_point);
@@ -574,5 +660,19 @@ mod tests {
         let dup = "{\"bubbles\":[\"Not visible.\"],\"pointers\":[]}\n\n{\"bubbles\":[\"Duplicate\"],\"pointers\":[]}";
         let (r2, ok2) = parse_spatial_reply_checked(dup);
         assert!(ok2 && r2.bubbles == vec!["Not visible."] && r2.pointers.is_empty());
+    }
+
+    #[test]
+    fn incremental_sse_pointer_extractor_streams_one_by_one() {
+        let partial1 = r#"{"bubbles":[],"pointers":[{"rel_point":[0.25,0.40],"text":"Wake Word"}"#;
+        let p1 = extract_completed_pointers(partial1);
+        assert_eq!(p1.len(), 1);
+        assert_eq!(p1[0].text, "Wake Word");
+
+        let partial2 = r#"{"bubbles":[],"pointers":[{"rel_point":[0.25,0.40],"text":"Wake Word"},{"rel_point":[500,600],"text":"STT Endpoint"},{"rel_point":[0.8"#;
+        let p2 = extract_completed_pointers(partial2);
+        assert_eq!(p2.len(), 2);
+        assert_eq!(p2[1].text, "STT Endpoint");
+        assert!((p2[1].rel_point.unwrap()[0] - 0.5).abs() < 1e-4);
     }
 }

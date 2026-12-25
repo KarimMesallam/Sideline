@@ -587,6 +587,7 @@ impl BrainService {
             .clone();
         let screen_changed =
             !prev_fg_sig.is_empty() && !cur_fg_sig.is_empty() && prev_fg_sig != cur_fg_sig;
+        let fg_hwnd = fg_win.as_ref().map(|(h, _)| *h);
         let fg_rect = fg_win.map(|(_, wi)| wi.rect);
         let crop_rect = if want_image {
             choose_capture_region(fg_rect, vscreen, &query)
@@ -805,13 +806,21 @@ impl BrainService {
         };
         let _ = scrubbed_secrets;
 
-        // Live SSE streaming: pop up & stream the first bubble directly onto the overlay
-        // as tokens arrive (zero focus steal, cuts perceived latency to true TTFT!).
+        // Live SSE streaming: pop up & stream the first bubble AND stream pointers one-by-one
+        // as each `{...}` object completes (cuts multi-pointer first-callout wait from ~5-6s -> ~1.5s!).
+        let reply_seq = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.reply_seq += 1;
+            g.reply_seq
+        };
         let t_llm = Instant::now();
-        let mut ttft_ms: Option<u64> = None;
+        let ttft_ms = std::cell::Cell::new(None::<u64>);
         let mut live_bubble_id: Option<String> = None;
         let mut live_bubble_zone: Option<String> = None;
+        let mut live_ptrs_streamed = 0usize;
+        let cleared_during_stream = std::cell::Cell::new(false);
         let mut last_live_push = Instant::now() - Duration::from_secs(1);
+        let allow_live_ptr_stream = want_image && query_wants_spatial(&query);
 
         let llm_res = query_brain_streaming(
             &cfg,
@@ -820,17 +829,18 @@ impl BrainService {
             &final_payload,
             frame_b64.as_deref(),
             |partial| {
-                if ttft_ms.is_none() {
+                if ttft_ms.get().is_none() {
                     let first_ms = t_start.elapsed().as_millis() as u64;
-                    ttft_ms = Some(first_ms);
+                    ttft_ms.set(Some(first_ms));
                     self.log_event(
                         "STREAM",
                         "info",
                         format!("turn=#{turn_id} first bubble token rendered (TTFT={first_ms}ms)"),
                     );
                     let mut st = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
-                    if clear_first {
+                    if clear_first && !cleared_during_stream.get() {
                         st.clear_for_next_request();
+                        cleared_during_stream.set(true);
                     }
                     if let Ok(v) = st.say(
                         SayRequest {
@@ -874,6 +884,66 @@ impl BrainService {
                     last_live_push = Instant::now();
                 }
             },
+            |idx, mut ptr| {
+                if !allow_live_ptr_stream || idx >= 12 {
+                    return;
+                }
+                if let Some(cr) = crop_rect
+                    && let Some(rp) = ptr.rel_point
+                {
+                    ptr.rel_point = Some(remap_crop_norm_to_screen(cr, vscreen, rp[0], rp[1]));
+                    ptr.window = None;
+                }
+                let body = if !ptr.text.trim().is_empty() {
+                    ptr.text.trim().to_string()
+                } else if !ptr.title.trim().is_empty() {
+                    ptr.title.trim().to_string()
+                } else {
+                    "Here".into()
+                };
+                if ttft_ms.get().is_none() {
+                    let first_ms = t_start.elapsed().as_millis() as u64;
+                    ttft_ms.set(Some(first_ms));
+                    self.log_event(
+                        "STREAM",
+                        "info",
+                        format!("turn=#{turn_id} first live pointer #{idx} rendered (TTFT={first_ms}ms): \"{body}\""),
+                    );
+                }
+                let mut st = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
+                if clear_first && !cleared_during_stream.get() {
+                    st.clear_for_next_request();
+                    cleared_during_stream.set(true);
+                }
+                let _ = st.upsert(
+                    PointRequest {
+                        id: Some(format!("brain-ptr-{reply_seq}-{idx}")),
+                        kind: Some("callout".into()),
+                        hwnd: None,
+                        window: None,
+                        target_rect: None,
+                        focal_point: None,
+                        rel_point: ptr.rel_point,
+                        rel_rect: ptr.rel_rect,
+                        anchor: None,
+                        target_style: ptr.target_style.clone(),
+                        obstacles: None,
+                        clip_rect: fg_rect.map(|r| r.to_arr()),
+                        title: None,
+                        text: Some(body),
+                        style: ptr.style.clone().or_else(|| Some("action".into())),
+                        prefer: None,
+                        stream_cps: Some(0.0),
+                        pulse: Some(true),
+                        ttl_ms: None,
+                        retention: Some("until_next".into()),
+                    },
+                    self.plat.as_ref(),
+                );
+                drop(st);
+                (self.on_dirty)();
+                live_ptrs_streamed += 1;
+            },
         );
         let llm_total_ms = t_llm.elapsed().as_millis() as u64;
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
@@ -904,7 +974,7 @@ impl BrainService {
                     outcome: if is_to { TurnOutcome::Timeout } else { TurnOutcome::Error },
                     capture_ms,
                     context_ms,
-                    ttft_ms,
+                    ttft_ms: ttft_ms.get(),
                     llm_total_ms,
                     render_ms: 0,
                     e2e_ms: t_start.elapsed().as_millis() as u64,
@@ -975,7 +1045,9 @@ impl BrainService {
 
             // Run fast CPU Tier-2 OCR + Tier-1 UIA across ALL pointers (up to 12),
             // while capping slow GPU UI-Venus fallback calls at <= 3 per turn!
-            for ptr in reply.pointers.iter_mut().take(12) {
+            // On multi-pointer turns, push each refined pointer live immediately as it finishes!
+            let multi_ptr = reply.pointers.len() > 1;
+            for (ptr_idx, ptr) in reply.pointers.iter_mut().take(12).enumerate() {
                 let lbl = if !ptr.text.trim().is_empty() {
                     ptr.text.trim().to_string()
                 } else if !ptr.title.trim().is_empty() {
@@ -1108,6 +1180,9 @@ impl BrainService {
                             if uia_hit.rect.w <= 720 && uia_hit.rect.h <= 220 {
                                 ptr.protect_rect = Some(uia_hit.rect.to_arr());
                             }
+                            if let Some(cr) = uia_hit.clip_rect {
+                                ptr.clip_rect = Some(cr.to_arr());
+                            }
                             self.log_event(
                                 "GROUNDER",
                                 "info",
@@ -1124,6 +1199,38 @@ impl BrainService {
                         }
                     }
                 }
+
+                // Live one-by-one refinement update on multi-pointer turns (zero waiting for all 9!)
+                if multi_ptr {
+                    let mut st = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = st.upsert(
+                        PointRequest {
+                            id: Some(format!("brain-ptr-{reply_seq}-{ptr_idx}")),
+                            kind: Some("callout".into()),
+                            hwnd: None,
+                            window: None,
+                            target_rect: None,
+                            focal_point: None,
+                            rel_point: ptr.rel_point,
+                            rel_rect: ptr.rel_rect,
+                            anchor: None,
+                            target_style: ptr.target_style.clone(),
+                            obstacles: ptr.protect_rect.map(|r| vec![r]),
+                            clip_rect: ptr.clip_rect.or_else(|| fg_rect.map(|r| r.to_arr())),
+                            title: None,
+                            text: Some(lbl.clone()),
+                            style: ptr.style.clone().or_else(|| Some("action".into())),
+                            prefer: None,
+                            stream_cps: Some(0.0),
+                            pulse: Some(true),
+                            ttl_ms: None,
+                            retention: Some("until_next".into()),
+                        },
+                        self.plat.as_ref(),
+                    );
+                    drop(st);
+                    (self.on_dirty)();
+                }
             }
             grounder_ms = t_g.elapsed().as_millis() as u64;
         }
@@ -1139,24 +1246,21 @@ impl BrainService {
 
         // Render finalized spatial bubbles + pointers directly in-process (< 1 ms!)
         let t_ren = Instant::now();
-        let reply_seq = {
-            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            g.reply_seq += 1;
-            g.reply_seq
-        };
         let rendered_ptrs = self.render_spatial_reply(
             &reply,
             &profile,
-            clear_first || live_bubble_id.is_some(),
+            clear_first || live_bubble_id.is_some() || live_ptrs_streamed > 0,
             retention,
             ttl_ms,
             reply_seq,
-            live_bubble_id.is_some(),
+            live_bubble_id.is_some() || live_ptrs_streamed > 0,
             live_bubble_zone.as_deref(),
+            fg_hwnd,
+            fg_rect,
         );
         let render_ms = t_ren.elapsed().as_millis() as u64;
         let e2e_ms = t_start.elapsed().as_millis() as u64;
-        let final_ttft = ttft_ms.unwrap_or(e2e_ms);
+        let final_ttft = ttft_ms.get().unwrap_or(e2e_ms);
         self.log_event(
             "OVERLAY",
             "info",
@@ -1252,6 +1356,8 @@ impl BrainService {
         reply_seq: u64,
         already_streamed_live: bool,
         locked_zone: Option<&str>,
+        fg_hwnd: Option<i64>,
+        fg_rect: Option<crate::layout::Rect>,
     ) -> usize {
         let mut st = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
         if clear_first {
@@ -1324,30 +1430,66 @@ impl BrainService {
             } else {
                 Some(all_protect_rects.clone())
             };
-            let make_req = |win: Option<String>| PointRequest {
+            let vscreen_r = self.plat.virtual_screen_rect();
+            // Anchor pointer to foreground window whenever the point lies inside `fg_rect`
+            // so it automatically follows window drags (0% lag!) AND content scrolling (`R_clip`).
+            let (anchor_hwnd, mapped_rel_pt) = if ptr.window.is_none()
+                && let Some(fh) = fg_hwnd
+                && let Some(fr) = fg_rect
+                && let Some(rp) = ptr.rel_point
+                && fr.w >= 120
+                && fr.h >= 120
+            {
+                let sx = vscreen_r.x as f32 + rp[0] * vscreen_r.w as f32;
+                let sy = vscreen_r.y as f32 + rp[1] * vscreen_r.h as f32;
+                if sx >= fr.x as f32
+                    && sx <= fr.right() as f32
+                    && sy >= fr.y as f32
+                    && sy <= fr.bottom() as f32
+                {
+                    let lu = ((sx - fr.x as f32) / fr.w as f32).clamp(0.0, 1.0);
+                    let lv = ((sy - fr.y as f32) / fr.h as f32).clamp(0.0, 1.0);
+                    (Some(fh), Some([lu, lv]))
+                } else {
+                    (None, ptr.rel_point)
+                }
+            } else {
+                (None, ptr.rel_point)
+            };
+            let clip_for_ptr = ptr.clip_rect.or_else(|| {
+                if anchor_hwnd.is_some() {
+                    fg_rect.map(|r| r.to_arr())
+                } else {
+                    None
+                }
+            });
+            let make_req = |win: Option<String>, use_hwnd: Option<i64>, rp: Option<[f32; 2]>| PointRequest {
                 id: Some(format!("brain-ptr-{reply_seq}-{i}")),
                 kind: Some("callout".into()),
-                hwnd: None,
+                hwnd: use_hwnd,
                 window: win,
                 target_rect: None,
                 focal_point: None,
-                rel_point: ptr.rel_point,
+                rel_point: rp,
                 rel_rect: ptr.rel_rect,
                 anchor: None,
                 target_style: ptr.target_style.clone(),
                 obstacles: obs.clone(),
+                clip_rect: clip_for_ptr,
                 title: title_opt.clone(),
                 text: Some(body_text.clone()),
                 style: ptr.style.clone().or_else(|| Some("action".into())),
                 prefer: None,
-                stream_cps: None,
+                stream_cps: if already_streamed_live { Some(0.0) } else { None },
                 pulse: Some(true),
                 ttl_ms,
                 retention: ret_str.clone(),
             };
             // Never silently drop a valid normalized pointer if the model hallucinated an imperfect window title!
-            let ok = st.upsert(make_req(ptr.window.clone()), self.plat.as_ref()).is_ok()
-                || (ptr.window.is_some() && st.upsert(make_req(None), self.plat.as_ref()).is_ok());
+            let ok = st
+                .upsert(make_req(ptr.window.clone(), anchor_hwnd, mapped_rel_pt), self.plat.as_ref())
+                .is_ok()
+                || st.upsert(make_req(None, None, ptr.rel_point), self.plat.as_ref()).is_ok();
             if ok {
                 rendered_ptrs += 1;
             }
@@ -1476,12 +1618,10 @@ pub fn summarize_reply_for_history(reply: &SpatialReply, raw_fallback: &str) -> 
     }
 }
 
-/// Deterministic UX declutter so Sideline shows pointers and bubbles ONLY when genuinely needed:
-/// - Strips unsolicited pointers on pure conversational/meta questions ("can you hear me?", "Perfect.", "flag this").
-/// - Strips redundant filler bubbles ("Here is the Search icon.") on pure "point to X" requests when pointers are present.
-pub fn declutter_spatial_reply(query: &str, reply: &mut SpatialReply) {
+/// Returns `true` when the user query expresses spatial/pointing/screen-lookup intent.
+pub fn query_wants_spatial(query: &str) -> bool {
     let low = query.trim().to_ascii_lowercase();
-    let wants_spatial = [
+    [
         "point", "where", "show", "highlight", "locate", "find", "click", "here", "this page",
         "on screen", "on my screen", "settings", "field", "button", "slider", "dropdown", "icon",
         "tab", "menu", "message", "commit", "section", "header", "bar", "taskbar", "error", "chart",
@@ -1489,7 +1629,15 @@ pub fn declutter_spatial_reply(query: &str, reply: &mut SpatialReply) {
         "these", "those",
     ]
     .iter()
-    .any(|kw| low.contains(kw));
+    .any(|kw| low.contains(kw))
+}
+
+/// Deterministic UX declutter so Sideline shows pointers and bubbles ONLY when genuinely needed:
+/// - Strips unsolicited pointers on pure conversational/meta questions ("can you hear me?", "Perfect.", "flag this").
+/// - Strips redundant filler bubbles ("Here is the Search icon.") on pure "point to X" requests when pointers are present.
+pub fn declutter_spatial_reply(query: &str, reply: &mut SpatialReply) {
+    let low = query.trim().to_ascii_lowercase();
+    let wants_spatial = query_wants_spatial(query);
 
     // 1. If the user asked a pure conversational/meta follow-up, NEVER spam unsolicited pointers!
     if !wants_spatial && !reply.pointers.is_empty() {
@@ -1739,7 +1887,7 @@ mod tests {
                     window: None,
                     target_style: Some("beacon".into()),
                     style: Some("info".into()),
-                    protect_rect: None,
+                    protect_rect: None, clip_rect: None,
                 },
                 llm::SpatialPointerSpec {
                     text: "Theme".into(),
@@ -1749,7 +1897,7 @@ mod tests {
                     window: None,
                     target_style: Some("beacon".into()),
                     style: Some("info".into()),
-                    protect_rect: None,
+                    protect_rect: None, clip_rect: None,
                 },
             ],
             speak: None,
@@ -1793,13 +1941,13 @@ mod tests {
                 window: None,
                 target_style: Some("beacon".into()),
                 style: Some("danger".into()),
-                protect_rect: None,
+                protect_rect: None, clip_rect: None,
             }],
             speak: None,
             retention: None,
             ttl_ms: None,
         };
-        brain.render_spatial_reply(&r1, &ambient, true, Retention::UntilDismissed, None, 1, false, None);
+        brain.render_spatial_reply(&r1, &ambient, true, Retention::UntilDismissed, None, 1, false, None, None, None);
 
         // Turn 2: until_next reply -> must NOT clear Turn 1's pinned bubble or pointer!
         let r2 = SpatialReply {
@@ -1809,7 +1957,7 @@ mod tests {
             retention: None,
             ttl_ms: None,
         };
-        brain.render_spatial_reply(&r2, &ambient, true, Retention::UntilNext, None, 2, false, None);
+        brain.render_spatial_reply(&r2, &ambient, true, Retention::UntilNext, None, 2, false, None, None, None);
         assert_eq!(ov.lock().unwrap_or_else(|e| e.into_inner()).annotations.len(), 3);
 
         // Turn 3: timed reply -> replaces Turn 2's until_next, STILL preserves Turn 1's pinned items!
@@ -1820,7 +1968,7 @@ mod tests {
             retention: None,
             ttl_ms: None,
         };
-        brain.render_spatial_reply(&r3, &ambient, true, Retention::Timed, Some(15_000), 3, false, None);
+        brain.render_spatial_reply(&r3, &ambient, true, Retention::Timed, Some(15_000), 3, false, None, None, None);
         let st = ov.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(st.annotations.len(), 3);
         assert_eq!(
@@ -1910,7 +2058,7 @@ mod tests {
                 window: None,
                 target_style: None,
                 style: None,
-                protect_rect: None,
+                protect_rect: None, clip_rect: None,
             }],
             speak: None,
             retention: None,
@@ -1929,7 +2077,7 @@ mod tests {
                 window: None,
                 target_style: None,
                 style: None,
-                protect_rect: None,
+                protect_rect: None, clip_rect: None,
             }],
             speak: None,
             retention: None,

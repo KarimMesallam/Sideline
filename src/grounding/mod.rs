@@ -11,6 +11,7 @@
 
 #[cfg(windows)]
 pub mod ocr_snap;
+pub mod tracker;
 #[cfg(windows)]
 pub mod uia;
 
@@ -33,6 +34,7 @@ pub struct SnapResult {
     pub screen_x: f32,
     pub screen_y: f32,
     pub rect: Rect,
+    pub clip_rect: Option<Rect>,
     pub tier: &'static str,
     pub label: String,
     pub is_enabled: bool,
@@ -235,6 +237,7 @@ pub fn match_ocr_target(
                     (x1 - x0).max(1.0).round() as i32,
                     (y1 - y0).max(1.0).round() as i32,
                 ),
+                clip_rect: None,
                 tier: "ocr",
                 label: matched_lbl,
                 is_enabled: true,

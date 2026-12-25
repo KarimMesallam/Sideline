@@ -33,13 +33,14 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationElement, TreeScope_Element, UIA_AutomationIdPropertyId,
     UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
     UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
-    UIA_DataItemControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
-    UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
-    UIA_IsControlElementPropertyId, UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId,
-    UIA_IsOffscreenPropertyId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
-    UIA_NamePropertyId, UIA_PaneControlTypeId, UIA_ProcessIdPropertyId,
-    UIA_RadioButtonControlTypeId, UIA_SliderControlTypeId, UIA_SpinnerControlTypeId,
-    UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
+    UIA_DataGridControlTypeId, UIA_DataItemControlTypeId, UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId, UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId,
+    UIA_ImageControlTypeId, UIA_IsControlElementPropertyId, UIA_IsEnabledPropertyId,
+    UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId, UIA_ListControlTypeId,
+    UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
+    UIA_PaneControlTypeId, UIA_ProcessIdPropertyId, UIA_RadioButtonControlTypeId,
+    UIA_SliderControlTypeId, UIA_SpinnerControlTypeId, UIA_SplitButtonControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TreeControlTypeId,
     UIA_TreeItemControlTypeId, UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -321,18 +322,24 @@ unsafe fn run_snap_cascade(
 ) -> Option<SnapResult> {
     let pt = POINT { x, y };
     let dpi_scale = monitor_dpi_scale(pt);
-    let win_area = target_window_area(pt);
+    let win_rect = target_window_rect(pt);
+    let win_area = win_rect.map_or(0, |r| (r.w as i64) * (r.h as i64));
     let hint_tokens = extract_target_tokens(hint_label);
 
     // Step 1 + 2: Direct hit + upward composite promotion
-    let direct_node = unsafe { uia.ElementFromPointBuildCache(pt, cache_req) }
-        .ok()
-        .and_then(|el| unsafe { promote_or_accept(uia, cache_req, el, win_area, dpi_scale) });
+    let direct_el = unsafe { uia.ElementFromPointBuildCache(pt, cache_req) }.ok();
+    let direct_node = direct_el
+        .as_ref()
+        .and_then(|el| unsafe { promote_or_accept(uia, cache_req, el.clone(), win_area, dpi_scale) });
 
     if let Some(ref node) = direct_node
         && (!prefer_form_control || is_form_input_control(node.ct))
     {
-        return Some(to_snap_result(node.clone(), 1.0));
+        let clip = direct_el
+            .as_ref()
+            .and_then(|el| unsafe { discover_scrollport_clip_rect(uia, cache_req, el, win_rect, dpi_scale) })
+            .or(win_rect);
+        return Some(to_snap_result(node.clone(), 1.0, clip));
     }
 
     // Step 1.5 (Form label -> input control promotion):
@@ -372,12 +379,14 @@ unsafe fn run_snap_cascade(
             let Ok(el) = (unsafe { uia.ElementFromPointBuildCache(probe_pt, cache_req) }) else {
                 continue;
             };
-            let Some(node) = (unsafe { promote_or_accept(uia, cache_req, el, win_area, dpi_scale) })
+            let Some(node) = (unsafe { promote_or_accept(uia, cache_req, el.clone(), win_area, dpi_scale) })
             else {
                 continue;
             };
             if is_form_input_control(node.ct) {
-                return Some(to_snap_result(node, 0.94));
+                let clip = unsafe { discover_scrollport_clip_rect(uia, cache_req, &el, win_rect, dpi_scale) }
+                    .or(win_rect);
+                return Some(to_snap_result(node, 0.94, clip));
             }
         }
     }
@@ -390,13 +399,13 @@ unsafe fn run_snap_cascade(
         (r1, r1), (-r1, r1), (r1, -r1), (-r1, -r1),
         (r2, 0), (-r2, 0), (0, r2), (0, -r2),
     ];
-    let mut best: Option<(f32, CachedNode)> = None;
+    let mut best: Option<(f32, CachedNode, IUIAutomationElement)> = None;
     for (dx, dy) in offsets {
         let probe_pt = POINT { x: x + dx, y: y + dy };
         let Ok(el) = (unsafe { uia.ElementFromPointBuildCache(probe_pt, cache_req) }) else {
             continue;
         };
-        let Some(node) = (unsafe { promote_or_accept(uia, cache_req, el, win_area, dpi_scale) }) else {
+        let Some(node) = (unsafe { promote_or_accept(uia, cache_req, el.clone(), win_area, dpi_scale) }) else {
             continue;
         };
         let ok_type = if prefer_form_control {
@@ -421,26 +430,111 @@ unsafe fn run_snap_cascade(
         if cost >= 85.0 {
             continue;
         }
-        if best.as_ref().is_none_or(|(bc, _)| cost < *bc) {
-            best = Some((cost, node));
+        if best.as_ref().is_none_or(|(bc, _, _)| cost < *bc) {
+            best = Some((cost, node, el));
         }
     }
-    if let Some((_, n)) = best {
-        return Some(to_snap_result(n, 0.88));
+    if let Some((_, n, el)) = best {
+        let clip = unsafe { discover_scrollport_clip_rect(uia, cache_req, &el, win_rect, dpi_scale) }
+            .or(win_rect);
+        return Some(to_snap_result(n, 0.88, clip));
     }
     // If we had a direct non-form interactive control (e.g. a button), keep it rather than dropping completely
     direct_node
         .filter(|n| is_interactive_control(n.ct))
-        .map(|n| to_snap_result(n, 0.85))
+        .map(|n| {
+            let clip = direct_el
+                .as_ref()
+                .and_then(|el| unsafe { discover_scrollport_clip_rect(uia, cache_req, el, win_rect, dpi_scale) })
+                .or(win_rect);
+            to_snap_result(n, 0.85, clip)
+        })
 }
 
-fn to_snap_result(node: CachedNode, score: f32) -> SnapResult {
+fn is_scrollport_container(ct: i32) -> bool {
+    matches!(
+        ct,
+        x if x == UIA_DocumentControlTypeId.0
+            || x == UIA_PaneControlTypeId.0
+            || x == UIA_ListControlTypeId.0
+            || x == UIA_TreeControlTypeId.0
+            || x == UIA_DataGridControlTypeId.0
+    )
+}
+
+/// Computes the active scrollport clipping rectangle `R_clip` for a snapped element by walking up
+/// at most 6 ancestors (zero persistent event sinks!) and checking for a sticky top header band.
+unsafe fn discover_scrollport_clip_rect(
+    uia: &IUIAutomation6,
+    cache_req: &IUIAutomationCacheRequest,
+    el: &IUIAutomationElement,
+    win_rect: Option<Rect>,
+    dpi_scale: f32,
+) -> Option<Rect> {
+    let walker = unsafe { uia.ControlViewWalker() }.ok()?;
+    let mut cur = el.clone();
+    let mut clip: Option<Rect> = None;
+    for _ in 0..6 {
+        let Ok(parent) = (unsafe { walker.GetParentElementBuildCache(&cur, cache_req) }) else {
+            break;
+        };
+        if let Some(pn) = unsafe { read_cached(&parent) }
+            && is_scrollport_container(pn.ct)
+            && !pn.is_offscreen
+            && pn.rect.w >= 180
+            && pn.rect.h >= 120
+        {
+            clip = Some(pn.rect);
+            break;
+        }
+        cur = parent;
+    }
+    let mut r = match (clip, win_rect) {
+        (Some(c), Some(w)) => {
+            let x0 = c.x.max(w.x);
+            let y0 = c.y.max(w.y);
+            let x1 = c.right().min(w.right());
+            let y1 = c.bottom().min(w.bottom());
+            if x1 - x0 >= 120 && y1 - y0 >= 80 {
+                Rect::new(x0, y0, x1 - x0, y1 - y0)
+            } else {
+                w
+            }
+        }
+        (Some(c), None) => c,
+        (None, Some(w)) => w,
+        (None, None) => return None,
+    };
+
+    // Sticky top header inset check (single one-shot probe at y_top + 24*s):
+    // If a wide banner/header spans >= 50% of scrollport width and <= 96*s tall, inset R_clip.y below it!
+    let probe = POINT {
+        x: r.cx(),
+        y: r.y + (24.0 * dpi_scale).round() as i32,
+    };
+    if let Ok(hdr_el) = unsafe { uia.ElementFromPointBuildCache(probe, cache_req) }
+        && let Some(hn) = unsafe { read_cached(&hdr_el) }
+        && !hn.is_offscreen
+        && hn.rect.y <= r.y + (16.0 * dpi_scale) as i32
+        && hn.rect.h <= (96.0 * dpi_scale) as i32
+        && hn.rect.w >= (r.w / 2)
+        && hn.rect.bottom() > r.y
+        && r.bottom() - hn.rect.bottom() >= 120
+    {
+        let new_y = hn.rect.bottom();
+        r = Rect::new(r.x, new_y, r.w, r.bottom() - new_y);
+    }
+    Some(r)
+}
+
+fn to_snap_result(node: CachedNode, score: f32, clip_rect: Option<Rect>) -> SnapResult {
     let cx = node.rect.x as f32 + node.rect.w as f32 * 0.5;
     let cy = node.rect.y as f32 + node.rect.h as f32 * 0.5;
     SnapResult {
         screen_x: cx,
         screen_y: cy,
         rect: node.rect,
+        clip_rect,
         tier: "uia",
         label: if !node.name.trim().is_empty() { node.name } else { node.auto_id },
         is_enabled: node.is_enabled,
@@ -460,11 +554,11 @@ fn monitor_dpi_scale(pt: POINT) -> f32 {
     1.0
 }
 
-fn target_window_area(pt: POINT) -> i64 {
+fn target_window_rect(pt: POINT) -> Option<Rect> {
     unsafe {
         let hwnd = WindowFromPoint(pt);
         if hwnd.0.is_null() {
-            return 0;
+            return None;
         }
         let root = GetAncestor(hwnd, GA_ROOT);
         let target = if root.0.is_null() { hwnd } else { root };
@@ -477,10 +571,14 @@ fn target_window_area(pt: POINT) -> i64 {
         )
         .is_ok()
         {
-            return ((r.right - r.left).max(0) as i64) * ((r.bottom - r.top).max(0) as i64);
+            let w = r.right - r.left;
+            let h = r.bottom - r.top;
+            if w > 0 && h > 0 {
+                return Some(Rect::new(r.left, r.top, w, h));
+            }
         }
     }
-    0
+    None
 }
 
 /// Adobe Acrobat / Reader DC Protected Mode guard: never touch UIA inside Acrobat when
