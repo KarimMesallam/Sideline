@@ -1,0 +1,9 @@
+[package]
+name = "sideline-policy"
+version = "0.1.0"
+edition = "2024"
+description = "Deterministic outside-the-model Rust security & taint policy gate for Sideline"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }

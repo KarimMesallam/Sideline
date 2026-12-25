@@ -234,6 +234,10 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     port = 18909
 
+    # Snapshot user's real config.json so live E2E tests NEVER pollute saved settings on disk.
+    cfg_path = Path(os.environ.get("APPDATA", "")) / "sideline" / "config.json" if os.environ.get("APPDATA") else None
+    cfg_backup = cfg_path.read_bytes() if (cfg_path and cfg_path.exists()) else None
+
     t_boot = time.perf_counter()
     daemon = subprocess.Popen([str(exe), "serve", "--port", str(port)], cwd=str(exe.parent))
     client = SidelineClient(f"http://127.0.0.1:{port}", port)
@@ -685,19 +689,29 @@ def main() -> int:
             user32.SetCursorPos(orig_cur.x, orig_cur.y)
         print("PASS check10b_hover_dismiss_all: X revealed on hover, click dismissed all cards cleanly")
 
-        # Check 11: Phase 1 Live DXGI Desktop Duplication Sensor + WinRT OCR + Bounded RAM Memory + Panic Wipe
-        sense_st = client.req("GET", "/sense/status")["sense"]
-        assert sense_st["mode"] == "always_on"
+        # Check 11: Phase 1 + Phase 2A Consent-First Boot, DXGI Capture, Privacy Exclusions & Panic Pause/Wipe
+        # Verify unconsented boot blocks Always-On & Mic/Loopback until explicit consent is given!
+        sense_st0 = client.req("GET", "/sense/status")["sense"]
+        if not client.health()["config"]["consent"]["always_on_consented"]:
+            assert sense_st0["mode"] == "on_demand" and sense_st0["paused"] is True, f"Expected consent-first on_demand+paused, got {sense_st0}"
+            try:
+                client.req("POST", "/sense/mode", {"mode": "always_on"})
+                raise AssertionError("Expected 403 for unconsented always_on")
+            except urllib.error.HTTPError as he:
+                assert he.code == 403
+        # Explicitly opt in to Always-On for DXGI frame test, then verify fresh 1920px capture & Panic Wipe
+        m_on = client.req("POST", "/sense/mode", {"mode": "always_on", "paused": False, "consent": True})
+        assert m_on["sense"]["mode"] == "always_on" and m_on["sense"]["paused"] is False
         frame_res = client.req("GET", "/context/frame?fresh=1")
         assert frame_res.get("ok") is True and frame_res["bytes"] > 5000 and frame_res["width"] <= 1920, f"DXGI frame failed: {frame_res}"
         ctx_res = client.req("GET", "/context/recent")
         assert ctx_res.get("ok") is True and len(ctx_res.get("sessions", [])) >= 1
-        # Switch to on_demand opt-out & verify panic wipe clears RAM to 0
-        m_res = client.req("POST", "/sense/mode", {"mode": "on_demand"})
-        assert m_res["sense"]["mode"] == "on_demand"
-        w_res = client.req("POST", "/sense/wipe", {})
-        assert w_res["sense"]["keyframes"] == 0 and w_res["sense"]["ram_bytes"] == 0
-        print(f"PASS check11_dxgi_sense_and_wipe: frame={frame_res['width']}x{frame_res['height']} ({frame_res['bytes']}B JPEG), timeline_len={len(ctx_res['timeline_text'])}, wipe=0B")
+        # Verify Panic Pause & Wipe clears RAM, transcripts, and pauses sensing in one shot!
+        pw = client.req("POST", "/panic_wipe", {})
+        assert pw.get("ok") is True and pw["sense"]["keyframes"] == 0 and pw["sense"]["ram_bytes"] == 0 and pw["sense"]["paused"] is True
+        # Restore unconsented default without persisting so user's saved config isn't polluted
+        client.configure(always_on_consented=False, sense_mode="on_demand", persist=False)
+        print(f"PASS check11_consent_dxgi_and_panic_wipe: frame={frame_res['width']}x{frame_res['height']} ({frame_res['bytes']}B JPEG), panic_wipe=0B+paused")
 
         # Check 12: Phase 2 Audio Wake-Word State Machine & Dual-Speaker Transcript + Phase 3 Modes + Auto-Discovery + Live Glimmer 512K Vision Q&A!
         tu = client.req("POST", "/audio/test_utterance", {"speaker": "Speaker", "text": "Can we ship Sideline today?"})
@@ -716,14 +730,19 @@ def main() -> int:
         st_can = client.req("GET", "/audio/status")["audio"]
         assert st_can["voice_state"] in ("cancelled", "idle") and st_can["follow_up_active"] is False
         print("PASS check12a_voice_state_machine: wake_armed->timeout & barge_in->cancelled verified")
-        # Switch to Meeting Copilot and verify hard invariants (visual_only + exclude_from_capture + loopback_enabled)
+        # Switch to Meeting Copilot and verify hard invariants (visual_only + exclude_from_capture + loopback gated on consent!)
+        client.configure(loopback_consented=True, persist=False)
         m_meet = client.req("POST", "/modes/active", {"id": "meeting"})
         assert m_meet["active_mode"]["id"] == "meeting"
         assert client.req("GET", "/audio/status")["audio"]["loopback_enabled"] is True
         assert client.health()["config"]["exclude_from_capture"] is True
+        client.configure(loopback_consented=False, persist=False)
         # Switch back to ambient + disable exclude_from_capture so final screenshot shows Glimmer's live answer!
         client.req("POST", "/modes/active", {"id": "ambient"})
         client.configure(exclude_from_capture=False)
+        # Verify Brain status reports Windows Credential Manager + 100% Local route class
+        bs_meta = client.req("GET", "/brain/status")
+        assert bs_meta["endpoint_class"] == "local_loopback" and bs_meta["secret_backend"] == "windows_credential_manager"
         disc = client.req("GET", "/brain/discover")
         providers = disc.get("providers", [])
         assert len(providers) >= 1, f"Expected local Strata/Glimmer auto-discovered, got {disc}"
@@ -796,6 +815,11 @@ def main() -> int:
             daemon.wait(timeout=4)
         except Exception:
             daemon.kill()
+        if cfg_path is not None:
+            if cfg_backup is not None:
+                cfg_path.write_bytes(cfg_backup)
+            elif cfg_path.exists():
+                cfg_path.unlink()
 
 
 if __name__ == "__main__":

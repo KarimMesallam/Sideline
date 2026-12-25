@@ -23,6 +23,8 @@ use std::time::Instant;
 pub struct SenseModeRequest {
     pub mode: Option<String>, // "always_on" | "on_demand"
     pub paused: Option<bool>,
+    #[serde(default)]
+    pub consent: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -39,17 +41,31 @@ pub struct SenseService {
 }
 
 impl SenseService {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(initial_mode: SenseMode) -> Arc<Self> {
+        Self::new_with_paused(initial_mode, false)
+    }
+
+    pub fn new_with_paused(initial_mode: SenseMode, initially_paused: bool) -> Arc<Self> {
+        let mut mem = EpisodicMemory::new(
+            initial_mode,
+            DEFAULT_MAX_RAM_BYTES,
+            DEFAULT_RETENTION_SECS,
+        );
+        mem.paused = initially_paused;
         Arc::new(Self {
-            mem: Mutex::new(EpisodicMemory::new(
-                initial_mode,
-                DEFAULT_MAX_RAM_BYTES,
-                DEFAULT_RETENTION_SECS,
-            )),
+            mem: Mutex::new(mem),
             stop: AtomicBool::new(false),
             capture_now: AtomicBool::new(false),
             capture_gen: AtomicU64::new(0),
         })
+    }
+
+    pub fn set_user_exclusions(&self, custom: &[String]) {
+        self.mem
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_user_exclusions(custom);
     }
 
     pub fn status_json(&self) -> Value {

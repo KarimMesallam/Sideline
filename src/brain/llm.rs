@@ -10,6 +10,8 @@ use std::time::Duration;
 pub struct BrainConfig {
     pub base_url: String,
     pub model: String,
+    /// Stored strictly in Windows Credential Manager (never serialized to `brain.json`).
+    #[serde(skip_serializing, default)]
     pub api_key: String,
     pub include_screen_image: bool,
     pub max_tokens: u32,

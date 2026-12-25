@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_QUICK_ASK_HOTKEY: &str = "Ctrl+Shift+Space";
 pub const CLEAR_SCREEN_HOTKEY: &str = "Ctrl+Alt+X";
+pub const PANIC_WIPE_HOTKEY: &str = "Ctrl+Alt+P";
 
 /// Win32 modifier bit flags (matches `MOD_ALT/CONTROL/SHIFT/WIN`).
 pub const HK_MOD_ALT: u32 = 0x0001;
@@ -73,6 +74,9 @@ pub fn parse_hotkey(spec: &str) -> Result<ParsedHotkey, String> {
     if canonical.eq_ignore_ascii_case(CLEAR_SCREEN_HOTKEY) {
         return Err(format!("'{canonical}' is reserved for Sideline Clear Screen"));
     }
+    if canonical.eq_ignore_ascii_case(PANIC_WIPE_HOTKEY) {
+        return Err(format!("'{canonical}' is reserved for Sideline Panic Pause & Wipe"));
+    }
 
     Ok(ParsedHotkey {
         modifiers,
@@ -123,6 +127,15 @@ fn parse_main_vk(lower: &str) -> Option<(u32, String)> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConsentConfig {
+    pub always_on_consented: bool,
+    pub mic_consented: bool,
+    pub loopback_consented: bool,
+    pub hosted_cloud_opt_in: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VisualConfig {
@@ -140,6 +153,8 @@ pub struct VisualConfig {
     pub gutter: i32,
     pub max_card_width: i32,
     pub port: u16,
+    pub consent: ConsentConfig,
+    pub privacy_exclusions: Vec<String>,
 }
 
 impl Default for VisualConfig {
@@ -151,7 +166,8 @@ impl Default for VisualConfig {
             // Debug/QA default: keep overlay visible in screenshots during active debugging.
             // PRODUCTION READINESS REQUIREMENT: restore default to `true` before public release.
             exclude_from_capture: false,
-            sense_mode: "always_on".into(),
+            // Consent-first boot: fresh installs start On-Demand until Always-On is explicitly opted in.
+            sense_mode: "on_demand".into(),
             quick_ask_hotkey: DEFAULT_QUICK_ASK_HOTKEY.into(),
             card_opacity: 238,
             curve_strength: 0.16,
@@ -161,6 +177,8 @@ impl Default for VisualConfig {
             gutter: 14,
             max_card_width: 520,
             port: 18901,
+            consent: ConsentConfig::default(),
+            privacy_exclusions: Vec::new(),
         }
     }
 }
@@ -180,6 +198,11 @@ pub struct ConfigPatch {
     pub stream_cps: Option<f32>,
     pub gutter: Option<i32>,
     pub max_card_width: Option<i32>,
+    pub always_on_consented: Option<bool>,
+    pub mic_consented: Option<bool>,
+    pub loopback_consented: Option<bool>,
+    pub hosted_cloud_opt_in: Option<bool>,
+    pub privacy_exclusions: Option<Vec<String>>,
     pub persist: Option<bool>,
 }
 
@@ -206,6 +229,15 @@ impl VisualConfig {
         self.stream_cps = self.stream_cps.clamp(0.0, 240.0);
         self.gutter = self.gutter.clamp(6, 64);
         self.max_card_width = self.max_card_width.clamp(240, 1400);
+        let mut clean_ex: Vec<String> = self
+            .privacy_exclusions
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        clean_ex.sort();
+        clean_ex.dedup();
+        self.privacy_exclusions = clean_ex;
         self
     }
 
@@ -248,6 +280,21 @@ impl VisualConfig {
         }
         if let Some(v) = patch.max_card_width {
             self.max_card_width = v;
+        }
+        if let Some(v) = patch.always_on_consented {
+            self.consent.always_on_consented = v;
+        }
+        if let Some(v) = patch.mic_consented {
+            self.consent.mic_consented = v;
+        }
+        if let Some(v) = patch.loopback_consented {
+            self.consent.loopback_consented = v;
+        }
+        if let Some(v) = patch.hosted_cloud_opt_in {
+            self.consent.hosted_cloud_opt_in = v;
+        }
+        if let Some(ref v) = patch.privacy_exclusions {
+            self.privacy_exclusions = v.clone();
         }
         *self = self.clone().clamp();
     }
@@ -385,5 +432,23 @@ mod tests {
         cfg_on.save_to(&path).expect("save unchecked config");
         assert!(!VisualConfig::load_from(&path).exclude_from_capture);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn consent_first_defaults_reserve_panic_hotkey_and_clean_exclusions() {
+        let cfg = VisualConfig::default();
+        assert_eq!(cfg.sense_mode, "on_demand");
+        assert!(!cfg.consent.always_on_consented);
+        assert!(!cfg.consent.mic_consented);
+        assert!(!cfg.consent.loopback_consented);
+        assert!(!cfg.consent.hosted_cloud_opt_in);
+        assert!(parse_hotkey("Ctrl+Alt+P").is_err());
+
+        let mut cfg2 = VisualConfig::default();
+        cfg2.apply_patch(&ConfigPatch {
+            privacy_exclusions: Some(vec![" Bank ".into(), "bank".into(), "".into(), "QuickBooks".into()]),
+            ..Default::default()
+        });
+        assert_eq!(cfg2.privacy_exclusions, vec!["bank".to_string(), "quickbooks".to_string()]);
     }
 }

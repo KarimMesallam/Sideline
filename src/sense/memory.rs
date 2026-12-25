@@ -165,6 +165,20 @@ impl EpisodicMemory {
         }
     }
 
+    pub fn set_user_exclusions(&mut self, custom: &[String]) {
+        let mut pats: Vec<String> = DEFAULT_PRIVACY_PATTERNS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        for c in custom {
+            let clean = c.trim().to_ascii_lowercase();
+            if !clean.is_empty() && !pats.iter().any(|p| p == &clean) {
+                pats.push(clean);
+            }
+        }
+        self.privacy_patterns = pats;
+    }
+
     pub fn is_title_private(&self, title: &str) -> bool {
         let lower = title.to_ascii_lowercase();
         self.privacy_patterns.iter().any(|p| !p.is_empty() && lower.contains(p.as_str()))

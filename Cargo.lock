@@ -1063,9 +1063,17 @@ dependencies = [
  "jpeg-encoder",
  "serde",
  "serde_json",
+ "sideline-policy",
  "ureq",
  "windows 0.61.3",
  "windows-numerics",
+]
+
+[[package]]
+name = "sideline-policy"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/sideline-policy"]
+resolver = "3"
+
 [package]
 name = "sideline"
 version = "0.1.0"
@@ -11,6 +15,7 @@ cpal = "0.15"
 jpeg-encoder = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sideline-policy = { path = "crates/sideline-policy" }
 
 [target.'cfg(not(windows))'.dependencies]
 ureq = { version = "2", features = ["json"] }
@@ -33,6 +38,7 @@ windows = { version = "0.61", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Security_Credentials",
     "Win32_Security_Cryptography",
     "Win32_Storage_Packaging_Appx",
     "Win32_System_Com",

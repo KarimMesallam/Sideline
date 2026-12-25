@@ -9,6 +9,7 @@ mod layout;
 mod mcp;
 mod platform;
 mod render;
+mod secrets;
 mod sense;
 mod state;
 
@@ -313,8 +314,18 @@ fn cmd_serve(port: u16, args: &[String]) -> Result<(), String> {
     let _ = args;
     use std::sync::{Arc, Mutex};
     let state = Arc::new(Mutex::new(state::OverlayState::new(VisualConfig::default_path())));
-    let init_mode = sense::memory::SenseMode::from_str_lossy(&state.lock().unwrap().cfg.sense_mode);
-    let sense_svc = sense::SenseService::new(init_mode);
+    let (init_mode, init_paused, init_excl) = {
+        let st = state.lock().unwrap();
+        let consented = st.cfg.consent.always_on_consented;
+        let mode = if consented {
+            sense::memory::SenseMode::from_str_lossy(&st.cfg.sense_mode)
+        } else {
+            sense::memory::SenseMode::OnDemand
+        };
+        (mode, !consented, st.cfg.privacy_exclusions.clone())
+    };
+    let sense_svc = sense::SenseService::new_with_paused(init_mode, init_paused);
+    sense_svc.set_user_exclusions(&init_excl);
     let audio_svc = audio::AudioService::new();
     let plat: Arc<dyn platform::Platform> = Arc::new(platform::mac::StubPlatform);
     let on_dirty: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});

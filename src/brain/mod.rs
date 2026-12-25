@@ -8,7 +8,11 @@ pub mod llm;
 pub mod modes;
 
 use crate::audio::AudioService;
+use crate::http::generate_session_token;
 use crate::platform::Platform;
+use crate::secrets::{
+    delete_secret, load_secret, secret_storage_backend, store_secret, BRAIN_API_KEY_TARGET,
+};
 use crate::sense::memory::SenseMode;
 use crate::sense::SenseService;
 use crate::state::{
@@ -19,6 +23,11 @@ use llm::{discover_local_providers, query_brain, BrainConfig, ChatTurn, SpatialR
 use modes::{ModeProfile, ModeRegistry};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sideline_policy::{
+    check_egress_allowed, classify_endpoint, evaluate_action, scrub_secrets_for_cloud,
+    wrap_untrusted_observation, Capability, EndpointClass, PolicyVerdict, ProposedAction,
+    TargetClass, TurnContext,
+};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -88,10 +97,20 @@ impl BrainService {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
         let cfg_path = base_dir.join("brain.json");
-        let cfg: BrainConfig = std::fs::read_to_string(&cfg_path)
+        let mut cfg: BrainConfig = std::fs::read_to_string(&cfg_path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        // Migrate any legacy plaintext `api_key` out of `brain.json` into OS Credential Manager!
+        if !cfg.api_key.trim().is_empty() {
+            if store_secret(BRAIN_API_KEY_TARGET, cfg.api_key.trim()).is_ok()
+                && let Ok(clean_raw) = serde_json::to_string_pretty(&cfg)
+            {
+                let _ = std::fs::write(&cfg_path, clean_raw);
+            }
+        } else if let Some(stored) = load_secret(BRAIN_API_KEY_TARGET) {
+            cfg.api_key = stored;
+        }
         let modes_path = ModeRegistry::default_path();
         let modes = ModeRegistry::load_from(&modes_path);
 
@@ -156,9 +175,15 @@ impl BrainService {
 
     pub fn status_json(&self) -> Value {
         let proactive_ready = self.can_emit_proactive_whisper(Instant::now());
+        let (hosted_opt_in, consent) = {
+            let ov = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
+            (ov.cfg.consent.hosted_cloud_opt_in, ov.cfg.consent.clone())
+        };
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let has_api_key = !g.cfg.api_key.trim().is_empty();
+        let ep_class = classify_endpoint(&g.cfg.base_url);
         let mut safe_cfg = g.cfg.clone();
-        if !safe_cfg.api_key.is_empty() {
+        if has_api_key {
             safe_cfg.api_key = "••••••••".into();
         }
         json!({
@@ -169,6 +194,11 @@ impl BrainService {
             "last_parse_json": g.last_parse_json,
             "last_pointers_requested": g.last_pointers_requested,
             "last_pointers_rendered": g.last_pointers_rendered,
+            "endpoint_class": ep_class,
+            "hosted_cloud_opt_in": hosted_opt_in,
+            "has_api_key": has_api_key,
+            "secret_backend": secret_storage_backend(),
+            "consent": consent,
             "config": safe_cfg,
             "active_mode": g.modes.active(),
             "auto_switch": g.modes.auto_switch,
@@ -198,7 +228,13 @@ impl BrainService {
         if let Some(v) = patch.api_key
             && !v.contains('•')
         {
-            g.cfg.api_key = v.trim().to_string();
+            let trimmed = v.trim().to_string();
+            g.cfg.api_key = trimmed.clone();
+            if trimmed.is_empty() {
+                let _ = delete_secret(BRAIN_API_KEY_TARGET);
+            } else {
+                let _ = store_secret(BRAIN_API_KEY_TARGET, &trimmed);
+            }
         }
         if let Some(v) = patch.include_screen_image {
             g.cfg.include_screen_image = v;
@@ -258,23 +294,73 @@ impl BrainService {
         json!({ "ok": true })
     }
 
+    /// Global Panic Pause & Wipe (`Ctrl+Alt+P` / `POST /panic_wipe`):
+    /// Immediately pauses sensing, disables mic/loopback, interrupts TTS, wipes 100% of
+    /// RAM keyframes/sessions/transcripts/history, and clears all overlay annotations.
+    pub fn panic_pause_and_wipe(&self) -> Value {
+        // 1. Pause sensing + wipe all RAM episodic memory
+        let (sense_removed, sense_metrics) = {
+            let mut mem = self.sense.mem.lock().unwrap_or_else(|e| e.into_inner());
+            mem.paused = true;
+            let removed = mem.wipe(None, crate::sense::memory::now_epoch_ms());
+            (removed, mem.metrics())
+        };
+        // 2. Stop mic & loopback + barge-in TTS + wipe transcripts
+        self.audio.barge_in();
+        {
+            let mut au = self.audio.inner.lock().unwrap_or_else(|e| e.into_inner());
+            au.enabled = false;
+            au.loopback_enabled = false;
+            au.follow_up_until = None;
+        }
+        let audio_wiped = self.audio.wipe_transcripts(None);
+        // 3. Clear conversation history & overlay annotations
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).history.clear();
+        {
+            let mut st = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
+            st.clear();
+            st.update_status(StatusRequest {
+                state: Some("paused".into()),
+                mode: None,
+                text: Some("Paused & Wiped".into()),
+                level: Some(0.0),
+            });
+        }
+        (self.on_dirty)();
+        json!({
+            "ok": true,
+            "sense_removed": sense_removed,
+            "audio_wiped": audio_wiped,
+            "sense": sense_metrics,
+        })
+    }
+
     fn enforce_profile_invariants(&self, p: &ModeProfile) {
-        // 1. Sensing mode
-        self.sense.mem.lock().unwrap_or_else(|e| e.into_inner()).mode = SenseMode::from_str_lossy(&p.sense_mode);
+        let consent = self.overlay.lock().unwrap_or_else(|e| e.into_inner()).cfg.consent.clone();
+        // 1. Sensing mode (never enable AlwaysOn without explicit consent)
+        let target_sense = SenseMode::from_str_lossy(&p.sense_mode);
+        let mut mem = self.sense.mem.lock().unwrap_or_else(|e| e.into_inner());
+        if target_sense == SenseMode::AlwaysOn && !consent.always_on_consented {
+            mem.mode = SenseMode::OnDemand;
+            mem.paused = true;
+        } else {
+            mem.mode = target_sense;
+        }
+        drop(mem);
         // 2. Capture exclusion invariant (e.g. Meeting Copilot ALWAYS hidden from screen share!)
         if p.force_exclude_from_capture {
             self.overlay.lock().unwrap_or_else(|e| e.into_inner()).cfg.exclude_from_capture = true;
         }
-        // 3. Audio input & output invariants
+        // 3. Audio input & output invariants (never silently enable loopback without consent)
         let mut au = self.audio.inner.lock().unwrap_or_else(|e| e.into_inner());
         match p.audio_in.as_str() {
             "mic_and_loopback" => {
-                au.loopback_enabled = true;
-                au.continuous_listen = true;
+                au.loopback_enabled = consent.loopback_consented;
+                au.continuous_listen = consent.mic_consented || consent.loopback_consented;
             }
             "continuous" => {
                 au.loopback_enabled = false;
-                au.continuous_listen = true;
+                au.continuous_listen = consent.mic_consented;
             }
             "wake_word" => {
                 au.loopback_enabled = false;
@@ -322,10 +408,27 @@ impl BrainService {
             return Err("query cannot be empty".into());
         }
 
+        let hosted_cloud_opt_in = self
+            .overlay
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cfg
+            .consent
+            .hosted_cloud_opt_in;
         let (cfg, profile, history) = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.busy = true;
             (g.cfg.clone(), g.modes.active(), g.history.clone())
+        };
+
+        // Outside-the-model Rust egress gate: hosted non-loopback endpoints strictly require opt-in!
+        let endpoint_class = match check_egress_allowed(&cfg.base_url, hosted_cloud_opt_in) {
+            Ok(cls) => cls,
+            Err(e) => {
+                self.inner.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
+                self.audio.mark_failed("Cloud route blocked");
+                return Err(e);
+            }
         };
 
         self.audio.mark_processing("Thinking...");
@@ -368,23 +471,32 @@ impl BrainService {
             profile.persona
         );
 
+        let nonce = &generate_session_token()[..16];
         let mut user_payload = String::new();
         if !timeline.is_empty() {
-            user_payload.push_str(&timeline);
+            user_payload.push_str(&wrap_untrusted_observation(nonce, "screen_timeline", &timeline));
             user_payload.push('\n');
         }
         if !transcript.is_empty() {
-            user_payload.push_str(&transcript);
+            user_payload.push_str(&wrap_untrusted_observation(nonce, "audio_transcript", &transcript));
             user_payload.push('\n');
         }
         if !win_list.is_empty() {
-            user_payload.push_str(&win_list);
+            user_payload.push_str(&wrap_untrusted_observation(nonce, "open_windows", &win_list));
             user_payload.push('\n');
         }
         user_payload.push_str("User question: ");
         user_payload.push_str(&query);
 
-        let llm_res = query_brain(&cfg, &system_prompt, &history, &user_payload, frame_b64.as_deref());
+        // Defense-in-depth secret scrubber before any opt-in hosted cloud call (never touches local loopback)
+        let (final_payload, scrubbed_secrets) = if endpoint_class == EndpointClass::HostedCloud {
+            scrub_secrets_for_cloud(&user_payload)
+        } else {
+            (user_payload, 0)
+        };
+        let _ = scrubbed_secrets;
+
+        let llm_res = query_brain(&cfg, &system_prompt, &history, &final_payload, frame_b64.as_deref());
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
 
         let (reply, raw_text, parsed_json) = match llm_res {
@@ -486,7 +598,21 @@ impl BrainService {
             "sideline".into()
         };
         let ret_str = Some(retention.as_str().to_string());
-        if !reply.bubbles.is_empty() {
+        let policy_ctx = TurnContext::spatial_overlay_only(true, false);
+        if !reply.bubbles.is_empty()
+            && evaluate_action(
+                &policy_ctx,
+                &ProposedAction {
+                    capability: Capability::OverlaySay,
+                    target_class: TargetClass::OverlayCanvas,
+                    target_label: "Reply bubble".into(),
+                    payload_preview: reply.bubbles.join(" "),
+                    destination_url: None,
+                },
+            )
+            .verdict
+                == PolicyVerdict::Allow
+        {
             let _ = st.say(
                 SayRequest {
                     thread: Some(thread_name),
@@ -849,5 +975,56 @@ mod tests {
             st.annotations.iter().filter(|a| a.retention == Retention::Timed).count(),
             1
         );
+    }
+
+    #[test]
+    fn brain_config_never_serializes_api_key_and_panic_wipe_clears_all_state() {
+        let cfg = BrainConfig {
+            api_key: "sk-super-secret-do-not-write-to-disk".into(),
+            ..Default::default()
+        };
+        let raw = serde_json::to_string_pretty(&cfg).unwrap();
+        assert!(!raw.contains("sk-super-secret"), "brain.json leaked plaintext api_key!");
+
+        let p = std::env::temp_dir().join(format!("so-brain-p2a-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let ov = Arc::new(Mutex::new(OverlayState::new(p)));
+        let plat = Arc::new(DummyPlat);
+        let sense = SenseService::new(SenseMode::AlwaysOn);
+        let audio = AudioService::new();
+        let brain = BrainService::new(
+            Arc::clone(&ov),
+            Arc::clone(&plat) as Arc<dyn Platform>,
+            Arc::clone(&sense),
+            Arc::clone(&audio),
+            Arc::new(|| {}),
+        );
+
+        // Hosted cloud endpoint must be blocked when hosted_cloud_opt_in is false
+        brain.inner.lock().unwrap().cfg.base_url = "https://api.openai.com/v1".into();
+        let err = brain
+            .ask(AskRequest {
+                query: "hello".into(),
+                attach_screen: false,
+                clear_first: None,
+                retention: None,
+                ttl_ms: None,
+            })
+            .unwrap_err();
+        assert!(err.contains("Hosted cloud route blocked"), "unexpected err: {err}");
+
+        // Panic Pause & Wipe clears RAM, transcripts, history, annotations, and disables audio
+        audio.inner.lock().unwrap().enabled = true;
+        audio.inner.lock().unwrap().loopback_enabled = true;
+        audio.handle_transcribed_text("Speaker", "Confidential revenue");
+        brain.inner.lock().unwrap().history.push(ChatTurn { role: "user".into(), content: "secret".into() });
+        let _ = brain.panic_pause_and_wipe();
+        assert!(sense.mem.lock().unwrap().paused);
+        assert_eq!(sense.mem.lock().unwrap().metrics().ram_bytes, 0);
+        assert!(!audio.inner.lock().unwrap().enabled);
+        assert!(!audio.inner.lock().unwrap().loopback_enabled);
+        assert_eq!(audio.status().transcript_count, 0);
+        assert!(brain.inner.lock().unwrap().history.is_empty());
+        assert!(ov.lock().unwrap().annotations.is_empty());
     }
 }

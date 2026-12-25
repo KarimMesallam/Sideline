@@ -378,15 +378,32 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
         ("GET", "/sense/status") => (200, sense.status_json()),
         ("POST", "/sense/mode") => match serde_json::from_slice::<SenseModeRequest>(body) {
             Ok(req) => {
-                if let Some(ref m) = req.mode {
+                let wants_always_on = req
+                    .mode
+                    .as_deref()
+                    .is_some_and(|m| m.eq_ignore_ascii_case("always_on"));
+                {
                     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.cfg.sense_mode = m.clone();
-                    st.cfg = st.cfg.clone().clamp();
+                    if req.consent == Some(true) {
+                        st.cfg.consent.always_on_consented = true;
+                        let _ = st.cfg.save_to(&st.cfg_path);
+                    }
+                    if wants_always_on && !st.cfg.consent.always_on_consented {
+                        return (
+                            403,
+                            json!({ "error": "Explicit consent required before enabling Always-On RAM screen memory." }),
+                        );
+                    }
+                    if let Some(ref m) = req.mode {
+                        st.cfg.sense_mode = m.clone();
+                        st.cfg = st.cfg.clone().clamp();
+                    }
                 }
                 (200, sense.set_mode(req))
             }
             Err(e) => (400, json!({ "error": format!("invalid json: {e}") })),
         },
+        ("POST", "/panic_wipe") => (200, brain.panic_pause_and_wipe()),
         ("POST", "/sense/wipe") => {
             let req = serde_json::from_slice::<SenseWipeRequest>(body)
                 .unwrap_or(SenseWipeRequest { last_seconds: None });
@@ -397,7 +414,48 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
         }
         ("GET", "/audio/status") => (200, json!({ "ok": true, "audio": audio.status() })),
         ("POST", "/audio/config") => match serde_json::from_slice::<AudioConfigPatch>(body) {
-            Ok(patch) => (200, audio.apply_config(patch)),
+            Ok(patch) => {
+                {
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut dirty_cfg = false;
+                    if patch.mic_consent == Some(true) {
+                        st.cfg.consent.mic_consented = true;
+                        dirty_cfg = true;
+                    }
+                    if patch.loopback_consent == Some(true) {
+                        st.cfg.consent.loopback_consented = true;
+                        dirty_cfg = true;
+                    }
+                    if dirty_cfg {
+                        let _ = st.cfg.save_to(&st.cfg_path);
+                    }
+                    if patch.enabled == Some(true) && !st.cfg.consent.mic_consented {
+                        return (
+                            403,
+                            json!({ "error": "Explicit microphone consent required before enabling live mic listening." }),
+                        );
+                    }
+                    if patch.loopback_enabled == Some(true) && !st.cfg.consent.loopback_consented {
+                        return (
+                            403,
+                            json!({ "error": "Explicit recording consent required before enabling system loopback audio." }),
+                        );
+                    }
+                    if let Some(ref url) = patch.stt_url
+                        && !url.trim().is_empty()
+                        && let Err(msg) = sideline_policy::check_egress_allowed(url, st.cfg.consent.hosted_cloud_opt_in)
+                    {
+                        return (403, json!({ "error": msg }));
+                    }
+                    if let Some(ref url) = patch.tts_url
+                        && !url.trim().is_empty()
+                        && let Err(msg) = sideline_policy::check_egress_allowed(url, st.cfg.consent.hosted_cloud_opt_in)
+                    {
+                        return (403, json!({ "error": msg }));
+                    }
+                }
+                (200, audio.apply_config(patch))
+            }
             Err(e) => (400, json!({ "error": format!("invalid json: {e}") })),
         },
         ("POST", "/audio/barge_in") => {
@@ -520,7 +578,17 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
                 let want_hk = patch.quick_ask_hotkey.is_some();
                 match st.update_config(&patch) {
                     Ok(cfg) => {
+                        let excl = cfg.privacy_exclusions.clone();
+                        let always_on_ok = cfg.consent.always_on_consented;
                         drop(st);
+                        sense.set_user_exclusions(&excl);
+                        if !always_on_ok {
+                            let mut mem = sense.mem.lock().unwrap_or_else(|e| e.into_inner());
+                            if mem.mode == crate::sense::memory::SenseMode::AlwaysOn {
+                                mem.mode = crate::sense::memory::SenseMode::OnDemand;
+                                mem.paused = true;
+                            }
+                        }
                         on_dirty();
                         if want_hk {
                             for _ in 0..25 {

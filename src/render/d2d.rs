@@ -78,12 +78,27 @@ const TIMER_ANIM_ID: usize = 1;
 const TIMER_HOUSEKEEPING_ID: usize = 2;
 const HOTKEY_CLEAR_ID: i32 = 1;
 const HOTKEY_QUICK_ASK_ID: i32 = 2;
+const HOTKEY_PANIC_WIPE_ID: i32 = 3;
 const WM_TRAY_ICON: u32 = 0x0403;
 const TRAY_CMD_SETTINGS: u32 = 1001;
 const TRAY_CMD_CLEAR: u32 = 1002;
 const TRAY_CMD_PRIVACY: u32 = 1003;
 const TRAY_CMD_QUIT: u32 = 1004;
 const TRAY_CMD_QUICK_ASK: u32 = 1005;
+const TRAY_CMD_PANIC_WIPE: u32 = 1006;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct ActiveSensingFlags {
+    screen: bool,
+    mic: bool,
+    loopback: bool,
+}
+
+impl ActiveSensingFlags {
+    fn any(self) -> bool {
+        self.screen || self.mic || self.loopback
+    }
+}
 
 static DIRTY_FLAG: AtomicBool = AtomicBool::new(true);
 static DISPLAY_CHANGED_FLAG: AtomicBool = AtomicBool::new(false);
@@ -344,6 +359,7 @@ impl D2DRenderer {
         hwnd: HWND,
         items: &[SolvedItem],
         status: &StatusPill,
+        sensing: ActiveSensingFlags,
         primary_wa: Rect,
         cfg: &VisualConfig,
     ) {
@@ -365,7 +381,7 @@ impl D2DRenderer {
             .iter()
             .map(|s| self.get_fonts(&cfg.font_family, s.effective_font_size))
             .collect();
-        let pill_fonts = if status.state != "idle" {
+        let pill_fonts = if status.state != "idle" || sensing.any() {
             self.get_fonts(&cfg.font_family, 15.0)
         } else {
             None
@@ -507,6 +523,12 @@ impl D2DRenderer {
                         pill_body,
                     );
                 }
+
+            if sensing.any()
+                && let Some((_, ref badge_title, _)) = pill_fonts
+            {
+                self.draw_sensing_indicator(sensing, primary_wa, &cfg.theme, badge_title);
+            }
 
             let _ = self.target.EndDraw(None, None);
 
@@ -876,6 +898,74 @@ impl D2DRenderer {
         }
     }
 
+    /// Persistent, low-profile bottom-right sensing/mic/loopback visibility badge so Sideline
+    /// can never silently capture screen or audio without an on-screen indicator.
+    unsafe fn draw_sensing_indicator(
+        &self,
+        sensing: ActiveSensingFlags,
+        primary_wa: Rect,
+        theme: &str,
+        title_fmt: &IDWriteTextFormat,
+    ) {
+        let th = theme_colors(theme);
+        let mut parts: Vec<&str> = Vec::new();
+        if sensing.screen {
+            parts.push("RAM");
+        }
+        if sensing.mic {
+            parts.push("MIC");
+        }
+        if sensing.loopback {
+            parts.push("CALL");
+        }
+        if parts.is_empty() {
+            return;
+        }
+        let label = parts.join(" · ");
+        let dot_rgb = if sensing.loopback {
+            (251, 191, 36) // amber for loopback recording
+        } else if sensing.mic {
+            (56, 189, 248) // sky for live mic
+        } else {
+            (52, 211, 153) // emerald for RAM-only ambient screen
+        };
+        let w = (24.0 + label.chars().count() as f32 * 6.8 + 10.0).clamp(58.0, 148.0);
+        let h = 22.0;
+        let right = (primary_wa.right() - 14 - self.vrect.x) as f32;
+        let bottom = (primary_wa.bottom() - 10 - self.vrect.y) as f32;
+        let rc = D2D_RECT_F {
+            left: right - w,
+            top: bottom - h,
+            right,
+            bottom,
+        };
+        let rr = D2D1_ROUNDED_RECT { rect: rc, radiusX: 11.0, radiusY: 11.0 };
+        if let Ok(bg) = unsafe { self.target.CreateSolidColorBrush(&rgba(th.bg_top.0, th.bg_top.1, th.bg_top.2, 0.80), None) } {
+            unsafe { self.target.FillRoundedRectangle(&rr, &bg) };
+        }
+        if let Ok(border) = unsafe { self.target.CreateSolidColorBrush(&rgba(dot_rgb.0, dot_rgb.1, dot_rgb.2, 0.45), None) } {
+            unsafe { self.target.DrawRoundedRectangle(&rr, &border, 1.0, None) };
+        }
+        if let Ok(dot) = unsafe { self.target.CreateSolidColorBrush(&rgba(dot_rgb.0, dot_rgb.1, dot_rgb.2, 0.96), None) } {
+            let pt = Vector2 { X: rc.left + 11.0, Y: (rc.top + rc.bottom) * 0.5 };
+            unsafe { self.target.FillEllipse(&D2D1_ELLIPSE { point: pt, radiusX: 3.3, radiusY: 3.3 }, &dot) };
+        }
+        let _ = unsafe { title_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING) };
+        let _ = unsafe { title_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER) };
+        let trc = D2D_RECT_F {
+            left: rc.left + 20.0,
+            top: rc.top,
+            right: rc.right - 6.0,
+            bottom: rc.bottom,
+        };
+        if let Ok(fg) = unsafe { self.target.CreateSolidColorBrush(&rgba(th.fg.0, th.fg.1, th.fg.2, 0.86), None) } {
+            let wide: Vec<u16> = label.encode_utf16().collect();
+            unsafe {
+                self.target.DrawText(&wide, title_fmt, &trc, &fg, D2D1_DRAW_TEXT_OPTIONS_CLIP, Default::default());
+            }
+        }
+    }
+
     unsafe fn draw_status_pill(
         &self,
         status: &StatusPill,
@@ -1113,6 +1203,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 DIRTY_FLAG.store(true, Ordering::Relaxed);
             } else if wparam.0 as i32 == HOTKEY_QUICK_ASK_ID {
                 PENDING_ACTION.store(TRAY_CMD_QUICK_ASK, Ordering::Relaxed);
+            } else if wparam.0 as i32 == HOTKEY_PANIC_WIPE_ID {
+                PENDING_ACTION.store(TRAY_CMD_PANIC_WIPE, Ordering::Relaxed);
+                DIRTY_FLAG.store(true, Ordering::Relaxed);
             }
             LRESULT(0)
         }
@@ -1126,6 +1219,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_QUICK_ASK as usize, w!("Quick Ask (Ctrl+Shift+Space)"));
                         let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_SETTINGS as usize, w!("Open Settings & Studio"));
                         let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_CLEAR as usize, w!("Clear Screen (Ctrl+Alt+X)"));
+                        let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_PANIC_WIPE as usize, w!("Panic Pause & Wipe (Ctrl+Alt+P)"));
                         let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_PRIVACY as usize, w!("Toggle Capture Privacy"));
                         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
                         let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_QUIT as usize, w!("Quit Sideline"));
@@ -1264,17 +1358,26 @@ pub fn run_windows_overlay(port: u16, open_settings: bool) -> Result<(), String>
     .map_err(|e| format!("CreateWindowExW: {e}"))?;
 
     state.lock().unwrap_or_else(|e| e.into_inner()).self_hwnd = hwnd.0 as isize as i64;
-    let (init_fam, init_font, mut last_exclude, init_sense_mode, mut last_quick_ask_hk) = {
+    let (init_fam, init_font, mut last_exclude, init_sense_mode, init_sense_paused, init_excl, mut last_quick_ask_hk) = {
         let st = state.lock().unwrap_or_else(|e| e.into_inner());
+        let consented = st.cfg.consent.always_on_consented;
+        let sm = if consented {
+            SenseMode::from_str_lossy(&st.cfg.sense_mode)
+        } else {
+            SenseMode::OnDemand
+        };
         (
             st.cfg.font_family.clone(),
             st.cfg.font_size,
             st.cfg.exclude_from_capture,
-            SenseMode::from_str_lossy(&st.cfg.sense_mode),
+            sm,
+            !consented,
+            st.cfg.privacy_exclusions.clone(),
             st.cfg.quick_ask_hotkey.clone(),
         )
     };
-    let sense = SenseService::new(init_sense_mode);
+    let sense = SenseService::new_with_paused(init_sense_mode, init_sense_paused);
+    sense.set_user_exclusions(&init_excl);
     let audio = AudioService::new();
     let dismiss_hwnd = create_dismiss_button(hinstance);
     apply_capture_affinity(hwnd, last_exclude);
@@ -1285,6 +1388,8 @@ pub fn run_windows_overlay(port: u16, open_settings: bool) -> Result<(), String>
     unsafe {
         // Global clear-screen hotkey: Ctrl+Alt+X
         let _ = RegisterHotKey(Some(hwnd), HOTKEY_CLEAR_ID, HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0), 0x58);
+        // Global Panic Pause & Wipe hotkey: Ctrl+Alt+P
+        let _ = RegisterHotKey(Some(hwnd), HOTKEY_PANIC_WIPE_ID, HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0), 0x50);
     }
     {
         let hk_st = register_quick_ask_hotkey(hwnd, &last_quick_ask_hk);
@@ -1349,6 +1454,7 @@ pub fn run_windows_overlay(port: u16, open_settings: bool) -> Result<(), String>
 
     let mut msg = MSG::default();
     let mut last_had_content = false;
+    let mut last_sensing = ActiveSensingFlags::default();
     let mut last_dismiss_pos: Option<(i32, i32)> = None;
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
         let act = PENDING_ACTION.swap(0, Ordering::Relaxed);
@@ -1366,6 +1472,10 @@ pub fn run_windows_overlay(port: u16, open_settings: bool) -> Result<(), String>
                     st.clear();
                     st.status.state = "idle".into();
                     st.status.text.clear();
+                    DIRTY_FLAG.store(true, Ordering::Relaxed);
+                }
+                TRAY_CMD_PANIC_WIPE => {
+                    let _ = brain.panic_pause_and_wipe();
                     DIRTY_FLAG.store(true, Ordering::Relaxed);
                 }
                 TRAY_CMD_PRIVACY => {
@@ -1444,16 +1554,32 @@ pub fn run_windows_overlay(port: u16, open_settings: bool) -> Result<(), String>
                     st.quick_ask_hotkey_status = hk_st;
                     st.hotkey_gen += 1;
                 }
+                let cur_sensing = {
+                    let sm = sense.mem.lock().unwrap_or_else(|e| e.into_inner());
+                    let au = audio.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    ActiveSensingFlags {
+                        screen: sm.mode == SenseMode::AlwaysOn && !sm.paused && !sm.privacy_blocked,
+                        mic: au.enabled && au.mic_active,
+                        loopback: au.enabled && au.loopback_enabled && au.loopback_active,
+                    }
+                };
+                let sensing_changed = cur_sensing != last_sensing;
                 let animating = st.has_active_animations(now);
-                let has_content = !st.annotations.is_empty() || st.status.state != "idle";
-                let render_payload = if is_dirty || animating || (last_had_content && !has_content) {
+                let has_content =
+                    !st.annotations.is_empty() || st.status.state != "idle" || cur_sensing.any();
+                let render_payload = if is_dirty
+                    || animating
+                    || sensing_changed
+                    || (last_had_content && !has_content)
+                {
                     if is_dirty || st.step_animations(now) {
                         st.recompute_scene(plat.as_ref());
                     }
                     let items = st.solved.clone();
                     let status = st.status.clone();
                     let cfg = st.cfg.clone();
-                    last_had_content = !items.is_empty() || status.state != "idle";
+                    last_had_content = !items.is_empty() || status.state != "idle" || cur_sensing.any();
+                    last_sensing = cur_sensing;
                     Some((items, status, cfg))
                 } else {
                     None
@@ -1471,7 +1597,7 @@ pub fn run_windows_overlay(port: u16, open_settings: bool) -> Result<(), String>
                 drop(st);
                 if let Some((items, status, cfg)) = render_payload {
                     let primary_wa = plat.monitor_work_area(Rect::new(100, 100, 100, 100));
-                    renderer.render(hwnd, &items, &status, primary_wa, &cfg);
+                    renderer.render(hwnd, &items, &status, cur_sensing, primary_wa, &cfg);
                 }
                 if let Some(dh) = dismiss_hwnd
                     && want_dismiss != last_dismiss_pos
@@ -1509,6 +1635,7 @@ pub fn run_windows_overlay(port: u16, open_settings: bool) -> Result<(), String>
     unsafe {
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_CLEAR_ID);
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_QUICK_ASK_ID);
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_PANIC_WIPE_ID);
         let _ = Shell_NotifyIconW(NIM_DELETE, &tray_nid);
         let _ = KillTimer(Some(hwnd), TIMER_ANIM_ID);
         let _ = KillTimer(Some(hwnd), TIMER_HOUSEKEEPING_ID);

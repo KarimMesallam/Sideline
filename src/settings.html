@@ -38,7 +38,10 @@
 <div class="wrap">
   <header>
     <h1>Sideline — Settings &amp; Live Lab</h1>
-    <span class="pill" id="health">Connecting...</span>
+    <div style="display:flex;align-items:center;gap:8px">
+      <span class="pill" id="route_badge">100% Local</span>
+      <span class="pill" id="health">Connecting...</span>
+    </div>
   </header>
 
   <div class="grid">
@@ -107,8 +110,8 @@
         <div>
           <label>Sensing Mode</label>
           <select id="sense_mode" onchange="setSenseMode()">
-            <option value="always_on">Always-On Ambient (Default)</option>
-            <option value="on_demand">On-Demand Only (Opt-Out)</option>
+            <option value="on_demand">On-Demand Only (Consent-First Default)</option>
+            <option value="always_on">Always-On Ambient (RAM-Only Opt-In)</option>
           </select>
         </div>
         <div>
@@ -116,10 +119,20 @@
           <div id="sense_stats" style="font-size:12px;color:#cbd5e1;padding:8px 0">Loading...</div>
         </div>
       </div>
+      <label class="check"><input id="consent_always_on" type="checkbox" onchange="saveTrustSettings()" /> Opt in to Always-On RAM screen memory (never written to disk)</label>
+      <label class="check"><input id="consent_cloud" type="checkbox" onchange="saveTrustSettings()" /> Allow hosted cloud endpoints (opt-in; off = 100% Local only)</label>
+      <div class="field" style="margin-top:8px">
+        <label>Custom App / Title / Domain Exclusions (comma-separated, merged with built-in password manager blocklist)</label>
+        <div style="display:flex;gap:6px">
+          <input id="privacy_exclusions" type="text" placeholder="e.g. bank, quickbooks, tax, payroll" />
+          <button onclick="saveTrustSettings()">Save Exclusions</button>
+        </div>
+      </div>
       <div class="btns">
         <button onclick="toggleSensePause()" id="btn_pause">Pause Sensing</button>
         <button class="danger" onclick="wipeSense(300)">Wipe Last 5m</button>
         <button class="danger" onclick="wipeSense(null)">Wipe All RAM</button>
+        <button class="danger" onclick="panicPauseAndWipe()">Panic Pause &amp; Wipe (Ctrl+Alt+P)</button>
       </div>
     </section>
   </div>
@@ -146,8 +159,8 @@
         </div>
       </div>
       <div class="field"><label>STT Endpoint (OpenAI-compatible / Phonon-2)</label><input id="stt_url" type="text" /></div>
-      <label class="check"><input id="audio_enabled" type="checkbox" /> Enable Live Microphone Listening (Wake Word &amp; Follow-up)</label>
-      <label class="check"><input id="loopback_enabled" type="checkbox" /> Capture System Loopback Audio (Meeting / Lecture Transcript)</label>
+      <label class="check"><input id="audio_enabled" type="checkbox" /> Enable Live Microphone Listening (explicit opt-in; Wake Word &amp; Follow-up)</label>
+      <label class="check"><input id="loopback_enabled" type="checkbox" /> Capture System Loopback Audio (explicit recording consent — check local one-/two-party call laws)</label>
       <div class="btns">
         <button class="primary" onclick="saveAudio()">Apply Voice Settings</button>
         <button onclick="fetch('/audio/barge_in',{method:'POST'})">Stop Speaking (Barge-In)</button>
@@ -160,7 +173,7 @@
       <div class="field"><label>LLM Base URL (Strata / Ollama / OpenRouter / OpenAI)</label><input id="brain_url" type="text" /></div>
       <div class="field" style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
         <div><label>Model ID</label><input id="brain_model" type="text" /></div>
-        <div><label>API Key (optional for local)</label><input id="brain_key" type="text" placeholder="Leave blank for local" /></div>
+        <div><label>API Key (<span id="secret_backend_lbl">OS Credential Manager</span>)</label><input id="brain_key" type="text" placeholder="Leave blank for local" /></div>
       </div>
       <label class="check"><input id="brain_vision" type="checkbox" checked /> Attach clean DXGI screenshot (vision-capable models)</label>
       <div class="btns">
@@ -373,7 +386,36 @@ function applyConfig(c) {
   $("exclude_from_capture").checked = !!c.exclude_from_capture;
   for (const k of keys) if (c[k] !== undefined) $(k).value = c[k];
   $("pulse_enabled").checked = !!c.pulse_enabled;
+  if (c.consent) {
+    $("consent_always_on").checked = !!c.consent.always_on_consented;
+    $("consent_cloud").checked = !!c.consent.hosted_cloud_opt_in;
+  }
+  if (Array.isArray(c.privacy_exclusions)) {
+    $("privacy_exclusions").value = c.privacy_exclusions.join(", ");
+  }
   syncLabels();
+}
+
+async function saveTrustSettings() {
+  const excl = $("privacy_exclusions").value.split(",").map(s => s.trim()).filter(Boolean);
+  await fetch("/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      always_on_consented: $("consent_always_on").checked,
+      hosted_cloud_opt_in: $("consent_cloud").checked,
+      privacy_exclusions: excl,
+      persist: true,
+    })
+  });
+  await Promise.all([refreshSense(), loadBrainAndModes()]);
+  $("lab_status").textContent = "Saved consent & privacy exclusions.";
+}
+
+async function panicPauseAndWipe() {
+  await fetch("/panic_wipe", { method: "POST" });
+  await Promise.all([refreshSense(), loadAudio(), loadBrainAndModes()]);
+  $("lab_status").textContent = "Panic Pause & Wipe completed (RAM=0B, mic/loopback OFF).";
 }
 
 async function loadWindows() {
@@ -510,7 +552,16 @@ async function refreshSense() {
 }
 
 async function setSenseMode() {
-  await fetch("/sense/mode", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ mode: $("sense_mode").value }) });
+  const mode = $("sense_mode").value;
+  if (mode === "always_on") $("consent_always_on").checked = true;
+  const r = await fetch("/sense/mode", {
+    method:"POST", headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({ mode, consent: mode === "always_on" ? true : undefined, paused: mode === "always_on" ? false : undefined })
+  });
+  if (!r.ok) {
+    const j = await r.json().catch(() => ({}));
+    $("lab_status").textContent = "Blocked: " + (j.error || r.status);
+  }
   await refreshSense();
 }
 
@@ -546,8 +597,23 @@ async function loadBrainAndModes() {
   if (j.config) {
     $("brain_url").value = j.config.base_url || "";
     $("brain_model").value = j.config.model || "";
-    $("brain_key").value = j.config.api_key || "";
+    $("brain_key").value = j.has_api_key ? "••••••••" : "";
     $("brain_vision").checked = j.config.include_screen_image !== false;
+  }
+  if (j.secret_backend) {
+    $("secret_backend_lbl").textContent = j.secret_backend === "windows_credential_manager" ? "Windows Credential Manager" : "Local 0600 Vault";
+  }
+  const badge = $("route_badge");
+  if (j.endpoint_class === "hosted_cloud") {
+    badge.textContent = j.hosted_cloud_opt_in ? "Cloud (Opt-In)" : "Cloud Blocked";
+    badge.style.color = j.hosted_cloud_opt_in ? "var(--amber)" : "var(--danger)";
+    badge.style.borderColor = j.hosted_cloud_opt_in ? "rgba(251,191,36,.45)" : "rgba(248,113,113,.55)";
+    badge.style.background = j.hosted_cloud_opt_in ? "rgba(251,191,36,.12)" : "rgba(248,113,113,.12)";
+  } else {
+    badge.textContent = "100% Local";
+    badge.style.color = "var(--emerald)";
+    badge.style.borderColor = "rgba(52,211,153,.35)";
+    badge.style.background = "rgba(52,211,153,.12)";
   }
 }
 
@@ -576,16 +642,24 @@ async function loadAudio() {
 }
 
 async function saveAudio() {
-  await fetch("/audio/config", {
+  const en = $("audio_enabled").checked;
+  const lb = $("loopback_enabled").checked;
+  const r = await fetch("/audio/config", {
     method:"POST", headers:{"Content-Type":"application/json"},
     body:JSON.stringify({
-      enabled: $("audio_enabled").checked,
-      loopback_enabled: $("loopback_enabled").checked,
+      enabled: en,
+      loopback_enabled: lb,
+      mic_consent: en ? true : undefined,
+      loopback_consent: lb ? true : undefined,
       wake_word: $("wake_word").value,
       stt_url: $("stt_url").value,
       tts_mode: $("tts_mode").value,
     })
   });
+  if (!r.ok) {
+    const j = await r.json().catch(() => ({}));
+    $("audio_status").textContent = "Blocked: " + (j.error || r.status);
+  }
   await loadAudio();
 }
 

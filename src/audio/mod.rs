@@ -79,6 +79,10 @@ pub struct AudioConfigPatch {
     pub tts_voice: Option<String>,
     pub turn_silence_ms: Option<u32>,
     pub follow_up_window_ms: Option<u64>,
+    #[serde(default)]
+    pub mic_consent: Option<bool>,
+    #[serde(default)]
+    pub loopback_consent: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
