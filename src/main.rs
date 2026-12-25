@@ -18,32 +18,52 @@ use crate::mcp::DaemonTransport;
 use serde_json::{json, Value};
 use std::io;
 
+fn resolve_command(args: &[String], default_serve_on_empty: bool) -> &str {
+    match args.first().map(String::as_str) {
+        Some(cmd) => cmd,
+        None if default_serve_on_empty => "serve",
+        None => "help",
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let cmd = args.first().map(String::as_str).unwrap_or("help");
+    let no_args = args.is_empty();
+    let cmd = resolve_command(&args, cfg!(windows));
+    let tail: &[String] = if no_args { &[] } else { &args[1..] };
 
     let port = parse_u16_flag(&args, "--port")
         .unwrap_or_else(|| VisualConfig::load_from(&VisualConfig::default_path()).port);
 
     let res = match cmd {
-        "serve" => cmd_serve(port, &args[1..]),
+        "serve" => {
+            if no_args && cfg!(windows) {
+                cmd_serve(port, &["--open".into()])
+            } else {
+                cmd_serve(port, tail)
+            }
+        }
         "mcp" => cmd_mcp(port),
-        "say" => cmd_say(port, &args[1..]),
-        "point" => cmd_point(port, &args[1..]),
-        "status" => cmd_status(port, &args[1..]),
-        "stream" => cmd_stream(port, &args[1..]),
-        "clear" => cmd_clear(port, &args[1..]),
-        "ack" => cmd_ack(port, &args[1..]),
+        "say" => cmd_say(port, tail),
+        "point" => cmd_point(port, tail),
+        "status" => cmd_status(port, tail),
+        "stream" => cmd_stream(port, tail),
+        "clear" => cmd_clear(port, tail),
+        "ack" => cmd_ack(port, tail),
         "fonts" => print_json(LoopbackClient::new(port).request("GET", "/fonts", None)),
-        "sense" => cmd_sense(port, &args[1..]),
+        "sense" => cmd_sense(port, tail),
         "context" => print_json(LoopbackClient::new(port).request("GET", "/context/recent", None)),
-        "ask" => cmd_ask(port, &args[1..]),
+        "ask" => cmd_ask(port, tail),
         "modes" => print_json(LoopbackClient::new(port).request("GET", "/modes", None)),
         "windows" => print_json(LoopbackClient::new(port).request("GET", "/windows", None)),
         "scene" => print_json(LoopbackClient::new(port).request("GET", "/debug/scene", None)),
         "health" => print_json(LoopbackClient::new(port).request("GET", "/health", None)),
         "shutdown" => print_json(LoopbackClient::new(port).request("POST", "/shutdown", Some(&json!({})))),
         "settings" => cmd_open_settings(port),
+        "help" | "--help" | "-h" => {
+            print_help();
+            Ok(())
+        }
         _ => {
             print_help();
             Ok(())
@@ -272,18 +292,16 @@ fn cmd_open_settings(port: u16) -> Result<(), String> {
 
 #[cfg(windows)]
 fn cmd_serve(port: u16, args: &[String]) -> Result<(), String> {
+    let open = args.iter().any(|a| a == "--open");
     // Single-instance guard: if already running on this port, open /settings if requested and exit cleanly
     if LoopbackClient::new(port).request("GET", "/health", None).is_ok() {
         println!("[sideline] already running on http://127.0.0.1:{port}");
-        if args.iter().any(|a| a == "--open") {
+        if open {
             let _ = cmd_open_settings(port);
         }
         return Ok(());
     }
-    if args.iter().any(|a| a == "--open") {
-        let _ = cmd_open_settings(port);
-    }
-    render::d2d::run_windows_overlay(port)
+    render::d2d::run_windows_overlay(port, open)
 }
 
 #[cfg(not(windows))]
@@ -330,4 +348,18 @@ fn cmd_serve(port: u16, args: &[String]) -> Result<(), String> {
     println!("[sideline] headless stub listening on http://{addr} (settings: http://{addr}/settings)");
     let _ = rx.recv();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_command;
+
+    #[test]
+    fn no_args_launches_serve_on_windows_and_help_on_non_windows() {
+        let empty: Vec<String> = Vec::new();
+        assert_eq!(resolve_command(&empty, true), "serve");
+        assert_eq!(resolve_command(&empty, false), "help");
+        assert_eq!(resolve_command(&["--help".into()], true), "--help");
+        assert_eq!(resolve_command(&["health".into()], true), "health");
+    }
 }

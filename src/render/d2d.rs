@@ -1121,7 +1121,7 @@ fn apply_capture_affinity(hwnd: HWND, exclude: bool) {
     }
 }
 
-pub fn run_windows_overlay(port: u16) -> Result<(), String> {
+pub fn run_windows_overlay(port: u16, open_settings: bool) -> Result<(), String> {
     enable_dpi_awareness();
     let plat = Arc::new(WinPlatform::new());
     let vrect = plat.virtual_screen_rect();
@@ -1223,6 +1223,12 @@ pub fn run_windows_overlay(port: u16) -> Result<(), String> {
         "[sideline] listening on http://{addr} screen={:?} settings=http://{addr}/settings",
         vrect.to_arr()
     );
+    if open_settings {
+        let url = format!("http://{addr}/settings");
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", &url])
+            .spawn();
+    }
 
     unsafe {
         SetTimer(Some(hwnd), TIMER_ANIM_ID, 16, None);
