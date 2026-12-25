@@ -413,17 +413,19 @@ impl OverlayState {
         inner_w: i32,
         plat: &dyn Platform,
     ) -> (i32, i32) {
-        if text.is_empty() {
+        let clean = text.trim_end_matches(['\n', '\r']);
+        if clean.is_empty() {
             return (
                 (font_size * 1.5).ceil() as i32,
                 (font_size * 1.32).ceil() as i32,
             );
         }
         if let Some((mw, mh)) =
-            plat.measure_text(&self.cfg.font_family, font_size, false, text, inner_w as f32)
+            plat.measure_text(&self.cfg.font_family, font_size, false, clean, inner_w as f32)
         {
-            // Exact DirectWrite metrics + 4px caret headroom -> zero early wraps or wasted margin.
-            return ((mw.ceil() as i32 + 4).min(inner_w), mh.ceil() as i32);
+            // Exact DirectWrite metrics + 12px horizontal headroom (for streaming caret & ClearType
+            // subpixel overhang) -> eliminates unnecessary extra line breaks in bubbles!
+            return ((mw.ceil() as i32 + 12).min(inner_w), mh.ceil() as i32);
         }
         // Calibrated Unicode-aware fallback (with emergency mid-word break for unbroken tokens).
         let base_char_w = (font_size * 0.50).max(6.0);
@@ -1167,9 +1169,11 @@ impl OverlayState {
                 if let Some(pl) = &s.placement {
                     let cr = pl.card_rect.to_arr();
                     let anim = ann.anim_card.get_or_insert([cr[0] as f64, cr[1] as f64, cr[2] as f64, cr[3] as f64]);
-                    for i in 0..4 {
+                    for i in 0..2 {
                         anim[i] += (cr[i] as f64 - anim[i]) * 0.28;
                     }
+                    anim[2] = cr[2] as f64;
+                    anim[3] = cr[3] as f64;
                     s.anim_card = Some(*anim);
                 }
             }
@@ -1814,9 +1818,12 @@ impl OverlayState {
                         s.anim_card = Some(target_arr);
                     } else {
                         let anim = ann.anim_card.get_or_insert(target_arr);
-                        for i in 0..4 {
+                        for i in 0..2 {
                             anim[i] += (target_arr[i] - anim[i]) * 0.28;
                         }
+                        // Never lag width/height smaller than measured text box (prevents extra wrap mid-stream!)
+                        anim[2] = target_arr[2];
+                        anim[3] = target_arr[3];
                         s.anim_card = Some(*anim);
                     }
                 }

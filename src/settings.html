@@ -100,6 +100,7 @@
         <button onclick="demoUnderline()">Underline Text</button>
         <button onclick="demoStream()">Live LLM Stream</button>
         <button onclick="demoCluster()">4-Cluster Self-Correct</button>
+        <button onclick="demoOutOfView()">Out-of-View Pin Demo</button>
         <button onclick="ackPinned()">Ack Pinned</button>
         <button class="danger" onclick="clearAll()">Clear All</button>
       </div>
@@ -478,6 +479,28 @@ async function demoCluster() {
     })});
   }, i * 380));
   $("lab_status").textContent = "Dropping 4 callouts on the exact same target point...";
+}
+
+async function demoOutOfView() {
+  await clearAll();
+  const h = await (await fetch("/health")).json();
+  const [vx, vy, vw, vh] = h.virtual_screen;
+  const clip = [vx + Math.round(vw * 0.12), vy + 140, Math.round(vw * 0.76), Math.max(420, vh - 260)];
+  await fetch("/point", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({
+    id: "oov-top", kind:"callout", style:"action",
+    focal_point: [vx + Math.round(vw * 0.38), clip[1] - 120],
+    clip_rect: clip,
+    text: "Font Family (scrolled above viewport)",
+    retention: "until_next"
+  })});
+  await fetch("/point", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({
+    id: "oov-bot", kind:"callout", style:"info",
+    focal_point: [vx + Math.round(vw * 0.62), clip[1] + clip[3] + 120],
+    clip_rect: clip,
+    text: "Save Defaults (scrolled below viewport)",
+    retention: "until_next"
+  })});
+  $("lab_status").textContent = "Showing top & bottom Out-of-View pinned callouts (adjust sliders live!).";
 }
 
 async function demoMultiBubble() {

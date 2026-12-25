@@ -1143,7 +1143,7 @@ impl D2DRenderer {
             D2D_RECT_F {
                 left: tx,
                 top: y,
-                right: (tx + tw + 4.0).min(rc.right - 4.0),
+                right: (tx + tw + 10.0).min(rc.right - 4.0),
                 bottom: (rc.bottom - pad + 4.0).max(y + eff_font),
             }
         };
