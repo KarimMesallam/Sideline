@@ -20,7 +20,7 @@ use crate::state::{
     parse_retention, OverlayState, PatchRequest, PointRequest, Retention, SayRequest,
     StatusRequest, DEFAULT_TIMED_TTL_MS,
 };
-use crate::telemetry::{TelemetryStore, TurnOutcome, TurnTrace};
+use crate::telemetry::{DebugTurnImage, DebugTurnRecord, TelemetryStore, TurnOutcome, TurnTrace};
 use llm::{
     discover_local_providers, query_brain_streaming, refine_pointer_with_grounder, BrainConfig,
     ChatTurn, SpatialReply,
@@ -197,6 +197,22 @@ impl BrainService {
             "ok": true,
             "events": g.telemetry.events_since(after_seq),
         })
+    }
+
+    pub fn debug_turns_json(&self, limit: usize) -> Value {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .telemetry
+            .turn_details_json(limit)
+    }
+
+    pub fn debug_turn_image(&self, turn_id: u64, img_idx: usize) -> Option<Vec<u8>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .telemetry
+            .turn_image_bytes(turn_id, img_idx)
     }
 
     pub fn clear_debug_events(&self) -> Value {
@@ -545,7 +561,7 @@ impl BrainService {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let transcript = self.audio.recent_transcript_prompt(800);
+        let transcript = self.audio.recent_transcript_prompt_for_turn(800, &query);
         let (self_hwnd, exclude_from_capture) = {
             let ov = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
             (ov.self_hwnd, ov.cfg.exclude_from_capture)
@@ -566,11 +582,13 @@ impl BrainService {
         if route == TemporalRoute::RecallText && recall_hits == 0 && req.attach_screen && cfg.include_screen_image {
             route = TemporalRoute::MultiFrameLookback;
         }
-        let lookback_frames: Vec<(String, String)> = if route == TemporalRoute::MultiFrameLookback {
-            self.sense.lookback_frames_base64(&query, 3)
-        } else {
-            Vec::new()
-        };
+        let lookback_raw: Vec<(String, String, Vec<u8>, u32, u32)> =
+            if route == TemporalRoute::MultiFrameLookback {
+                self.sense.lookback_frames_raw(&query, 3)
+            } else {
+                Vec::new()
+            };
+        let lookback_frames_count = lookback_raw.len();
         let want_image = matches!(
             route,
             TemporalRoute::LiveScreen | TemporalRoute::MultiFrameLookback
@@ -589,9 +607,8 @@ impl BrainService {
             "ROUTE",
             "info",
             format!(
-                "turn=#{turn_id} route={} recall_hits={recall_hits} lookback_frames={} activity={} drm={drm_blackout}",
+                "turn=#{turn_id} route={} recall_hits={recall_hits} lookback_frames={lookback_frames_count} activity={} drm={drm_blackout}",
                 route.as_str(),
-                lookback_frames.len(),
                 desktop_activity.as_str()
             ),
         );
@@ -688,6 +705,7 @@ impl BrainService {
         let mut ask_capture_bgra: Option<(Vec<u8>, u32, u32, crate::layout::Rect)> = None;
         #[cfg_attr(not(windows), allow(unused_mut))]
         let mut header_ocr_text = String::new();
+        let mut live_debug_img: Option<(Vec<u8>, u32, u32)> = None;
         let (frame_b64, frame_bytes) = if want_image {
             #[cfg(windows)]
             {
@@ -698,11 +716,17 @@ impl BrainService {
                         let b64 = base64::engine::general_purpose::STANDARD.encode(&cap.jpeg_bytes);
                         ask_capture_bgra =
                             Some((cap.bgra_bytes, cap.width, cap.height, cap.screen_rect));
+                        live_debug_img = Some((cap.jpeg_bytes, cap.width, cap.height));
                         (Some(b64), bytes)
                     }
                     Err(_) => {
                         let f = self.sense.latest_frame_json(true);
                         let bytes = f.get("bytes").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        if let Some(raw) = self.sense.latest_frame_jpeg_bytes() {
+                            let w = f.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+                            let h = f.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+                            live_debug_img = Some((raw, w, h));
+                        }
                         (f.get("data_base64").and_then(Value::as_str).map(String::from), bytes)
                     }
                 };
@@ -742,6 +766,11 @@ impl BrainService {
             {
                 let f = self.sense.latest_frame_json(true);
                 let bytes = f.get("bytes").and_then(Value::as_u64).unwrap_or(0) as usize;
+                if let Some(raw) = self.sense.latest_frame_jpeg_bytes() {
+                    let w = f.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+                    let h = f.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+                    live_debug_img = Some((raw, w, h));
+                }
                 (f.get("data_base64").and_then(Value::as_str).map(String::from), bytes)
             }
         } else {
@@ -815,10 +844,9 @@ impl BrainService {
              - Screenshot attached this turn: {}{}{}{}\n\n",
             desktop_activity.as_str(),
             if frame_b64.is_some() { "yes" } else { "no" },
-            if !lookback_frames.is_empty() {
+            if lookback_frames_count > 0 {
                 format!(
-                    "\n- Historical RAM keyframes attached: {} (chronological oldest -> newest, followed by current live screen)",
-                    lookback_frames.len()
+                    "\n- Historical RAM keyframes attached: {lookback_frames_count} (chronological oldest -> newest, followed by current live screen)"
                 )
             } else {
                 String::new()
@@ -828,7 +856,7 @@ impl BrainService {
             } else {
                 ""
             },
-            if screen_changed && frame_b64.is_some() && lookback_frames.is_empty() {
+            if screen_changed && frame_b64.is_some() && lookback_frames_count == 0 {
                 "\n- Foreground window changed since last turn: YES (inspect ONLY the current screenshot; NEVER repeat UI elements from earlier screens)"
             } else {
                 ""
@@ -887,12 +915,12 @@ impl BrainService {
 
         // Build interleaved `(label, jpeg_base64)` slice for single-frame OR multi-frame lookback
         // (interleaving `[Historical frame T-Xs | App]` before each image prevents llama.cpp #24303 merge).
-        let mut llm_images: Vec<(&str, &str)> = Vec::with_capacity(lookback_frames.len() + 1);
-        for (lbl, b64) in &lookback_frames {
+        let mut llm_images: Vec<(&str, &str)> = Vec::with_capacity(lookback_frames_count + 1);
+        for (lbl, b64, _, _, _) in &lookback_raw {
             llm_images.push((lbl.as_str(), b64.as_str()));
         }
         if let Some(ref live_b64) = frame_b64 {
-            let live_lbl = if lookback_frames.is_empty() {
+            let live_lbl = if lookback_frames_count == 0 {
                 ""
             } else {
                 "[Current live screen]"
@@ -1398,6 +1426,36 @@ impl BrainService {
         );
 
         // Save valid compact JSON assistant turn to rolling history & record numeric telemetry
+        // plus zero-overhead RAM-only rich debug inspection (moved AFTER overlay render!).
+        let capture_path = if !want_image {
+            "text_only"
+        } else if crop_rect.is_some() {
+            "adaptive_1to1_crop"
+        } else {
+            "fullscreen"
+        };
+        let mut debug_images: Vec<DebugTurnImage> = Vec::with_capacity(lookback_frames_count + 1);
+        for (lbl, _, raw_jpg, iw, ih) in lookback_raw {
+            debug_images.push(DebugTurnImage {
+                label: lbl,
+                width: iw,
+                height: ih,
+                jpeg_bytes: raw_jpg,
+            });
+        }
+        if let Some((raw_jpg, iw, ih)) = live_debug_img {
+            debug_images.push(DebugTurnImage {
+                label: if crop_rect.is_some() {
+                    "Live 1:1 foreground crop".into()
+                } else {
+                    "Live fullscreen capture".into()
+                },
+                width: iw,
+                height: ih,
+                jpeg_bytes: raw_jpg,
+            });
+        }
+        let ts_now = crate::sense::memory::now_epoch_ms();
         {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.last_parse_json = parsed_json;
@@ -1405,7 +1463,7 @@ impl BrainService {
             g.last_pointers_rendered = rendered_ptrs;
             g.telemetry.record(TurnTrace {
                 turn_id,
-                ts_epoch_ms: crate::sense::memory::now_epoch_ms(),
+                ts_epoch_ms: ts_now,
                 model: cfg.model.clone(),
                 endpoint_class,
                 streaming: used_stream,
@@ -1421,6 +1479,39 @@ impl BrainService {
                 pointers_requested: reply.pointers.len(),
                 pointers_rendered: rendered_ptrs,
                 parsed_json,
+            });
+            g.telemetry.push_turn_detail(DebugTurnRecord {
+                turn_id,
+                ts_epoch_ms: ts_now,
+                source: req.source.clone().unwrap_or_else(|| "api".into()),
+                query: query.clone(),
+                model: cfg.model.clone(),
+                grounder_model: cfg.grounder_model.clone(),
+                route: route.as_str().into(),
+                activity: desktop_activity.as_str().into(),
+                drm_blackout,
+                recall_hits,
+                capture_path: capture_path.into(),
+                capture_rect: crop_rect.map(|r| r.to_arr()),
+                vscreen_rect: vscreen.to_arr(),
+                context_ms,
+                capture_ms,
+                ttft_ms: Some(final_ttft),
+                llm_total_ms,
+                grounder_ms,
+                grounder_refined,
+                render_ms,
+                e2e_ms,
+                retention: retention.as_str().into(),
+                ttl_ms,
+                parsed_json,
+                outcome: TurnOutcome::Success,
+                error: None,
+                system_prompt,
+                user_payload: final_payload,
+                raw_llm_output: raw_text.clone(),
+                reply_json: serde_json::to_value(&reply).unwrap_or_else(|_| json!({})),
+                images: debug_images,
             });
             if want_image && !cur_fg_sig.is_empty() {
                 g.last_fg_sig = cur_fg_sig;
@@ -1456,7 +1547,7 @@ impl BrainService {
             "mode": profile.id,
             "route": route.as_str(),
             "recall_hits": recall_hits,
-            "lookback_frames": lookback_frames.len(),
+            "lookback_frames": lookback_frames_count,
             "activity": desktop_activity.as_str(),
             "drm_blackout": drm_blackout,
             "attached_screen": frame_b64.is_some(),

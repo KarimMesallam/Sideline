@@ -530,8 +530,8 @@ impl DxgiSensor {
             && dirty_bbox_area_px >= 40_000
             && is_region_pure_black(bgra_slice, w as usize, h as usize, pitch, dirty_bbox);
 
-        // 2. Keep Always-On background RAM frames compact (<= 960px), while on-demand /ask
-        //    captures (`force == true`) use <= 1920px so normal-zoom browser text is sharp on ultrawide/4K!
+        // 2. Keep Always-On background RAM JPEGs compact (<= 960px), while running WinRT OCR
+        //    at <= 1920px so ultrawide/4K UI text stays sharp & searchable (0% GPU cost)!
         let max_w = if force { 1920u32 } else { 960u32 };
         let (out_w, out_h) = if w > max_w {
             (max_w, ((h as u64 * max_w as u64) / w as u64).max(1) as u32)
@@ -539,9 +539,15 @@ impl DxgiSensor {
             (w, h)
         };
         let collect_ocr = run_ocr && !fg_affinity_protected && !protected_region_black && self.ocr.is_some();
+        let ocr_max_w = 1920u32;
+        let (ocr_w, ocr_h) = if w > ocr_max_w {
+            (ocr_max_w, ((h as u64 * ocr_max_w as u64) / w as u64).max(1) as u32)
+        } else {
+            (w, h)
+        };
         let mut rgb = Vec::with_capacity((out_w * out_h * 3) as usize);
         let mut ocr_bgra = if collect_ocr {
-            Vec::with_capacity((out_w * out_h * 4) as usize)
+            Vec::with_capacity((ocr_w * ocr_h * 4) as usize)
         } else {
             Vec::new()
         };
@@ -552,16 +558,21 @@ impl DxgiSensor {
             for x in 0..out_w as usize {
                 let sx = (x * w as usize) / out_w as usize;
                 let off = row_off + sx * 4;
-                let b = bgra_slice[off];
-                let g = bgra_slice[off + 1];
-                let r = bgra_slice[off + 2];
-                rgb.push(r);
-                rgb.push(g);
-                rgb.push(b);
-                if collect_ocr {
-                    ocr_bgra.push(b);
-                    ocr_bgra.push(g);
-                    ocr_bgra.push(r);
+                rgb.push(bgra_slice[off + 2]);
+                rgb.push(bgra_slice[off + 1]);
+                rgb.push(bgra_slice[off]);
+            }
+        }
+        if collect_ocr {
+            for y in 0..ocr_h as usize {
+                let sy = (y * h as usize) / ocr_h as usize;
+                let row_off = sy * pitch;
+                for x in 0..ocr_w as usize {
+                    let sx = (x * w as usize) / ocr_w as usize;
+                    let off = row_off + sx * 4;
+                    ocr_bgra.push(bgra_slice[off]);
+                    ocr_bgra.push(bgra_slice[off + 1]);
+                    ocr_bgra.push(bgra_slice[off + 2]);
                     ocr_bgra.push(255);
                 }
             }
@@ -578,7 +589,7 @@ impl DxgiSensor {
             .map_err(|e| format!("jpeg encode: {e}"))?;
 
         let ocr_text = if collect_ocr {
-            self.run_winrt_ocr(&ocr_bgra, out_w as i32, out_h as i32)
+            self.run_winrt_ocr(&ocr_bgra, ocr_w as i32, ocr_h as i32)
         } else {
             None
         };

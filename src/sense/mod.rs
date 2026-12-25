@@ -137,8 +137,12 @@ impl SenseService {
     }
 
     /// Returns up to `max_frames` visually distinct historical RAM keyframes (`dHash >= 6`)
-    /// formatted as `("[Historical frame T-Xs | App]", base64_jpeg)` chronologically oldest -> newest.
-    pub fn lookback_frames_base64(&self, query: &str, max_frames: usize) -> Vec<(String, String)> {
+    /// with raw JPEG bytes, dimensions, and base64 for both VLM lookback and zero-copy debug inspection.
+    pub fn lookback_frames_raw(
+        &self,
+        query: &str,
+        max_frames: usize,
+    ) -> Vec<(String, String, Vec<u8>, u32, u32)> {
         let mem = self.mem.lock().unwrap_or_else(|e| e.into_inner());
         let now = now_epoch_ms();
         mem.pick_lookback_keyframes(query, now, max_frames)
@@ -147,9 +151,17 @@ impl SenseService {
                 let ago_s = now.saturating_sub(kf.ts_ms) / 1000;
                 let lbl = format!("[Historical frame T-{ago_s}s | {}]", kf.app_title);
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&kf.jpeg_bytes);
-                (lbl, b64)
+                (lbl, b64, kf.jpeg_bytes, kf.width, kf.height)
             })
             .collect()
+    }
+
+    pub fn latest_frame_jpeg_bytes(&self) -> Option<Vec<u8>> {
+        self.mem
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .latest_frame()
+            .map(|k| k.jpeg_bytes.clone())
     }
 
     pub fn activity_and_drm(&self) -> (memory::ActivityKind, bool) {

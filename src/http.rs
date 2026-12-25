@@ -344,6 +344,29 @@ fn handle_conn(
         return write_resp(&mut stream, 200, "text/html; charset=utf-8", html.as_bytes());
     }
 
+    if method == "GET" && path == "/debug/turn_image" {
+        let mut turn_id = 0u64;
+        let mut idx = 0usize;
+        for kv in query.split('&') {
+            if let Some(v) = kv.strip_prefix("turn=") {
+                turn_id = v.parse().unwrap_or(0);
+            } else if let Some(v) = kv.strip_prefix("idx=") {
+                idx = v.parse().unwrap_or(0);
+            }
+        }
+        return match deps.brain.debug_turn_image(turn_id, idx) {
+            Some(bytes) => write_resp(&mut stream, 200, "image/jpeg", &bytes),
+            None => write_resp(&mut stream, 404, "application/json", br#"{"error":"image not found"}"#),
+        };
+    }
+
+    if method == "GET" && path == "/debug/live_frame" {
+        return match deps.sense.latest_frame_jpeg_bytes() {
+            Some(bytes) => write_resp(&mut stream, 200, "image/jpeg", &bytes),
+            None => write_resp(&mut stream, 404, "application/json", br#"{"error":"no frame in RAM yet"}"#),
+        };
+    }
+
     let (status, val) = route_api(method, path, query, &body, &deps);
     let out = serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec());
     write_resp(&mut stream, status, "application/json", &out)
@@ -494,6 +517,14 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(0);
             (200, brain.debug_events_json(after))
+        }
+        ("GET", "/debug/turns") => {
+            let limit = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("limit="))
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(12);
+            (200, brain.debug_turns_json(limit))
         }
         ("DELETE", "/debug/events") => (200, brain.clear_debug_events()),
         ("POST", "/ask") => match serde_json::from_slice::<AskRequest>(body) {

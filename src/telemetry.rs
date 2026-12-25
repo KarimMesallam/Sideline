@@ -6,11 +6,59 @@
 //! `p50/p95/p99` latency distributions (never sums stage p95s!).
 
 use serde::Serialize;
+use serde_json::{json, Value};
 use sideline_policy::EndpointClass;
 use std::collections::VecDeque;
 
 const MAX_TRACES: usize = 256;
 const MAX_EVENTS: usize = 300;
+const MAX_DEBUG_TURNS: usize = 12;
+
+#[derive(Debug, Clone)]
+pub struct DebugTurnImage {
+    pub label: String,
+    pub width: u32,
+    pub height: u32,
+    pub jpeg_bytes: Vec<u8>,
+}
+
+/// Full RAM-only verbose turn record for the local debug inspector (screenshots, full prompt,
+/// raw LLM output, parsed reply, grounding details, timings). Zero disk writes, bounded to
+/// `MAX_DEBUG_TURNS` in RAM, and wiped immediately on `panic_pause_and_wipe` / `clear_events`.
+#[derive(Debug, Clone)]
+pub struct DebugTurnRecord {
+    pub turn_id: u64,
+    pub ts_epoch_ms: u64,
+    pub source: String,
+    pub query: String,
+    pub model: String,
+    pub grounder_model: String,
+    pub route: String,
+    pub activity: String,
+    pub drm_blackout: bool,
+    pub recall_hits: usize,
+    pub capture_path: String,
+    pub capture_rect: Option<[i32; 4]>,
+    pub vscreen_rect: [i32; 4],
+    pub context_ms: u64,
+    pub capture_ms: u64,
+    pub ttft_ms: Option<u64>,
+    pub llm_total_ms: u64,
+    pub grounder_ms: u64,
+    pub grounder_refined: usize,
+    pub render_ms: u64,
+    pub e2e_ms: u64,
+    pub retention: String,
+    pub ttl_ms: Option<u64>,
+    pub parsed_json: bool,
+    pub outcome: TurnOutcome,
+    pub error: Option<String>,
+    pub system_prompt: String,
+    pub user_payload: String,
+    pub raw_llm_output: String,
+    pub reply_json: Value,
+    pub images: Vec<DebugTurnImage>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DebugEvent {
@@ -117,6 +165,7 @@ pub struct TelemetryStore {
     next_event_seq: u64,
     traces: VecDeque<TurnTrace>,
     events: VecDeque<DebugEvent>,
+    debug_turns: VecDeque<DebugTurnRecord>,
 }
 
 impl TelemetryStore {
@@ -153,6 +202,81 @@ impl TelemetryStore {
 
     pub fn clear_events(&mut self) {
         self.events.clear();
+        self.debug_turns.clear();
+    }
+
+    pub fn push_turn_detail(&mut self, rec: DebugTurnRecord) {
+        self.debug_turns.push_back(rec);
+        while self.debug_turns.len() > MAX_DEBUG_TURNS {
+            self.debug_turns.pop_front();
+        }
+    }
+
+    pub fn turn_details_json(&self, limit: usize) -> Value {
+        let items: Vec<Value> = self
+            .debug_turns
+            .iter()
+            .rev()
+            .take(limit.clamp(1, MAX_DEBUG_TURNS))
+            .map(|t| {
+                let imgs: Vec<Value> = t
+                    .images
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, im)| {
+                        json!({
+                            "idx": idx,
+                            "label": im.label,
+                            "width": im.width,
+                            "height": im.height,
+                            "bytes": im.jpeg_bytes.len(),
+                        })
+                    })
+                    .collect();
+                json!({
+                    "turn_id": t.turn_id,
+                    "ts_epoch_ms": t.ts_epoch_ms,
+                    "source": t.source,
+                    "query": t.query,
+                    "model": t.model,
+                    "grounder_model": t.grounder_model,
+                    "route": t.route,
+                    "activity": t.activity,
+                    "drm_blackout": t.drm_blackout,
+                    "recall_hits": t.recall_hits,
+                    "capture_path": t.capture_path,
+                    "capture_rect": t.capture_rect,
+                    "vscreen_rect": t.vscreen_rect,
+                    "context_ms": t.context_ms,
+                    "capture_ms": t.capture_ms,
+                    "ttft_ms": t.ttft_ms,
+                    "llm_total_ms": t.llm_total_ms,
+                    "grounder_ms": t.grounder_ms,
+                    "grounder_refined": t.grounder_refined,
+                    "render_ms": t.render_ms,
+                    "e2e_ms": t.e2e_ms,
+                    "retention": t.retention,
+                    "ttl_ms": t.ttl_ms,
+                    "parsed_json": t.parsed_json,
+                    "outcome": t.outcome,
+                    "error": t.error,
+                    "system_prompt": t.system_prompt,
+                    "user_payload": t.user_payload,
+                    "raw_llm_output": t.raw_llm_output,
+                    "reply": t.reply_json,
+                    "images": imgs,
+                })
+            })
+            .collect();
+        json!({ "ok": true, "count": items.len(), "turns": items })
+    }
+
+    pub fn turn_image_bytes(&self, turn_id: u64, img_idx: usize) -> Option<Vec<u8>> {
+        self.debug_turns
+            .iter()
+            .find(|t| t.turn_id == turn_id)
+            .and_then(|t| t.images.get(img_idx))
+            .map(|im| im.jpeg_bytes.clone())
     }
 
     pub fn record(&mut self, trace: TurnTrace) {
@@ -165,6 +289,7 @@ impl TelemetryStore {
     pub fn clear(&mut self) {
         self.traces.clear();
         self.events.clear();
+        self.debug_turns.clear();
     }
 
     pub fn summary(&self, recent_limit: usize) -> TelemetrySummary {

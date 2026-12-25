@@ -455,6 +455,50 @@ impl AudioService {
             .format_prompt(now_ms(), max_chars)
     }
 
+    /// Formats recent audio transcript while omitting a trailing `"You"` entry that duplicates
+    /// the active turn's `current_query` (prevents sending the user's question twice to the LLM).
+    pub fn recent_transcript_prompt_for_turn(&self, max_chars: usize, current_query: &str) -> String {
+        let q_norm = current_query.trim().to_ascii_lowercase();
+        let inner = lock_unpoisoned(&self.inner);
+        if inner.transcripts.entries.is_empty() {
+            return String::new();
+        }
+        let now = now_ms();
+        let mut lines = Vec::new();
+        let last_idx = inner.transcripts.entries.len().saturating_sub(1);
+        for (idx, e) in inner.transcripts.entries.iter().enumerate() {
+            if idx == last_idx
+                && e.speaker == "You"
+                && !q_norm.is_empty()
+                && e.text.trim().to_ascii_lowercase() == q_norm
+            {
+                continue;
+            }
+            let ago = now.saturating_sub(e.ts_ms) / 1000;
+            lines.push(format!("- [-{ago}s] {}: {}", e.speaker, e.text));
+        }
+        if lines.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from("<audio_transcript>\n");
+        let mut used = out.len() + 20;
+        let mut kept = Vec::new();
+        for l in lines.into_iter().rev() {
+            if used + l.len() + 1 > max_chars {
+                break;
+            }
+            used += l.len() + 1;
+            kept.push(l);
+        }
+        kept.reverse();
+        for l in kept {
+            out.push_str(&l);
+            out.push('\n');
+        }
+        out.push_str("</audio_transcript>");
+        out
+    }
+
     pub fn wipe_transcripts(&self, last_seconds: Option<u64>) -> usize {
         lock_unpoisoned(&self.inner)
             .transcripts
@@ -469,8 +513,7 @@ impl AudioService {
             return None;
         }
         let (wake, continuous, in_follow_up, window_ms) = {
-            let mut st = lock_unpoisoned(&self.inner);
-            st.transcripts.push(speaker, clean, now_ms());
+            let st = lock_unpoisoned(&self.inner);
             let follow = st.follow_up_until.is_some_and(|t| Instant::now() < t);
             (
                 st.wake_word.clone(),
@@ -481,6 +524,9 @@ impl AudioService {
         };
 
         if speaker == "Speaker" {
+            lock_unpoisoned(&self.inner)
+                .transcripts
+                .push(speaker, clean, now_ms());
             // Remote meeting/lecture audio goes into rolling transcript (and triggers callback in continuous meeting mode)
             if continuous
                 && let Some(cb) = lock_unpoisoned(&self.on_query).clone() {
@@ -524,6 +570,10 @@ impl AudioService {
                 self.transition_state(VoiceState::Listening, "Listening...", 0.40, None);
                 return None;
             }
+            // Only log genuine spoken queries into rolling transcripts (never bare wake/stop/filler/holds!)
+            lock_unpoisoned(&self.inner)
+                .transcripts
+                .push(speaker, q, now_ms());
             self.open_follow_up_window_ms(window_ms);
             self.transition_state(VoiceState::Processing, "Thinking...", 0.38, None);
             if let Some(cb) = lock_unpoisoned(&self.on_query).clone() {
@@ -1103,6 +1153,8 @@ mod tests {
         assert_eq!(svc.handle_transcribed_text("You", "Hey sideline, stop it."), None);
         assert!(lock_unpoisoned(&queries).is_empty());
         assert!(!svc.status().follow_up_active);
+        // None of the wake/backchannel/hold/stop control phrases may pollute <audio_transcript>!
+        assert_eq!(svc.status().transcript_count, 0);
 
         // Long follow-up (> 15s while user is actively speaking) must NEVER time out or drop!
         let _ = svc.handle_transcribed_text("You", "Sideline");
@@ -1124,5 +1176,13 @@ mod tests {
             true,
         );
         assert_eq!(q.as_deref(), Some("Check the long explanation on this page"));
+        // Active query is recorded for future turns, but omitted from THIS turn's <audio_transcript> so it's never sent twice!
+        assert_eq!(svc.status().transcript_count, 1);
+        assert!(svc
+            .recent_transcript_prompt_for_turn(800, "Check the long explanation on this page")
+            .is_empty());
+        assert!(svc
+            .recent_transcript_prompt_for_turn(800, "next question")
+            .contains("Check the long explanation"));
     }
 }
