@@ -517,6 +517,13 @@ impl AudioService {
             if !wake_matched && is_backchannel_filler(&norm) {
                 return None;
             }
+            // Thinking-aloud holds ("Let me think", "Hold on", "Um, that's great, but uh well um uh"):
+            // stay quietly in Listening and extend the follow-up window without interrupting via LLM!
+            if !wake_matched && is_thinking_aloud_hold(&norm) {
+                self.open_follow_up_window_ms(window_ms);
+                self.transition_state(VoiceState::Listening, "Listening...", 0.40, None);
+                return None;
+            }
             self.open_follow_up_window_ms(window_ms);
             self.transition_state(VoiceState::Processing, "Thinking...", 0.38, None);
             if let Some(cb) = lock_unpoisoned(&self.on_query).clone() {
@@ -892,6 +899,7 @@ fn is_stop_command(norm: &str) -> bool {
             | "clear screen"
             | "hide that"
             | "close that"
+            | "stop listening"
             | "wrong stop"
             | "quiet"
             | "be quiet"
@@ -939,6 +947,39 @@ fn is_backchannel_filler(norm: &str) -> bool {
             | "actually"
             | "basically"
     )
+}
+
+/// Detects natural thinking-aloud pauses ("let me think", "hold on", "wait a second",
+/// or short utterances trailing off into "um"/"uh"/"hmm") so Sideline keeps listening
+/// quietly instead of jumping in prematurely while the user is still formulating a question.
+fn is_thinking_aloud_hold(norm: &str) -> bool {
+    let hold_phrases = [
+        "let me think",
+        "let me see",
+        "hold on",
+        "hang on",
+        "wait a second",
+        "wait a sec",
+        "one second",
+        "one sec",
+        "give me a second",
+        "give me a sec",
+        "just a second",
+        "just a moment",
+        "thinking",
+    ];
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    if words.is_empty() {
+        return false;
+    }
+    if words.len() <= 8 && hold_phrases.iter().any(|p| norm.contains(p)) {
+        return true;
+    }
+    let trailing_hesitation = matches!(
+        words.last().copied(),
+        Some("um" | "uh" | "umm" | "uhh" | "hmm" | "hmmm" | "er" | "erm")
+    );
+    trailing_hesitation && words.len() <= 10
 }
 
 #[cfg(test)]
@@ -1047,6 +1088,15 @@ mod tests {
         assert_eq!(svc.handle_transcribed_text("You", "Okay."), None);
         assert_eq!(svc.handle_transcribed_text("You", "Mm-hmm."), None);
         assert_eq!(svc.handle_transcribed_text("You", "Yeah."), None);
+        assert_eq!(svc.handle_transcribed_text("You", "where"), None);
+        assert!(lock_unpoisoned(&queries).is_empty());
+
+        // Thinking-aloud phrases & trailing "uh"/"um" hold Listening open without firing LLM!
+        assert_eq!(svc.handle_transcribed_text("You", "Let me think."), None);
+        assert_eq!(svc.handle_transcribed_text("You", "Let me think. Uh"), None);
+        assert_eq!(svc.handle_transcribed_text("You", "Um, that's great, but uh well um uh"), None);
+        assert_eq!(svc.status().voice_state, VoiceState::Listening);
+        assert!(svc.status().follow_up_active);
         assert!(lock_unpoisoned(&queries).is_empty());
 
         // "Hey sideline, stop it." cancels & clears follow-up without calling LLM!
