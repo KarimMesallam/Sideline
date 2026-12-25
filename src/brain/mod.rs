@@ -319,8 +319,7 @@ impl BrainService {
             (g.cfg.clone(), g.modes.active(), g.history.clone())
         };
 
-        let preview: String = query.chars().take(42).collect();
-        self.audio.mark_processing(&preview);
+        self.audio.mark_processing("Thinking...");
 
         // Gather rich local context (timeline + audio transcript + fresh clean screenshot)
         let timeline = self
@@ -353,7 +352,9 @@ impl BrainService {
              Rules:\n\
              - Keep `bubbles` short (1-3 bubbles max, 1-2 crisp sentences each, plain text, no markdown).\n\
              - Omit `pointers` (empty array) unless referring to a specific region on screen.\n\
-             - Choose `retention` based on reply importance (never assume reading is detected): `timed` for brief confirmations/ephemeral facts, `until_next` for explanations or a single pointer that stays until the next request, `until_dismissed` for warnings, errors, checklists, or multi-step instructions that must stay until explicitly dismissed.\n\
+             - When pointing to an input field, button, dropdown, or slider, place `rel_point` at the exact geometric CENTER of the control (never on its border/edge), or use `rel_rect` around the full control.\n\
+             - Only describe or point to UI elements clearly visible in the CURRENT screenshot. If a requested field or section is scrolled out of view or unreadable, explicitly say it is not visible in the current viewport and ask the user to scroll or zoom rather than guessing.\n\
+             - Choose `retention` based on reply importance (never assume reading is detected): `timed` for brief confirmations/ephemeral facts, `until_next` for explanations or pointers that stay until the next request, `until_dismissed` for warnings, errors, checklists, or multi-step instructions that must stay until explicitly dismissed.\n\
              - Coordinates in `rel_point` [u,v] or `rel_rect` [u1,v1,u2,v2] are normalized 0.0..1.0 of the screen.",
             profile.persona
         );
@@ -429,6 +430,9 @@ impl BrainService {
                 g.history.drain(0..drain);
             }
         }
+
+        // Refresh natural follow-up window AFTER reply renders so slow LLM turns never eat it.
+        self.audio.refresh_follow_up_if_active();
 
         // Speak if active mode & TTS config allow voice output; otherwise return pill to idle.
         if profile.audio_out != "visual_only"
@@ -575,7 +579,6 @@ pub fn classify_reply_retention(
     let requires_ack = user_asked_pin
         || has_alert_pointer
         || profile.id == "watch"
-        || reply.pointers.len() >= 2
         || reply.bubbles.len() >= 3
         || has_multi_step;
 
@@ -717,7 +720,37 @@ mod tests {
         let (r6, _) = classify_reply_retention(&brief, &ambient, "pin this on screen", None, None);
         assert_eq!(r6, Retention::UntilDismissed);
 
-        // 7. Explicit caller override wins
+        // 7. Multi-pointer informational reply -> until_next (swept cleanly on next request, not stuck forever)
+        let multi_ptr = SpatialReply {
+            bubbles: vec!["Here are the fields on this page.".into()],
+            pointers: vec![
+                llm::SpatialPointerSpec {
+                    text: "Font size".into(),
+                    title: String::new(),
+                    rel_point: Some([0.3, 0.3]),
+                    rel_rect: None,
+                    window: None,
+                    target_style: Some("beacon".into()),
+                    style: Some("info".into()),
+                },
+                llm::SpatialPointerSpec {
+                    text: "Theme".into(),
+                    title: String::new(),
+                    rel_point: Some([0.3, 0.4]),
+                    rel_rect: None,
+                    window: None,
+                    target_style: Some("beacon".into()),
+                    style: Some("info".into()),
+                },
+            ],
+            speak: None,
+            retention: None,
+            ttl_ms: None,
+        };
+        let (r_mp, _) = classify_reply_retention(&multi_ptr, &ambient, "point to the fields", None, None);
+        assert_eq!(r_mp, Retention::UntilNext);
+
+        // 8. Explicit caller override wins
         let (r7, ttl7) = classify_reply_retention(&steps, &ambient, "steps", Some("timed"), Some(2500));
         assert_eq!(r7, Retention::Timed);
         assert_eq!(ttl7, Some(2500));

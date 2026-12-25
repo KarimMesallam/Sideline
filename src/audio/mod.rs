@@ -142,7 +142,7 @@ impl Default for AudioState {
             queued_utterances: 0,
             stt: SttConfig::default(),
             tts: TtsConfig::default(),
-            turn_silence_ms: 820,
+            turn_silence_ms: 1150,
             transcripts: TranscriptLog::new(1800),
             last_error: None,
         }
@@ -377,6 +377,14 @@ impl AudioService {
             Some(Instant::now() + Duration::from_millis(ms.max(100)));
     }
 
+    pub fn refresh_follow_up_if_active(&self) {
+        let mut st = lock_unpoisoned(&self.inner);
+        if st.follow_up_until.is_some() {
+            let wms = st.follow_up_window_ms.max(100);
+            st.follow_up_until = Some(Instant::now() + Duration::from_millis(wms));
+        }
+    }
+
     pub fn tts_is_audible(&self) -> bool {
         lock_unpoisoned(&self.inner).tts.mode != "visual_only"
     }
@@ -568,11 +576,14 @@ impl AudioService {
         std::thread::spawn(move || {
             let mut mic_stream: Option<cpal::Stream> = None;
             let mut mic_rx: Option<std::sync::mpsc::Receiver<Vec<i16>>> = None;
+            let mut mic_failed = Arc::new(AtomicBool::new(false));
+            let mut mic_last_pcm = Instant::now();
             let mut lb_stream: Option<cpal::Stream> = None;
             let mut lb_rx: Option<std::sync::mpsc::Receiver<Vec<i16>>> = None;
+            let mut lb_failed = Arc::new(AtomicBool::new(false));
 
-            let mut mic_vad = VadTracker::new(820);
-            let mut lb_vad = VadTracker::new(950);
+            let mut mic_vad = VadTracker::new(1150);
+            let mut lb_vad = VadTracker::new(1150);
 
             while !svc.stop.load(Ordering::Relaxed) {
                 svc.tick(Instant::now());
@@ -583,13 +594,31 @@ impl AudioService {
                 };
                 mic_vad.set_turn_silence_ms(turn_ms);
 
+                // Auto-recover WASAPI mic stream if cpal reported an error or callbacks stalled > 4s
+                if enabled
+                    && mic_stream.is_some()
+                    && (mic_failed.load(Ordering::Acquire)
+                        || mic_last_pcm.elapsed() > Duration::from_secs(4))
+                {
+                    mic_stream = None;
+                    mic_rx = None;
+                    mic_vad.reset();
+                    let mut st = lock_unpoisoned(&svc.inner);
+                    st.mic_active = false;
+                    st.last_error = Some("Mic stream interrupted — reconnecting...".into());
+                }
+
                 // Manage Mic stream lifecycle dynamically
                 if enabled && mic_stream.is_none() {
                     let (tx, rx) = std::sync::mpsc::channel();
-                    match capture::open_mic_stream(tx) {
+                    let flag = Arc::new(AtomicBool::new(false));
+                    match capture::open_mic_stream(tx, Arc::clone(&flag)) {
                         Ok(s) => {
                             mic_stream = Some(s);
                             mic_rx = Some(rx);
+                            mic_failed = flag;
+                            mic_last_pcm = Instant::now();
+                            mic_vad.reset();
                             let mut st = lock_unpoisoned(&svc.inner);
                             st.mic_active = true;
                             st.last_error = None;
@@ -602,18 +631,30 @@ impl AudioService {
                 } else if !enabled && mic_stream.is_some() {
                     mic_stream = None;
                     mic_rx = None;
+                    mic_vad.reset();
                     let mut st = lock_unpoisoned(&svc.inner);
                     st.mic_active = false;
                     st.mic_level = 0.0;
                 }
 
+                // Auto-recover WASAPI loopback stream on error
+                if enabled && lb_enabled && lb_stream.is_some() && lb_failed.load(Ordering::Acquire) {
+                    lb_stream = None;
+                    lb_rx = None;
+                    lb_vad.reset();
+                    lock_unpoisoned(&svc.inner).loopback_active = false;
+                }
+
                 // Manage System Loopback stream lifecycle dynamically (Meeting / Learning mode)
                 if enabled && lb_enabled && lb_stream.is_none() {
                     let (tx, rx) = std::sync::mpsc::channel();
-                    match capture::open_loopback_stream(tx) {
+                    let flag = Arc::new(AtomicBool::new(false));
+                    match capture::open_loopback_stream(tx, Arc::clone(&flag)) {
                         Ok(s) => {
                             lb_stream = Some(s);
                             lb_rx = Some(rx);
+                            lb_failed = flag;
+                            lb_vad.reset();
                             lock_unpoisoned(&svc.inner).loopback_active = true;
                         }
                         Err(e) => {
@@ -623,6 +664,7 @@ impl AudioService {
                 } else if (!enabled || !lb_enabled) && lb_stream.is_some() {
                     lb_stream = None;
                     lb_rx = None;
+                    lb_vad.reset();
                     lock_unpoisoned(&svc.inner).loopback_active = false;
                 }
 
@@ -634,6 +676,7 @@ impl AudioService {
                 // Drain mic chunks
                 if let Some(ref rx) = mic_rx {
                     while let Ok(pcm) = rx.try_recv() {
+                        mic_last_pcm = Instant::now();
                         for ev in mic_vad.push_samples(&pcm) {
                             match ev {
                                 VadEvent::SpeechStart => {

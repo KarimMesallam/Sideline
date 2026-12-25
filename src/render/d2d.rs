@@ -48,9 +48,10 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
+    BeginPaint, CreateCompatibleDC, CreateDIBSection, CreatePen, CreateSolidBrush, DeleteDC,
+    DeleteObject, Ellipse, EndPaint, FillRect, LineTo, MoveToEx, SelectObject, AC_SRC_ALPHA,
     AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
-    HDC, HGDIOBJ,
+    HDC, HGDIOBJ, PAINTSTRUCT, PS_SOLID,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -62,13 +63,15 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, LoadIconW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity,
-    SetWindowPos, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, IDI_APPLICATION,
-    MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOZORDER, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RETURNCMD, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_DISPLAYCHANGE, WM_HOTKEY,
-    WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, KillTimer, LoadCursorW, LoadIconW,
+    PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
+    UpdateLayeredWindow, HWND_TOPMOST, IDC_HAND, IDI_APPLICATION, MA_NOACTIVATE, MF_SEPARATOR,
+    MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
 const TIMER_ANIM_ID: usize = 1;
@@ -879,39 +882,28 @@ impl D2DRenderer {
         primary_wa: Rect,
         theme: &str,
         card_alpha: f32,
-        title_fmt: &IDWriteTextFormat,
+        _title_fmt: &IDWriteTextFormat,
         body_fmt: &IDWriteTextFormat,
     ) {
         let th = theme_colors(theme);
-        let rgb = match status.state.as_str() {
-            "listening" | "wake_armed" => (56, 189, 248), // sky
-            "thinking" | "processing" => (251, 191, 36),  // amber
-            "speaking" => (52, 211, 153),                 // emerald
-            "timeout" | "cancelled" => (251, 191, 36),    // amber
-            "failed" | "paused" => (248, 113, 113),       // rose
+        let (rgb, label) = match status.state.as_str() {
+            "listening" | "wake_armed" => ((56, 189, 248), "Listening"),
+            "thinking" | "processing" => ((251, 191, 36), "Thinking"),
+            "speaking" => ((52, 211, 153), "Speaking"),
+            "timeout" => ((251, 191, 36), "Timed out"),
+            "cancelled" => ((251, 191, 36), "Cancelled"),
+            "failed" => ((248, 113, 113), "Failed"),
+            "paused" => ((248, 113, 113), "Paused"),
             _ => return,
         };
-        let label = if !status.text.is_empty() {
-            status.text.clone()
-        } else {
-            match status.state.as_str() {
-                "listening" | "wake_armed" => "Listening...".into(),
-                "thinking" | "processing" => "Thinking...".into(),
-                "speaking" => "Speaking...".into(),
-                "timeout" => "Timed out".into(),
-                "failed" => "Request failed".into(),
-                "cancelled" => "Cancelled".into(),
-                "paused" => "Sideline Paused".into(),
-                _ => String::new(),
-            }
-        };
-        let mode_up = status.mode.to_uppercase();
-        let text_w = (label.chars().count() as f32 * 8.2).clamp(80.0, 320.0);
-        let mode_w = (mode_up.chars().count() as f32 * 7.2 + 16.0).clamp(52.0, 120.0);
-        let pill_w = 56.0 + mode_w + text_w + 26.0;
-        let pill_h = 44.0;
+
+        // Compact, unobtrusive capsule anchored at bottom-center (never covers browser tabs/titlebars
+        // and never echoes stale truncated speech back to the user).
+        let text_w = (label.chars().count() as f32 * 8.4).clamp(64.0, 120.0);
+        let pill_w = 36.0 + text_w + 16.0;
+        let pill_h = 34.0;
         let cx = (primary_wa.cx() - self.vrect.x) as f32;
-        let top = (primary_wa.y + 18 - self.vrect.y) as f32;
+        let top = (primary_wa.bottom() - 54 - self.vrect.y) as f32;
         let rc = D2D_RECT_F {
             left: cx - pill_w * 0.5,
             top,
@@ -919,75 +911,54 @@ impl D2DRenderer {
             bottom: top + pill_h,
         };
 
-        // Soft drop shadow
-        if let Ok(sh) = unsafe { self.target.CreateSolidColorBrush(&rgba(0, 0, 0, 0.36), None) } {
+        // Soft ambient drop shadow
+        if let Ok(sh) = unsafe { self.target.CreateSolidColorBrush(&rgba(0, 0, 0, 0.34), None) } {
             let srr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F { left: rc.left, top: rc.top + 4.0, right: rc.right, bottom: rc.bottom + 6.0 },
-                radiusX: 22.0,
-                radiusY: 22.0,
+                rect: D2D_RECT_F { left: rc.left, top: rc.top + 3.0, right: rc.right, bottom: rc.bottom + 5.0 },
+                radiusX: 17.0,
+                radiusY: 17.0,
             };
             unsafe { self.target.FillRoundedRectangle(&srr, &sh) };
         }
-        let rr = D2D1_ROUNDED_RECT { rect: rc, radiusX: 22.0, radiusY: 22.0 };
-        if let Ok(bg) = unsafe { self.target.CreateSolidColorBrush(&rgba(th.bg_top.0, th.bg_top.1, th.bg_top.2, card_alpha), None) } {
+        let rr = D2D1_ROUNDED_RECT { rect: rc, radiusX: 17.0, radiusY: 17.0 };
+        if let Ok(bg) = unsafe { self.target.CreateSolidColorBrush(&rgba(th.bg_top.0, th.bg_top.1, th.bg_top.2, (card_alpha * 0.94).clamp(0.75, 0.96)), None) } {
             unsafe { self.target.FillRoundedRectangle(&rr, &bg) };
         }
-        if let Ok(border) = unsafe { self.target.CreateSolidColorBrush(&rgba(rgb.0, rgb.1, rgb.2, 0.85), None) } {
-            unsafe { self.target.DrawRoundedRectangle(&rr, &border, 1.5, None) };
+        if let Ok(border) = unsafe { self.target.CreateSolidColorBrush(&rgba(rgb.0, rgb.1, rgb.2, 0.55), None) } {
+            unsafe { self.target.DrawRoundedRectangle(&rr, &border, 1.2, None) };
         }
 
-        // Animated 5-bar waveform (or static dot when paused)
+        // Calm breathing glow orb (gentle pulse when active, steady dot when terminal/paused)
         let t = (std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as f32)
-            / 120.0;
-        let base_amp = status.level.clamp(0.18, 1.0);
-        if let Ok(acc) = unsafe { self.target.CreateSolidColorBrush(&rgba(rgb.0, rgb.1, rgb.2, 0.96), None) } {
-            let bx0 = rc.left + 18.0;
-            let mid_y = (rc.top + rc.bottom) * 0.5;
-            for i in 0..5 {
-                let h = if matches!(status.state.as_str(), "paused" | "timeout" | "failed" | "cancelled") {
-                    4.0
-                } else {
-                    let wave = ((t + i as f32 * 0.9).sin() * 0.5 + 0.5) * base_amp;
-                    (5.0 + wave * 16.0).clamp(4.0, 22.0)
-                };
-                let bar = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: bx0 + i as f32 * 6.0,
-                        top: mid_y - h * 0.5,
-                        right: bx0 + i as f32 * 6.0 + 3.4,
-                        bottom: mid_y + h * 0.5,
-                    },
-                    radiusX: 1.7,
-                    radiusY: 1.7,
-                };
-                unsafe { self.target.FillRoundedRectangle(&bar, &acc) };
-            }
-
-            // Mode badge text
-            let mrc = D2D_RECT_F {
-                left: rc.left + 56.0,
-                top: rc.top + 13.0,
-                right: rc.left + 56.0 + mode_w,
-                bottom: rc.bottom - 10.0,
-            };
-            let mwide: Vec<u16> = mode_up.encode_utf16().collect();
-            unsafe {
-                self.target.DrawText(&mwide, title_fmt, &mrc, &acc, D2D1_DRAW_TEXT_OPTIONS_CLIP, Default::default());
-            }
+            / 260.0;
+        let active_pulse = !matches!(status.state.as_str(), "paused" | "timeout" | "failed" | "cancelled");
+        let pulse = if active_pulse {
+            0.5 + 0.5 * t.sin()
+        } else {
+            0.0
+        };
+        let orb_pt = Vector2 { X: rc.left + 20.0, Y: (rc.top + rc.bottom) * 0.5 };
+        if let Ok(halo) = unsafe { self.target.CreateSolidColorBrush(&rgba(rgb.0, rgb.1, rgb.2, 0.16 + 0.22 * pulse), None) } {
+            let rad = 6.5 + 3.5 * pulse + status.level.clamp(0.0, 1.0) * 2.0;
+            unsafe { self.target.FillEllipse(&D2D1_ELLIPSE { point: orb_pt, radiusX: rad, radiusY: rad }, &halo) };
+        }
+        if let Ok(dot) = unsafe { self.target.CreateSolidColorBrush(&rgba(rgb.0, rgb.1, rgb.2, 0.96), None) } {
+            unsafe { self.target.FillEllipse(&D2D1_ELLIPSE { point: orb_pt, radiusX: 4.0, radiusY: 4.0 }, &dot) };
         }
 
-        // Status / live transcript text
+        // Crisp 1-2 word state label
+        let _ = unsafe { body_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING) };
         let _ = unsafe { body_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER) };
         let lrc = D2D_RECT_F {
-            left: rc.left + 56.0 + mode_w,
-            top: rc.top + 2.0,
-            right: rc.right - 16.0,
-            bottom: rc.bottom - 2.0,
+            left: rc.left + 36.0,
+            top: rc.top + 1.0,
+            right: rc.right - 12.0,
+            bottom: rc.bottom - 1.0,
         };
-        if let Ok(fg) = unsafe { self.target.CreateSolidColorBrush(&rgba(th.fg.0, th.fg.1, th.fg.2, 0.95), None) } {
+        if let Ok(fg) = unsafe { self.target.CreateSolidColorBrush(&rgba(th.fg.0, th.fg.1, th.fg.2, 0.94), None) } {
             let lwide: Vec<u16> = label.encode_utf16().collect();
             unsafe {
                 self.target.DrawText(&lwide, body_fmt, &lrc, &fg, D2D1_DRAW_TEXT_OPTIONS_CLIP, Default::default());
@@ -1004,6 +975,121 @@ impl Drop for D2DRenderer {
             let _ = DeleteDC(self.mem_dc);
         }
     }
+}
+
+const DISMISS_BTN_SZ: i32 = 24;
+
+unsafe extern "system" fn dismiss_btn_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_SETCURSOR => {
+            unsafe {
+                if let Ok(cur) = LoadCursorW(None, IDC_HAND) {
+                    let _ = SetCursor(Some(cur));
+                }
+            }
+            LRESULT(1)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut rc);
+                // Chroma-key transparent background (magenta 0x00FF00FF masked by SetLayeredWindowAttributes?
+                // Even simpler: clean dark rounded-square obsidian chip matching the card frame!)
+                let bg = CreateSolidBrush(COLORREF(0x001E1711));
+                let _ = FillRect(hdc, &rc, bg);
+                let ring_pen = CreatePen(PS_SOLID, 1, COLORREF(0x0096754B));
+                let old_pen = SelectObject(hdc, ring_pen.into());
+                let old_br = SelectObject(hdc, bg.into());
+                let _ = Ellipse(hdc, 1, 1, rc.right - 1, rc.bottom - 1);
+                let x_pen = CreatePen(PS_SOLID, 2, COLORREF(0x00F1E8E2));
+                SelectObject(hdc, x_pen.into());
+                let m = 8;
+                let _ = MoveToEx(hdc, m, m, None);
+                let _ = LineTo(hdc, rc.right - m, rc.bottom - m);
+                let _ = MoveToEx(hdc, rc.right - m, m, None);
+                let _ = LineTo(hdc, m, rc.bottom - m);
+                SelectObject(hdc, old_pen);
+                SelectObject(hdc, old_br);
+                let _ = DeleteObject(x_pen.into());
+                let _ = DeleteObject(ring_pen.into());
+                let _ = DeleteObject(bg.into());
+                let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            // Tasteful close-one -> close-all without stealing focus from underlying apps.
+            PENDING_ACTION.store(TRAY_CMD_CLEAR, Ordering::Relaxed);
+            DIRTY_FLAG.store(true, Ordering::Relaxed);
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn create_dismiss_button(hinstance: windows::Win32::Foundation::HMODULE) -> Option<HWND> {
+    let cls = w!("SidelineDismissBtn");
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(dismiss_btn_wnd_proc),
+        hInstance: hinstance.into(),
+        lpszClassName: cls,
+        ..Default::default()
+    };
+    unsafe {
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            cls,
+            PCWSTR(w!("Dismiss Sideline").as_ptr()),
+            WS_POPUP,
+            0,
+            0,
+            DISMISS_BTN_SZ,
+            DISMISS_BTN_SZ,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+        .ok()?;
+        let corner = windows::Win32::Graphics::Dwm::DWMWCP_ROUND;
+        let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+            hwnd,
+            windows::Win32::Graphics::Dwm::DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const c_void,
+            std::mem::size_of_val(&corner) as u32,
+        );
+        Some(hwnd)
+    }
+}
+
+fn hovered_card_dismiss_pos(items: &[SolvedItem], cur: POINT, vrect: Rect) -> Option<(i32, i32)> {
+    for s in items.iter().rev() {
+        if !s.visible {
+            continue;
+        }
+        let Some(pl) = &s.placement else { continue };
+        let r = pl.card_rect;
+        // Include a small halo around the top-right corner so moving onto the X button never flickers.
+        if cur.x >= r.x - 4 && cur.x <= r.right() + 14 && cur.y >= r.y - 14 && cur.y <= r.bottom() + 4 {
+            let bx = (r.right() - DISMISS_BTN_SZ + 6).clamp(vrect.x, (vrect.right() - DISMISS_BTN_SZ).max(vrect.x));
+            let by = (r.y - 6).clamp(vrect.y, (vrect.bottom() - DISMISS_BTN_SZ).max(vrect.y));
+            return Some((bx, by));
+        }
+    }
+    None
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -1190,7 +1276,11 @@ pub fn run_windows_overlay(port: u16, open_settings: bool) -> Result<(), String>
     };
     let sense = SenseService::new(init_sense_mode);
     let audio = AudioService::new();
+    let dismiss_hwnd = create_dismiss_button(hinstance);
     apply_capture_affinity(hwnd, last_exclude);
+    if let Some(dh) = dismiss_hwnd {
+        apply_capture_affinity(dh, last_exclude);
+    }
     let tray_nid = add_tray_icon(hwnd);
     unsafe {
         // Global clear-screen hotkey: Ctrl+Alt+X
@@ -1259,6 +1349,7 @@ pub fn run_windows_overlay(port: u16, open_settings: bool) -> Result<(), String>
 
     let mut msg = MSG::default();
     let mut last_had_content = false;
+    let mut last_dismiss_pos: Option<(i32, i32)> = None;
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
         let act = PENDING_ACTION.swap(0, Ordering::Relaxed);
         if act != 0 {
@@ -1342,6 +1433,9 @@ pub fn run_windows_overlay(port: u16, open_settings: bool) -> Result<(), String>
                 if st.cfg.exclude_from_capture != last_exclude {
                     last_exclude = st.cfg.exclude_from_capture;
                     apply_capture_affinity(hwnd, last_exclude);
+                    if let Some(dh) = dismiss_hwnd {
+                        apply_capture_affinity(dh, last_exclude);
+                    }
                 }
                 if st.hotkey_dirty || st.cfg.quick_ask_hotkey != last_quick_ask_hk {
                     st.hotkey_dirty = false;
@@ -1352,7 +1446,7 @@ pub fn run_windows_overlay(port: u16, open_settings: bool) -> Result<(), String>
                 }
                 let animating = st.has_active_animations(now);
                 let has_content = !st.annotations.is_empty() || st.status.state != "idle";
-                if is_dirty || animating || (last_had_content && !has_content) {
+                let render_payload = if is_dirty || animating || (last_had_content && !has_content) {
                     if is_dirty || st.step_animations(now) {
                         st.recompute_scene(plat.as_ref());
                     }
@@ -1360,9 +1454,45 @@ pub fn run_windows_overlay(port: u16, open_settings: bool) -> Result<(), String>
                     let status = st.status.clone();
                     let cfg = st.cfg.clone();
                     last_had_content = !items.is_empty() || status.state != "idle";
-                    drop(st);
+                    Some((items, status, cfg))
+                } else {
+                    None
+                };
+                let want_dismiss = if dismiss_hwnd.is_some() && !st.solved.is_empty() {
+                    let mut cur_pt = POINT::default();
+                    if unsafe { GetCursorPos(&mut cur_pt) }.is_ok() {
+                        hovered_card_dismiss_pos(&st.solved, cur_pt, renderer.vrect)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                drop(st);
+                if let Some((items, status, cfg)) = render_payload {
                     let primary_wa = plat.monitor_work_area(Rect::new(100, 100, 100, 100));
                     renderer.render(hwnd, &items, &status, primary_wa, &cfg);
+                }
+                if let Some(dh) = dismiss_hwnd
+                    && want_dismiss != last_dismiss_pos
+                {
+                    last_dismiss_pos = want_dismiss;
+                    match want_dismiss {
+                        Some((bx, by)) => unsafe {
+                            let _ = SetWindowPos(
+                                dh,
+                                Some(HWND_TOPMOST),
+                                bx,
+                                by,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                            );
+                        },
+                        None => unsafe {
+                            let _ = ShowWindow(dh, SW_HIDE);
+                        },
+                    }
                 }
                 continue;
             }
@@ -1382,6 +1512,9 @@ pub fn run_windows_overlay(port: u16, open_settings: bool) -> Result<(), String>
         let _ = Shell_NotifyIconW(NIM_DELETE, &tray_nid);
         let _ = KillTimer(Some(hwnd), TIMER_ANIM_ID);
         let _ = KillTimer(Some(hwnd), TIMER_HOUSEKEEPING_ID);
+        if let Some(dh) = dismiss_hwnd {
+            let _ = DestroyWindow(dh);
+        }
         let _ = DestroyWindow(hwnd);
     }
     Ok(())

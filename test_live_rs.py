@@ -642,21 +642,54 @@ def main() -> int:
         assert sc9["ul-1"]["visible"] and sc9["ul-1"]["target_style"] == "underline"
         print(f"PASS check9_rel_underline: target_rect={sc9['ul-1']['target_rect']}")
 
-        # Check 10: Native Direct2D Status Pill (`POST /status`)
+        # Check 10: Native Direct2D Minimal Bottom-Center Status Pill (`POST /status`)
         st_res = client.status(state="listening", mode="ambient", text="Sideline, explain this chart", level=0.78)
         assert st_res["status"]["state"] == "listening"
         _pump(app, 350)
         _capture(out_dir / "sideline_pill.png")
+        s_grab_p = QGuiApplication.primaryScreen()
+        if s_grab_p is not None:
+            s_grab_p.grabWindow(0, wx + ww // 2 - 140, wy + wh - 80, 280, 72).save(str(out_dir / "sideline_pill_crop.png"), "PNG")
         client.status(state="idle")
         _pump(app, 200)
         assert client.scene()["status"]["state"] == "idle"
-        print("PASS check10_status_pill: listening -> idle verified & captured")
+        print("PASS check10_status_pill: minimal bottom-center pill verified & captured")
+
+        # Check 10b: Hover-reveal X dismiss-all (hover card -> X appears -> click X clears ALL cards without focus steal!)
+        client.clear()
+        client.say(thread="hd-1", text="Hover me to reveal close button.", position="top-left", stream_cps=0)
+        client.say(thread="hd-2", text="Second card also dismissed together.", position="mid-left", stream_cps=0)
+        _pump(app, 300)
+        sc_hd = client.scene()["items"]
+        assert len(sc_hd) == 2
+        c0 = sc_hd[0]["card_rect"]
+        orig_cur = wt.POINT()
+        user32.GetCursorPos(ctypes.byref(orig_cur))
+        try:
+            user32.SetCursorPos(c0[0] + c0[2] // 2, c0[1] + c0[3] // 2)
+            _pump(app, 220)
+            dh = user32.FindWindowW("SidelineDismissBtn", None)
+            assert dh != 0 and user32.IsWindowVisible(wt.HWND(dh)), "Hover dismiss X button did not appear!"
+            drc = RECT()
+            user32.GetWindowRect(wt.HWND(dh), ctypes.byref(drc))
+            s_grab_x = QGuiApplication.primaryScreen()
+            if s_grab_x is not None:
+                s_grab_x.grabWindow(0, max(0, c0[0] - 8), max(0, c0[1] - 16), c0[2] + 28, c0[3] + 28).save(
+                    str(out_dir / "hover_dismiss_card.png"), "PNG"
+                )
+            _click_at((drc.left + drc.right) // 2, (drc.top + drc.bottom) // 2)
+            _pump(app, 260)
+            assert client.scene()["count"] == 0, f"Expected X click to dismiss ALL cards, remaining={client.scene()['count']}"
+            assert not user32.IsWindowVisible(wt.HWND(dh)), "Dismiss X button stayed visible after clearing!"
+        finally:
+            user32.SetCursorPos(orig_cur.x, orig_cur.y)
+        print("PASS check10b_hover_dismiss_all: X revealed on hover, click dismissed all cards cleanly")
 
         # Check 11: Phase 1 Live DXGI Desktop Duplication Sensor + WinRT OCR + Bounded RAM Memory + Panic Wipe
         sense_st = client.req("GET", "/sense/status")["sense"]
         assert sense_st["mode"] == "always_on"
         frame_res = client.req("GET", "/context/frame?fresh=1")
-        assert frame_res.get("ok") is True and frame_res["bytes"] > 5000 and frame_res["width"] <= 1280, f"DXGI frame failed: {frame_res}"
+        assert frame_res.get("ok") is True and frame_res["bytes"] > 5000 and frame_res["width"] <= 1920, f"DXGI frame failed: {frame_res}"
         ctx_res = client.req("GET", "/context/recent")
         assert ctx_res.get("ok") is True and len(ctx_res.get("sessions", [])) >= 1
         # Switch to on_demand opt-out & verify panic wipe clears RAM to 0

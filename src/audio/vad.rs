@@ -43,11 +43,11 @@ impl VadTracker {
     pub fn new(turn_silence_ms: u32) -> Self {
         let end_frames = (turn_silence_ms.clamp(300, 2500) / 20) as usize;
         Self {
-            noise_rms: 240.0,
+            noise_rms: 110.0,
             in_speech: false,
             speech_frames: 0,
             silence_frames: 0,
-            onset_frames: 6, // 120 ms sustained speech
+            onset_frames: 4, // 80 ms sustained speech so first syllable ("Side-") is never clipped
             end_silence_frames: end_frames,
             pre_roll: VecDeque::with_capacity(PRE_ROLL_FRAMES + 1),
             utterance: Vec::new(),
@@ -55,11 +55,23 @@ impl VadTracker {
         }
     }
 
+    pub fn reset(&mut self) {
+        self.noise_rms = 110.0;
+        self.in_speech = false;
+        self.speech_frames = 0;
+        self.silence_frames = 0;
+        self.pre_roll.clear();
+        self.utterance.clear();
+        self.last_level = 0.0;
+    }
+
     pub fn set_turn_silence_ms(&mut self, ms: u32) {
         self.end_silence_frames = (ms.clamp(300, 2500) / 20) as usize;
     }
 
     /// Feed 16 kHz mono PCM16 samples; emits SpeechStart (for barge-in) and UtteranceReady.
+    /// Uses dual-threshold hysteresis (higher onset threshold to reject background noise,
+    /// lower hold threshold so trailing soft syllables are never chopped mid-sentence).
     pub fn push_samples(&mut self, samples: &[i16]) -> Vec<VadEvent> {
         let mut events = Vec::new();
         for chunk in samples.chunks(FRAME_SAMPLES) {
@@ -68,15 +80,22 @@ impl VadTracker {
             }
             let rms = frame_rms(chunk);
             // Smooth visual meter level (0.0..1.0)
-            let norm = ((rms - 120.0) / 4800.0).clamp(0.0, 1.0);
+            let norm = ((rms - 60.0) / 3600.0).clamp(0.0, 1.0);
             self.last_level = self.last_level * 0.55 + norm * 0.45;
 
-            let thresh = (self.noise_rms * 2.6).clamp(380.0, 2800.0);
-            let is_voice = rms >= thresh;
+            let onset_thresh = (self.noise_rms * 2.4).clamp(180.0, 1400.0);
+            let hold_thresh = (onset_thresh * 0.50).max(100.0);
+            let is_voice = if self.in_speech {
+                rms >= hold_thresh
+            } else {
+                rms >= onset_thresh
+            };
 
             if !self.in_speech {
                 if !is_voice {
-                    self.noise_rms = self.noise_rms * 0.96 + rms * 0.04;
+                    // Cap noise floor adaptation so transient clicks/knocks never deafen VAD
+                    let capped = rms.min(600.0);
+                    self.noise_rms = (self.noise_rms * 0.96 + capped * 0.04).clamp(40.0, 600.0);
                     self.speech_frames = 0;
                 } else {
                     self.speech_frames += 1;
@@ -110,7 +129,7 @@ impl VadTracker {
                     self.in_speech = false;
                     self.speech_frames = 0;
                     self.silence_frames = 0;
-                    if pcm.len() >= (SAMPLE_RATE as usize / 3) {
+                    if pcm.len() >= (SAMPLE_RATE as usize / 4) {
                         events.push(VadEvent::UtteranceReady(pcm));
                     }
                 }
@@ -152,7 +171,7 @@ pub fn encode_wav_16k_mono(pcm: &[i16]) -> Vec<u8> {
     out
 }
 
-/// Detects wake word (`"sideline"` + common phonetic aliases or custom wake word)
+/// Detects wake word (`"sideline"` + common Phonon-2 phonetic aliases or custom wake word)
 /// and returns `Some(remaining_query)` when triggered.
 pub fn match_wake_word(transcript: &str, custom_wake: &str) -> Option<String> {
     let trimmed = transcript.trim();
@@ -171,7 +190,19 @@ pub fn match_wake_word(transcript: &str, custom_wake: &str) -> Option<String> {
         "hey sideline",
         "ok sideline",
         "okay sideline",
+        "hey side line",
+        "ok side line",
+        "okay side line",
+        "hey said land",
+        "hey said, land",
+        "hey said lane",
+        "hey said, lane",
+        "hey site line",
+        "hey side-line",
+        "payside line",
+        "pay side line",
         "sideline",
+        "side-line",
         "side line",
         "site line",
         "sidelines",
@@ -323,6 +354,18 @@ mod tests {
         assert_eq!(
             match_wake_word("Side line explain this chart", "sideline"),
             Some("explain this chart".into())
+        );
+        assert_eq!(
+            match_wake_word("Hey said, Lane, what's on my screen?", "sideline"),
+            Some("what's on my screen?".into())
+        );
+        assert_eq!(
+            match_wake_word("Hey said Land what's up", "sideline"),
+            Some("what's up".into())
+        );
+        assert_eq!(
+            match_wake_word("Payside line.", "sideline"),
+            Some(String::new())
         );
         assert_eq!(match_wake_word("Sideline", "sideline"), Some(String::new()));
         assert_eq!(match_wake_word("Just talking about code", "sideline"), None);

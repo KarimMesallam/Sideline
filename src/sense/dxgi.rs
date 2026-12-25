@@ -143,7 +143,7 @@ impl DxgiSensor {
         unsafe {
             let sw = GetSystemMetrics(SM_CXSCREEN).max(1) as u32;
             let sh = GetSystemMetrics(SM_CYSCREEN).max(1) as u32;
-            let max_w = 960u32;
+            let max_w = 1920u32;
             let (out_w, out_h) = if sw > max_w {
                 (max_w, ((sh as u64 * max_w as u64) / sw as u64).max(1) as u32)
             } else {
@@ -200,8 +200,8 @@ impl DxgiSensor {
                     rgb.push(px[1]);
                     rgb.push(px[0]);
                 }
-                let mut jpeg_bytes = Vec::with_capacity(48 * 1024);
-                Encoder::new(&mut jpeg_bytes, 74)
+                let mut jpeg_bytes = Vec::with_capacity(96 * 1024);
+                Encoder::new(&mut jpeg_bytes, 80)
                     .encode(&rgb, out_w as u16, out_h as u16, ColorType::Rgb)
                     .map_err(|e| format!("jpeg encode: {e}"))?;
                 let ocr_text = if run_ocr {
@@ -306,8 +306,9 @@ impl DxgiSensor {
         // 1. Compute 64-bit dHash directly from BGRA surface (< 0.05 ms)
         let dhash = sample_dhash_bgra(bgra_slice, w as usize, h as usize, pitch);
 
-        // 2. Downscale to <= 960px wide RGB for fast VLM encoding & compact RAM (~30-55 KB)
-        let max_w = 960u32;
+        // 2. Keep Always-On background RAM frames compact (<= 960px), while on-demand /ask
+        //    captures (`force == true`) use <= 1920px so normal-zoom browser text is sharp on ultrawide/4K!
+        let max_w = if force { 1920u32 } else { 960u32 };
         let (out_w, out_h) = if w > max_w {
             (max_w, ((h as u64 * max_w as u64) / w as u64).max(1) as u32)
         } else {
@@ -346,8 +347,8 @@ impl DxgiSensor {
             self.context.Unmap(staging_tex, 0);
         }
 
-        let mut jpeg_bytes = Vec::with_capacity(48 * 1024);
-        let encoder = Encoder::new(&mut jpeg_bytes, 74);
+        let mut jpeg_bytes = Vec::with_capacity(if force { 96 * 1024 } else { 48 * 1024 });
+        let encoder = Encoder::new(&mut jpeg_bytes, if force { 80 } else { 74 });
         encoder
             .encode(&rgb, out_w as u16, out_h as u16, ColorType::Rgb)
             .map_err(|e| format!("jpeg encode: {e}"))?;

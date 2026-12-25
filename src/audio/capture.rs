@@ -5,7 +5,9 @@
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 
 /// Downsamples interleaved f32 samples at `in_rate` with `channels` to 16 kHz mono i16.
 pub fn resample_to_16k_mono(interleaved: &[f32], channels: usize, in_rate: u32) -> Vec<i16> {
@@ -32,7 +34,7 @@ pub fn resample_to_16k_mono(interleaved: &[f32], channels: usize, in_rate: u32) 
     out
 }
 
-pub fn open_mic_stream(tx: Sender<Vec<i16>>) -> Result<Stream, String> {
+pub fn open_mic_stream(tx: Sender<Vec<i16>>, stream_failed: Arc<AtomicBool>) -> Result<Stream, String> {
     let host = cpal::default_host();
     let device = host
         .default_input_device()
@@ -40,12 +42,12 @@ pub fn open_mic_stream(tx: Sender<Vec<i16>>) -> Result<Stream, String> {
     let supported = device
         .default_input_config()
         .map_err(|e| format!("mic default config: {e}"))?;
-    build_input_stream(&device, &supported, tx)
+    build_input_stream(&device, &supported, tx, stream_failed)
 }
 
 /// Captures system playback audio via WASAPI loopback (Windows) for Meeting Copilot & Learning Mode!
 #[cfg(windows)]
-pub fn open_loopback_stream(tx: Sender<Vec<i16>>) -> Result<Stream, String> {
+pub fn open_loopback_stream(tx: Sender<Vec<i16>>, stream_failed: Arc<AtomicBool>) -> Result<Stream, String> {
     let host = cpal::default_host();
     let device = host
         .default_output_device()
@@ -54,11 +56,11 @@ pub fn open_loopback_stream(tx: Sender<Vec<i16>>) -> Result<Stream, String> {
         .default_output_config()
         .map_err(|e| format!("loopback default config: {e}"))?;
     // On Windows WASAPI, building an input stream on an output device automatically enables AUDCLNT_STREAMFLAGS_LOOPBACK!
-    build_input_stream(&device, &supported, tx)
+    build_input_stream(&device, &supported, tx, stream_failed)
 }
 
 #[cfg(not(windows))]
-pub fn open_loopback_stream(_tx: Sender<Vec<i16>>) -> Result<Stream, String> {
+pub fn open_loopback_stream(_tx: Sender<Vec<i16>>, _stream_failed: Arc<AtomicBool>) -> Result<Stream, String> {
     Err("system loopback capture is currently implemented on Windows WASAPI".into())
 }
 
@@ -66,10 +68,16 @@ fn build_input_stream(
     device: &cpal::Device,
     supported: &cpal::SupportedStreamConfig,
     tx: Sender<Vec<i16>>,
+    stream_failed: Arc<AtomicBool>,
 ) -> Result<Stream, String> {
     let channels = supported.channels() as usize;
     let in_rate = supported.sample_rate().0;
     let cfg: cpal::StreamConfig = supported.clone().into();
+    let err_flag = Arc::clone(&stream_failed);
+    let err_cb = move |e: cpal::StreamError| {
+        eprintln!("[sideline-audio] WASAPI stream error (auto-recovering): {e}");
+        err_flag.store(true, Ordering::Release);
+    };
     let stream = match supported.sample_format() {
         SampleFormat::F32 => device
             .build_input_stream(
@@ -78,7 +86,7 @@ fn build_input_stream(
                     let pcm = resample_to_16k_mono(data, channels, in_rate);
                     let _ = tx.send(pcm);
                 },
-                |_| {},
+                err_cb,
                 None,
             )
             .map_err(|e| format!("f32 input stream: {e}"))?,
@@ -90,7 +98,7 @@ fn build_input_stream(
                     let pcm = resample_to_16k_mono(&f, channels, in_rate);
                     let _ = tx.send(pcm);
                 },
-                |_| {},
+                err_cb,
                 None,
             )
             .map_err(|e| format!("i16 input stream: {e}"))?,
@@ -102,7 +110,7 @@ fn build_input_stream(
                     let pcm = resample_to_16k_mono(&f, channels, in_rate);
                     let _ = tx.send(pcm);
                 },
-                |_| {},
+                err_cb,
                 None,
             )
             .map_err(|e| format!("u16 input stream: {e}"))?,
