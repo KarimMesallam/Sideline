@@ -11,6 +11,12 @@ use std::time::Duration;
 pub struct BrainConfig {
     pub base_url: String,
     pub model: String,
+    /// Optional dedicated GUI pointer-grounding endpoint (e.g. `UI-Venus-1.5-8B` on `:8083`).
+    /// Only invoked when the primary VLM confirms targets are visible and emits pointers!
+    #[serde(default)]
+    pub grounder_base_url: String,
+    #[serde(default)]
+    pub grounder_model: String,
     /// Stored strictly in Windows Credential Manager (never serialized to `brain.json`).
     #[serde(skip_serializing, default)]
     pub api_key: String,
@@ -24,6 +30,8 @@ impl Default for BrainConfig {
         Self {
             base_url: "http://127.0.0.1:8081/v1".into(),
             model: "glimmer-gsq-rco-iq3_s".into(),
+            grounder_base_url: String::new(),
+            grounder_model: String::new(),
             api_key: String::new(),
             include_screen_image: true,
             max_tokens: 700,
@@ -42,6 +50,7 @@ pub struct DiscoveredProvider {
 /// Probes common local OpenAI-compatible LLM ports in parallel (~150 ms total).
 pub fn discover_local_providers() -> Vec<DiscoveredProvider> {
     let candidates = [
+        ("Sideline VLM (:8082)", "http://127.0.0.1:8082/v1"),
         ("Strata (Local)", "http://127.0.0.1:8081/v1"),
         ("Ollama", "http://127.0.0.1:11434/v1"),
         ("LM Studio", "http://127.0.0.1:1234/v1"),
@@ -162,10 +171,11 @@ where
         "temperature": cfg.temperature.clamp(0.0, 1.5),
         "stream": true
     });
-    // Local Strata / llama.cpp / vLLM servers: disable long CoT for low-latency replies!
+    // Local Strata / llama.cpp / vLLM servers: disable long CoT and constrain single JSON object!
     if cfg.base_url.contains("127.0.0.1") || cfg.base_url.contains("localhost") {
         body["reasoning_effort"] = json!("minimal");
         body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+        body["response_format"] = json!({ "type": "json_object" });
     }
 
     let mut req = ureq::post(&url)
@@ -302,6 +312,119 @@ pub fn extract_live_first_bubble(raw_so_far: &str) -> Option<String> {
     if clean.is_empty() { None } else { Some(clean.to_string()) }
 }
 
+/// Refines a single pointer target coordinate using a dedicated GUI-grounding model
+/// (e.g., `UI-Venus-1.5-8B` on `:8083`). Automatically normalizes `[0..1000]` coordinates.
+pub fn refine_pointer_with_grounder(
+    base_url: &str,
+    model: &str,
+    target_label: &str,
+    user_query: &str,
+    jpeg_base64: &str,
+) -> Result<Option<[f32; 2]>, String> {
+    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let prompt = format!(
+        "Locate the exact geometric center of: \"{target_label}\" (user request: \"{user_query}\")."
+    );
+    let body = json!({
+        "model": if model.trim().is_empty() { "ui-venus-1.5-8b" } else { model.trim() },
+        "max_tokens": 48,
+        "temperature": 0.0,
+        "stream": false,
+        "response_format": { "type": "json_object" },
+        "chat_template_kwargs": { "enable_thinking": false },
+        "messages": [
+            {
+                "role": "system",
+                "content": "You are a pixel-accurate GUI grounder. Respond ONLY with valid compact JSON: {\"rel_point\":[x,y]}"
+            },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{jpeg_base64}") } },
+                    { "type": "text", "text": prompt }
+                ]
+            }
+        ]
+    });
+    let resp = ureq::post(&url)
+        .timeout(Duration::from_secs(12))
+        .set("Content-Type", "application/json")
+        .send_json(body)
+        .map_err(|e| format!("grounder request to {url} failed: {e}"))?;
+    let v: Value = resp
+        .into_json()
+        .map_err(|e| format!("grounder JSON parse failed: {e}"))?;
+    let raw = v["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .trim();
+    if let Some(start) = raw.find('{')
+        && let Some(end) = raw.rfind('}')
+        && end > start
+        && let Ok(mut ptr) = serde_json::from_str::<SpatialPointerSpec>(&raw[start..=end])
+    {
+        normalize_pointer_coords(&mut ptr);
+        if let Some(pt) = ptr.rel_point {
+            return Ok(Some(pt));
+        }
+        if let Some(r) = ptr.rel_rect {
+            return Ok(Some([(r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5]));
+        }
+    }
+    // Fallback: parse raw `[x, y]` pair if a specialist grounder omits JSON keys
+    if let Some(s) = raw.find('[')
+        && let Some(e) = raw[s..].find(']')
+        && let Ok(nums) = serde_json::from_str::<Vec<f32>>(&raw[s..=s + e])
+        && nums.len() >= 2
+    {
+        let mut p = SpatialPointerSpec {
+            text: String::new(),
+            title: String::new(),
+            rel_point: Some([nums[0], nums[1]]),
+            rel_rect: None,
+            window: None,
+            target_style: None,
+            style: None,
+        };
+        normalize_pointer_coords(&mut p);
+        return Ok(p.rel_point);
+    }
+    Ok(None)
+}
+
+/// Normalizes `[0..1000]` integer grounding outputs (used by UI-Venus-1.5, Holo-3.1, Mage-VL)
+/// seamlessly into `[0.0..1.0]` screen-relative floats.
+pub fn normalize_pointer_coords(ptr: &mut SpatialPointerSpec) {
+    if let Some(ref mut pt) = ptr.rel_point {
+        if pt[0] > 1.0 || pt[1] > 1.0 {
+            if pt[0] <= 1000.0 && pt[1] <= 1000.0 {
+                pt[0] = (pt[0] / 1000.0).clamp(0.0, 1.0);
+                pt[1] = (pt[1] / 1000.0).clamp(0.0, 1.0);
+            } else {
+                ptr.rel_point = None;
+            }
+        } else {
+            pt[0] = pt[0].clamp(0.0, 1.0);
+            pt[1] = pt[1].clamp(0.0, 1.0);
+        }
+    }
+    if let Some(ref mut rc) = ptr.rel_rect {
+        if rc.iter().any(|&v| v > 1.0) {
+            if rc.iter().all(|&v| (0.0..=1000.0).contains(&v)) {
+                for v in rc.iter_mut() {
+                    *v = (*v / 1000.0).clamp(0.0, 1.0);
+                }
+            } else {
+                ptr.rel_rect = None;
+            }
+        } else {
+            for v in rc.iter_mut() {
+                *v = v.clamp(0.0, 1.0);
+            }
+        }
+    }
+}
+
 /// Calls `parse_spatial_reply_checked` and returns `(SpatialReply, parsed_as_json)`.
 pub fn parse_spatial_reply_checked(raw: &str) -> (SpatialReply, bool) {
     // Strip optional <think>...</think> reasoning block if a reasoning model emits one
@@ -311,14 +434,14 @@ pub fn parse_spatial_reply_checked(raw: &str) -> (SpatialReply, bool) {
         raw.trim()
     };
 
-    // Extract JSON object if present
-    if let Some(start) = stripped.find('{')
-        && let Some(end) = stripped.rfind('}')
-        && end > start
-    {
-        let slice = &stripped[start..=end];
-        if let Ok(mut parsed) = serde_json::from_str::<SpatialReply>(slice) {
+    // Extract first valid JSON object (handles models that emit a second object or trailing text)
+    if let Some(start) = stripped.find('{') {
+        let mut de = serde_json::Deserializer::from_str(&stripped[start..]).into_iter::<SpatialReply>();
+        if let Some(Ok(mut parsed)) = de.next() {
             parsed.bubbles.retain(|b| !b.trim().is_empty());
+            for p in &mut parsed.pointers {
+                normalize_pointer_coords(p);
+            }
             parsed.pointers.retain(|p| p.rel_point.is_some() || p.rel_rect.is_some());
             if !parsed.bubbles.is_empty() || !parsed.pointers.is_empty() {
                 return (parsed, true);
@@ -410,5 +533,22 @@ mod tests {
             extract_live_first_bubble("Plain streaming prose"),
             Some("Plain streaming prose".into())
         );
+    }
+
+    #[test]
+    fn normalizes_0_to_1000_grounding_coordinates_automatically() {
+        let raw = r#"{"bubbles":["Found it."],"pointers":[{"rel_point":[467,983],"text":"Search"},{"rel_rect":[100,200,300,400],"text":"Box"}]}"#;
+        let (r, is_json) = parse_spatial_reply_checked(raw);
+        assert!(is_json);
+        assert_eq!(r.pointers.len(), 2);
+        let pt = r.pointers[0].rel_point.unwrap();
+        assert!((pt[0] - 0.467).abs() < 1e-4 && (pt[1] - 0.983).abs() < 1e-4);
+        let rc = r.pointers[1].rel_rect.unwrap();
+        assert!((rc[0] - 0.1).abs() < 1e-4 && (rc[3] - 0.4).abs() < 1e-4);
+
+        // Two concatenated JSON objects must still parse the first cleanly (never leak raw JSON!)
+        let dup = "{\"bubbles\":[\"Not visible.\"],\"pointers\":[]}\n\n{\"bubbles\":[\"Duplicate\"],\"pointers\":[]}";
+        let (r2, ok2) = parse_spatial_reply_checked(dup);
+        assert!(ok2 && r2.bubbles == vec!["Not visible."] && r2.pointers.is_empty());
     }
 }

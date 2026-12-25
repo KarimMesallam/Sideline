@@ -10,6 +10,16 @@ use sideline_policy::EndpointClass;
 use std::collections::VecDeque;
 
 const MAX_TRACES: usize = 256;
+const MAX_EVENTS: usize = 300;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DebugEvent {
+    pub seq: u64,
+    pub ts_epoch_ms: u64,
+    pub stage: String,
+    pub level: String,
+    pub msg: String,
+}
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -104,7 +114,9 @@ pub struct TelemetrySummary {
 #[derive(Default)]
 pub struct TelemetryStore {
     next_id: u64,
+    next_event_seq: u64,
     traces: VecDeque<TurnTrace>,
+    events: VecDeque<DebugEvent>,
 }
 
 impl TelemetryStore {
@@ -117,6 +129,32 @@ impl TelemetryStore {
         self.next_id
     }
 
+    pub fn push_event(&mut self, ts_epoch_ms: u64, stage: &str, level: &str, msg: impl Into<String>) {
+        self.next_event_seq += 1;
+        self.events.push_back(DebugEvent {
+            seq: self.next_event_seq,
+            ts_epoch_ms,
+            stage: stage.to_string(),
+            level: level.to_string(),
+            msg: msg.into(),
+        });
+        while self.events.len() > MAX_EVENTS {
+            self.events.pop_front();
+        }
+    }
+
+    pub fn events_since(&self, after_seq: u64) -> Vec<DebugEvent> {
+        self.events
+            .iter()
+            .filter(|e| e.seq > after_seq)
+            .cloned()
+            .collect()
+    }
+
+    pub fn clear_events(&mut self) {
+        self.events.clear();
+    }
+
     pub fn record(&mut self, trace: TurnTrace) {
         self.traces.push_back(trace);
         while self.traces.len() > MAX_TRACES {
@@ -126,6 +164,7 @@ impl TelemetryStore {
 
     pub fn clear(&mut self) {
         self.traces.clear();
+        self.events.clear();
     }
 
     pub fn summary(&self, recent_limit: usize) -> TelemetrySummary {

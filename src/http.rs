@@ -460,6 +460,7 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
         },
         ("POST", "/audio/barge_in") => {
             audio.barge_in();
+            brain.log_event("ACTION", "info", "Barge-in / stop speaking triggered");
             (200, json!({ "ok": true }))
         }
         ("GET", "/audio/transcript") => (
@@ -486,6 +487,15 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
         ("POST", "/brain/reset") => (200, brain.reset_history()),
         ("GET", "/telemetry/summary") => (200, brain.telemetry_summary_json()),
         ("DELETE", "/telemetry") => (200, brain.clear_telemetry()),
+        ("GET", "/debug/events") => {
+            let after = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("after="))
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            (200, brain.debug_events_json(after))
+        }
+        ("DELETE", "/debug/events") => (200, brain.clear_debug_events()),
         ("POST", "/ask") => match serde_json::from_slice::<AskRequest>(body) {
             Ok(req) => match brain.ask(req) {
                 Ok(v) => (200, v),
@@ -500,7 +510,10 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
             }
             if let Some(id) = v.get("id").and_then(Value::as_str) {
                 match brain.apply_mode(id) {
-                    Ok(res) => (200, res),
+                    Ok(res) => {
+                        brain.log_event("ACTION", "info", format!("Switched active mode -> {id}"));
+                        (200, res)
+                    }
                     Err(e) => (400, json!({ "error": e })),
                 }
             } else {

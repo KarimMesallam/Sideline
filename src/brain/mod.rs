@@ -20,7 +20,10 @@ use crate::state::{
     StatusRequest, DEFAULT_TIMED_TTL_MS,
 };
 use crate::telemetry::{TelemetryStore, TurnOutcome, TurnTrace};
-use llm::{discover_local_providers, query_brain_streaming, BrainConfig, ChatTurn, SpatialReply};
+use llm::{
+    discover_local_providers, query_brain_streaming, refine_pointer_with_grounder, BrainConfig,
+    ChatTurn, SpatialReply,
+};
 use modes::{ModeProfile, ModeRegistry};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -54,6 +57,8 @@ fn default_true() -> bool {
 pub struct BrainConfigPatch {
     pub base_url: Option<String>,
     pub model: Option<String>,
+    pub grounder_base_url: Option<String>,
+    pub grounder_model: Option<String>,
     pub api_key: Option<String>,
     pub include_screen_image: Option<bool>,
     pub max_tokens: Option<u32>,
@@ -74,6 +79,7 @@ pub struct BrainInner {
     pub last_parse_json: bool,
     pub last_pointers_requested: usize,
     pub last_pointers_rendered: usize,
+    pub last_pill_sig: String,
     pub telemetry: TelemetryStore,
 }
 
@@ -130,6 +136,7 @@ impl BrainService {
                 last_parse_json: true,
                 last_pointers_requested: 0,
                 last_pointers_rendered: 0,
+                last_pill_sig: String::new(),
                 telemetry: TelemetryStore::new(),
             }),
             overlay,
@@ -139,12 +146,15 @@ impl BrainService {
             on_dirty,
         });
 
+        svc.log_event("BOOT", "info", "Sideline brain orchestrator ready");
+
         // Wire AudioService wake-word / utterance callback directly into BrainService!
         let svc_q = Arc::clone(&svc);
         let svc_p = Arc::clone(&svc);
         svc.audio.set_callbacks(
             Arc::new(move |speaker, query| {
                 if speaker == "You" {
+                    svc_q.log_event("WAKE", "info", format!("Voice query dispatched ({} chars): {}", query.chars().count(), query));
                     let s = Arc::clone(&svc_q);
                     std::thread::spawn(move || {
                         let _ = s.ask(AskRequest {
@@ -165,8 +175,45 @@ impl BrainService {
         svc
     }
 
+    pub fn log_event(&self, stage: &str, level: &str, msg: impl Into<String>) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.telemetry
+            .push_event(crate::sense::memory::now_epoch_ms(), stage, level, msg);
+    }
+
+    pub fn debug_events_json(&self, after_seq: u64) -> Value {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        json!({
+            "ok": true,
+            "events": g.telemetry.events_since(after_seq),
+        })
+    }
+
+    pub fn clear_debug_events(&self) -> Value {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .telemetry
+            .clear_events();
+        json!({ "ok": true })
+    }
+
     fn set_pill(&self, st: &str, text: &str, level: f32) {
-        let mode_id = self.inner.lock().unwrap_or_else(|e| e.into_inner()).modes.active_id.clone();
+        let mode_id = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let sig = format!("{st}|{text}");
+            if sig != g.last_pill_sig {
+                g.last_pill_sig = sig;
+                let lvl = if st == "timeout" || st == "failed" { "warn" } else { "info" };
+                g.telemetry.push_event(
+                    crate::sense::memory::now_epoch_ms(),
+                    "VOICE",
+                    lvl,
+                    format!("state={st} text=\"{text}\""),
+                );
+            }
+            g.modes.active_id.clone()
+        };
         self.overlay.lock().unwrap_or_else(|e| e.into_inner()).update_status(StatusRequest {
             state: Some(st.into()),
             mode: Some(mode_id),
@@ -227,6 +274,12 @@ impl BrainService {
             if !trimmed.is_empty() {
                 g.cfg.model = trimmed;
             }
+        }
+        if let Some(v) = patch.grounder_base_url {
+            g.cfg.grounder_base_url = v.trim().to_string();
+        }
+        if let Some(v) = patch.grounder_model {
+            g.cfg.grounder_model = v.trim().to_string();
         }
         if let Some(v) = patch.api_key
             && !v.contains('•')
@@ -327,8 +380,12 @@ impl BrainService {
             au.follow_up_until = None;
         }
         let audio_wiped = self.audio.wipe_transcripts(None);
-        // 3. Clear conversation history & overlay annotations
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).history.clear();
+        // 3. Clear conversation history, debug event ring & overlay annotations
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.history.clear();
+            g.telemetry.clear_events();
+        }
         {
             let mut st = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
             st.clear();
@@ -490,6 +547,14 @@ impl BrainService {
 
         // Smart visual router: skip heavy 1920x803 image prefill on pure math / open-window-count queries!
         let want_image = should_attach_screen(&query, req.attach_screen, cfg.include_screen_image);
+        self.log_event(
+            "BRAIN",
+            "info",
+            format!(
+                "turn=#{turn_id} start model={} attach_screen={want_image} windows={} ctx={}ms query=\"{}\"",
+                cfg.model, win_inventory.total_windows, context_ms, query
+            ),
+        );
         let t_cap = Instant::now();
         let (frame_b64, frame_bytes) = if want_image {
             let f = self.sense.latest_frame_json(true);
@@ -499,6 +564,13 @@ impl BrainService {
             (None, 0)
         };
         let capture_ms = t_cap.elapsed().as_millis() as u64;
+        if frame_b64.is_some() {
+            self.log_event(
+                "CAPTURE",
+                "info",
+                format!("turn=#{turn_id} DXGI JPEG ready ({} KB) in {capture_ms}ms", frame_bytes / 1024),
+            );
+        }
 
         let system_prompt = format!(
             "{}\n\nYou are rendering directly onto the user's desktop via Sideline.\n\
@@ -555,7 +627,13 @@ impl BrainService {
             frame_b64.as_deref(),
             |partial| {
                 if ttft_ms.is_none() {
-                    ttft_ms = Some(t_start.elapsed().as_millis() as u64);
+                    let first_ms = t_start.elapsed().as_millis() as u64;
+                    ttft_ms = Some(first_ms);
+                    self.log_event(
+                        "STREAM",
+                        "info",
+                        format!("turn=#{turn_id} first bubble token rendered (TTFT={first_ms}ms)"),
+                    );
                     let mut st = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
                     if clear_first {
                         st.clear_for_next_request();
@@ -605,11 +683,16 @@ impl BrainService {
         let llm_total_ms = t_llm.elapsed().as_millis() as u64;
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
 
-        let (reply, raw_text, parsed_json, used_stream) = match llm_res {
+        let (mut reply, raw_text, parsed_json, used_stream) = match llm_res {
             Ok(v) => v,
             Err(e) => {
                 let low = e.to_ascii_lowercase();
                 let is_to = low.contains("timed out") || low.contains("timeout");
+                self.log_event(
+                    "BRAIN",
+                    "error",
+                    format!("turn=#{turn_id} failed after {llm_total_ms}ms: {e}"),
+                );
                 if is_to {
                     self.audio.mark_timeout("Request timed out");
                 } else {
@@ -637,6 +720,70 @@ impl BrainService {
                 return Err(e);
             }
         };
+
+        // Optional dual-model pointer refinement (e.g. UI-Venus-1.5-8B on :8083):
+        // ONLY runs when primary VLM confirmed targets are visible and emitted pointers!
+        let mut grounder_ms: u64 = 0;
+        let mut grounder_refined: usize = 0;
+        if !reply.pointers.is_empty()
+            && !cfg.grounder_base_url.trim().is_empty()
+            && let Some(ref b64) = frame_b64
+            && check_egress_allowed(&cfg.grounder_base_url, hosted_cloud_opt_in).is_ok()
+        {
+            let t_g = Instant::now();
+            for ptr in reply.pointers.iter_mut().take(3) {
+                let lbl = if !ptr.text.trim().is_empty() {
+                    ptr.text.trim().to_string()
+                } else if !ptr.title.trim().is_empty() {
+                    ptr.title.trim().to_string()
+                } else {
+                    query.clone()
+                };
+                let old_pt = ptr.rel_point;
+                let tg_one = Instant::now();
+                match refine_pointer_with_grounder(
+                    &cfg.grounder_base_url,
+                    &cfg.grounder_model,
+                    &lbl,
+                    &query,
+                    b64,
+                ) {
+                    Ok(Some(snapped)) => {
+                        ptr.rel_point = Some(snapped);
+                        ptr.rel_rect = None;
+                        ptr.window = None;
+                        grounder_refined += 1;
+                        self.log_event(
+                            "GROUNDER",
+                            "info",
+                            format!(
+                                "turn=#{turn_id} \"{lbl}\" {:?} -> [{:.3},{:.3}] in {}ms ({})",
+                                old_pt,
+                                snapped[0],
+                                snapped[1],
+                                tg_one.elapsed().as_millis(),
+                                cfg.grounder_model
+                            ),
+                        );
+                    }
+                    Ok(None) => {
+                        self.log_event(
+                            "GROUNDER",
+                            "warn",
+                            format!("turn=#{turn_id} \"{lbl}\" returned no coord, keeping primary VLM point"),
+                        );
+                    }
+                    Err(ge) => {
+                        self.log_event(
+                            "GROUNDER",
+                            "warn",
+                            format!("turn=#{turn_id} grounder fallback ({ge})"),
+                        );
+                    }
+                }
+            }
+            grounder_ms = t_g.elapsed().as_millis() as u64;
+        }
 
         // Determine deterministic reply visibility policy (never assumes reading can be detected)
         let (retention, ttl_ms) = classify_reply_retention(
@@ -666,6 +813,16 @@ impl BrainService {
         let render_ms = t_ren.elapsed().as_millis() as u64;
         let e2e_ms = t_start.elapsed().as_millis() as u64;
         let final_ttft = ttft_ms.unwrap_or(e2e_ms);
+        self.log_event(
+            "OVERLAY",
+            "info",
+            format!(
+                "turn=#{turn_id} done TTFT={final_ttft}ms E2E={e2e_ms}ms (llm={llm_total_ms}ms grounder={grounder_ms}ms/{grounder_refined} render={render_ms}ms) bubbles={} ptrs={rendered_ptrs}/{} retention={}",
+                reply.bubbles.len(),
+                reply.pointers.len(),
+                retention.as_str()
+            ),
+        );
 
         // Save valid compact JSON assistant turn to rolling history & record numeric telemetry
         {
@@ -725,6 +882,8 @@ impl BrainService {
             "e2e_ms": e2e_ms,
             "capture_ms": capture_ms,
             "llm_total_ms": llm_total_ms,
+            "grounder_ms": grounder_ms,
+            "grounder_refined": grounder_refined,
             "parsed_json": parsed_json,
             "pointers_rendered": rendered_ptrs,
             "retention": retention.as_str(),
