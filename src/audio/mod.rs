@@ -926,6 +926,18 @@ fn is_backchannel_filler(norm: &str) -> bool {
             | "alright"
             | "all right"
             | "but"
+            | "and"
+            | "so"
+            | "or"
+            | "um"
+            | "uh"
+            | "umm"
+            | "uhh"
+            | "where"
+            | "like"
+            | "well"
+            | "actually"
+            | "basically"
     )
 }
 

@@ -451,11 +451,25 @@ unsafe fn run_snap_cascade(
     let win_area = win_rect.map_or(0, |r| (r.w as i64) * (r.h as i64));
     let hint_tokens = extract_target_tokens(hint_label);
 
-    // Step 1 + 2: Direct hit + upward composite promotion
-    let direct_el = unsafe { uia.ElementFromPointBuildCache(pt, cache_req) }.ok();
-    let direct_pair = direct_el
+    // Step 1 + 2: Direct hit + upward composite promotion.
+    // Cold-AXTree retry: if Chromium/Edge `AutoDisableAccessibility` just woke up on the first
+    // probe and returned a bare Document/Pane container, wait 140 ms once and re-query so the
+    // freshly built AXTree exposes exact form inputs and buttons!
+    let mut direct_el = unsafe { uia.ElementFromPointBuildCache(pt, cache_req) }.ok();
+    let mut direct_pair = direct_el
         .as_ref()
         .and_then(|el| unsafe { promote_or_accept(uia, cache_req, el.clone(), win_area, dpi_scale) });
+    if direct_pair.is_none()
+        && let Some(ref el) = direct_el
+        && let Some(raw_n) = unsafe { read_cached(el) }
+        && (raw_n.ct == UIA_DocumentControlTypeId.0 || raw_n.ct == UIA_PaneControlTypeId.0)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(140));
+        direct_el = unsafe { uia.ElementFromPointBuildCache(pt, cache_req) }.ok();
+        direct_pair = direct_el
+            .as_ref()
+            .and_then(|el2| unsafe { promote_or_accept(uia, cache_req, el2.clone(), win_area, dpi_scale) });
+    }
 
     if let Some((ref node, ref el)) = direct_pair
         && (!prefer_form_control || is_form_input_control(node.ct))

@@ -1283,9 +1283,7 @@ impl BrainService {
         let asked_inputs = ["input", "field", "textbox", "text box"]
             .iter()
             .any(|kw| q_low_form.contains(kw));
-        if asked_inputs
-            && reply.pointers.iter().filter(|p| p.uia_anchor_id.is_some()).count() >= 2
-        {
+        if asked_inputs {
             reply.pointers.retain(|p| {
                 p.uia_anchor_id.is_some()
                     || !p.text.to_ascii_lowercase().contains("active global shortcut")
