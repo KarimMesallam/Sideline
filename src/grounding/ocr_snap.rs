@@ -74,6 +74,36 @@ pub fn extract_ocr_word_boxes(
     out
 }
 
+/// Fast `< 25 ms` native-resolution `2×` WinRT OCR on a compact top-header strip of the
+/// active foreground window (restores crisp small TUI titles, browser tabs & URLs on ultrawide/4K).
+pub fn extract_header_ocr_text(bgra: &[u8], buf_w: u32, buf_h: u32, max_chars: usize) -> String {
+    let words = extract_ocr_word_boxes(
+        bgra,
+        buf_w,
+        buf_h,
+        Rect::new(0, 0, buf_w as i32, buf_h as i32),
+        false,
+    );
+    if words.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for w in words {
+        let t = w.text.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            if out.len() + 1 + t.len() > max_chars {
+                break;
+            }
+            out.push(' ');
+        }
+        out.push_str(t);
+    }
+    out
+}
+
 fn make_software_bitmap(bgra: &[u8], w: i32, h: i32) -> windows::core::Result<SoftwareBitmap> {
     let writer = DataWriter::new()?;
     writer.WriteBytes(bgra)?;

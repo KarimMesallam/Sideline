@@ -161,6 +161,75 @@ pub fn capture_screen_for_ask(
     }
 }
 
+/// Fast 1:1 native-resolution BGRA capture of a bounded screen `region` (used for `<25 ms`
+/// top-header native OCR strips on ultrawide/4K monitors and for Tier-3 scroll-band tracking).
+pub fn capture_region_bgra_native(region: crate::layout::Rect) -> Option<(Vec<u8>, u32, u32)> {
+    let w = region.w.clamp(1, 3840) as u32;
+    let h = region.h.clamp(1, 2160) as u32;
+    unsafe {
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        if mem_dc.is_invalid() {
+            ReleaseDC(None, screen_dc);
+            return None;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits_ptr = std::ptr::null_mut();
+        let Ok(dib) = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+        else {
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(None, screen_dc);
+            return None;
+        };
+        if bits_ptr.is_null() {
+            let _ = DeleteObject(dib.into());
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(None, screen_dc);
+            return None;
+        }
+        let old = SelectObject(mem_dc, dib.into());
+        let ok = StretchBlt(
+            mem_dc,
+            0,
+            0,
+            w as i32,
+            h as i32,
+            Some(screen_dc),
+            region.x,
+            region.y,
+            w as i32,
+            h as i32,
+            SRCCOPY,
+        )
+        .as_bool();
+        let len = (w as usize) * (h as usize) * 4;
+        let bgra = if ok {
+            Some(std::slice::from_raw_parts(bits_ptr as *const u8, len).to_vec())
+        } else {
+            None
+        };
+        SelectObject(mem_dc, old);
+        let _ = DeleteObject(dib.into());
+        let _ = DeleteDC(mem_dc);
+        ReleaseDC(None, screen_dc);
+        bgra.map(|b| (b, w, h))
+    }
+}
+
 pub fn user_idle_ms() -> u64 {
     let mut lii = LASTINPUTINFO {
         cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,

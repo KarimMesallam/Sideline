@@ -647,6 +647,8 @@ impl BrainService {
         let t_cap = Instant::now();
         #[cfg(windows)]
         let mut ask_capture_bgra: Option<(Vec<u8>, u32, u32, crate::layout::Rect)> = None;
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut header_ocr_text = String::new();
         let (frame_b64, frame_bytes) = if want_image {
             #[cfg(windows)]
             {
@@ -665,6 +667,26 @@ impl BrainService {
                         (f.get("data_base64").and_then(Value::as_str).map(String::from), bytes)
                     }
                 };
+                // On ultrawide/4K full-screen downscales (crop_rect == None), grab a 1:1 native
+                // top-84px strip of the active window while the debug overlay is still hidden so
+                // tiny TUI/browser headers (e.g. DESK, tabs, URLs) stay 100% readable (<25 ms CPU).
+                if crop_rect.is_none()
+                    && let Some(fg) = fg_rect
+                    && fg.w >= 320
+                    && fg.h >= 120
+                {
+                    let strip = crate::layout::Rect::new(
+                        fg.x.max(vscreen.x),
+                        fg.y.max(vscreen.y),
+                        fg.w.min(1920),
+                        fg.h.min(84),
+                    );
+                    if let Some((hbgra, hw, hh)) = crate::sense::dxgi::capture_region_bgra_native(strip)
+                    {
+                        header_ocr_text =
+                            crate::grounding::ocr_snap::extract_header_ocr_text(&hbgra, hw, hh, 280);
+                    }
+                }
                 if hid_debug_overlay && self_hwnd != 0 {
                     use windows::Win32::Foundation::HWND;
                     use windows::Win32::UI::WindowsAndMessaging::{
@@ -709,6 +731,7 @@ impl BrainService {
              Style:\n\
              - Be warm, conversational, direct, and genuinely helpful — talk like a sharp teammate, never stiff, sycophantic, or salesy.\n\
              - Be strictly grounded and never agree with a false premise: check `Runtime facts` before answering. For example, if the user typed a message (Quick Ask or Settings/API) and asks \"can you hear me?\", don't blindly say \"yeah\" — point out lightly that they typed this rather than speaking, and mention whether live microphone listening is currently on or off.\n\
+             - When input arrived via voice (STT), reconcile obvious phonetic mishearings against the visible screen and recent turn context.\n\
              - Active mode ({}): {}\n\n\
              Output format — respond ONLY with valid compact JSON:\n\
              {{\"bubbles\":[],\"pointers\":[],\"retention\":\"timed|until_next|until_dismissed\",\"speak\":\"\"}}\n\
@@ -757,6 +780,14 @@ impl BrainService {
         }
         if !transcript.is_empty() {
             user_payload.push_str(&wrap_untrusted_observation(nonce, "audio_transcript", &transcript));
+            user_payload.push('\n');
+        }
+        if !header_ocr_text.is_empty() {
+            user_payload.push_str(&wrap_untrusted_observation(
+                nonce,
+                "active_window_header_ocr",
+                &header_ocr_text,
+            ));
             user_payload.push('\n');
         }
         if !win_list.is_empty() {
