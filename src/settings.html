@@ -361,7 +361,7 @@ function applyConfig(c) {
     renderFontList($("font_search").value);
   }
   if (c.theme) $("theme").value = c.theme;
-  $("exclude_from_capture").checked = c.exclude_from_capture !== false;
+  $("exclude_from_capture").checked = !!c.exclude_from_capture;
   for (const k of keys) if (c[k] !== undefined) $(k).value = c[k];
   $("pulse_enabled").checked = !!c.pulse_enabled;
   syncLabels();

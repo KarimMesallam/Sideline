@@ -111,7 +111,7 @@ pub fn tools_manifest() -> Value {
                         "font_family": { "type": "string", "description": "Any installed system font family name (see GET /fonts)." },
                         "font_size": { "type": "number", "description": "Preferred font size in px (12..72, default 24; adapts automatically on smaller screens)." },
                         "theme": { "type": "string", "enum": ["obsidian", "frost", "minimal", "contrast"], "description": "Visual theme preset." },
-                        "exclude_from_capture": { "type": "boolean", "description": "Hide overlay from screenshots/screen-sharing via WDA_EXCLUDEFROMCAPTURE (default true)." },
+                        "exclude_from_capture": { "type": "boolean", "description": "Hide overlay from screenshots/screen-sharing via WDA_EXCLUDEFROMCAPTURE (false during debugging; true at production readiness)." },
                         "stream_cps": { "type": "number" },
                         "card_opacity": { "type": "integer" },
                         "max_card_width": { "type": "integer", "description": "Maximum card width in px (240..1400, default 520)." },

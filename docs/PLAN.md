@@ -149,7 +149,7 @@ sideline/ (Cargo workspace — compiles to one ~15–25 MB native binary)
 ### Phase 0 — Wrap Up & Harden the Rust Spatial Overlay (`sideline-overlay`)
 *Goal: Ship a standalone, zero-compromise, production-ready OSS spatial overlay ready for both standalone MCP users and Sideline's voice/sensor stack.*
 
-1. **`WDA_EXCLUDEFROMCAPTURE` toggle** (default `true`, toggleable in `/settings` if a user wants to record demos of Sideline).
+1. **`WDA_EXCLUDEFROMCAPTURE` toggle** (off by default during active debugging so screenshots capture overlays cleanly; **production-readiness release gate: flip default back to `true` before public v0.2 release**; Meeting Copilot always enforces `true` regardless).
 2. **Native Status Pill (`POST /status`)** rendered inside the existing Direct2D surface (`idle` = invisible, `listening` / `thinking` / `speaking` / `paused` = compact glass pill with active mode badge, live audio-level waveform, optional partial transcript, and privacy dot).
 3. **Windows System Tray + Single-Instance Guard + Global Hotkeys:**
    - Run cleanly without a console window (`--background`), tray menu (*Open Settings*, *Switch Mode*, *Toggle Always-On*, *Clear Screen*, *Pause & Wipe*, *Quit*), optional auto-start.

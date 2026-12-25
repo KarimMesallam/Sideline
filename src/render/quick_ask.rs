@@ -64,9 +64,22 @@ pub fn prev_word_range_utf16(units: &[u16], sel_start: usize, sel_end: usize) ->
     (del_start, start)
 }
 
+/// Determines whether Quick Ask should arm or dismiss on a Win32 `WM_ACTIVATE` transition.
+/// Returns `(new_armed, should_dismiss)`.
+/// - `WA_ACTIVE (1)` / `WA_CLICKACTIVE (2)` arms click-outside dismissal.
+/// - `WA_INACTIVE (0)` dismisses only once armed, preventing spurious closes during startup.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn should_dismiss_on_activate(armed: bool, activate_state: u16) -> (bool, bool) {
+    match activate_state {
+        0 => (false, armed),
+        1 | 2 => (true, false),
+        _ => (armed, false),
+    }
+}
+
 #[cfg(windows)]
 mod win_impl {
-    use super::prev_word_range_utf16;
+    use super::{prev_word_range_utf16, should_dismiss_on_activate};
     use crate::brain::{AskRequest, BrainService};
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -89,9 +102,9 @@ mod win_impl {
         GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
         PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
         ShowWindow, TranslateMessage, ES_AUTOHSCROLL, GWLP_USERDATA, MSG, SM_CXSCREEN, SM_CYSCREEN,
-        SW_SHOW, WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN,
-        WM_PAINT, WM_SETFONT, WNDCLASSW, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-        WS_VISIBLE,
+        SW_SHOW, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_CTLCOLOREDIT, WM_ERASEBKGND,
+        WM_KEYDOWN, WM_LBUTTONDOWN, WM_PAINT, WM_SETFONT, WNDCLASSW, WS_CHILD, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
     };
 
     const EM_GETSEL: u32 = 0x00B0;
@@ -116,6 +129,7 @@ mod win_impl {
         bg_brush: HBRUSH,
         border_brush: HBRUSH,
         font: HFONT,
+        armed: bool,
         submitted: Option<String>,
     }
 
@@ -167,6 +181,30 @@ mod win_impl {
                 }
                 if let Some(ptr) = unsafe { ctx_from_hwnd(hwnd) } {
                     return LRESULT(unsafe { (*ptr).bg_brush.0 } as isize);
+                }
+                LRESULT(0)
+            }
+            WM_ACTIVATE => {
+                if let Some(ptr) = unsafe { ctx_from_hwnd(hwnd) } {
+                    let state = (wparam.0 & 0xFFFF) as u16;
+                    let (new_armed, dismiss) = should_dismiss_on_activate(unsafe { (*ptr).armed }, state);
+                    unsafe { (*ptr).armed = new_armed };
+                    if dismiss {
+                        // Click-outside / focus-loss dismisses cleanly WITHOUT submitting text.
+                        unsafe {
+                            (*ptr).submitted = None;
+                            PostQuitMessage(0);
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                // Clicking the dark padding around the EDIT control keeps focus in the input.
+                if let Some(ptr) = unsafe { ctx_from_hwnd(hwnd) } {
+                    unsafe {
+                        let _ = SetFocus(Some((*ptr).edit_hwnd));
+                    }
                 }
                 LRESULT(0)
             }
@@ -328,6 +366,7 @@ mod win_impl {
                 bg_brush,
                 border_brush,
                 font,
+                armed: false,
                 submitted: None,
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx.as_mut() as *mut QuickAskCtx as isize);
@@ -408,6 +447,7 @@ mod win_impl {
             }
 
             let out = ctx.submitted.take();
+            ctx.armed = false;
             let _ = DestroyWindow(hwnd);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DeleteObject(ctx.font.into());
@@ -423,7 +463,7 @@ pub use win_impl::spawn_quick_ask_bar;
 
 #[cfg(test)]
 mod tests {
-    use super::prev_word_range_utf16;
+    use super::{prev_word_range_utf16, should_dismiss_on_activate};
 
     fn apply_ctrl_backspace(text: &str, sel_start: usize, sel_end: usize) -> (String, usize) {
         let mut units: Vec<u16> = text.encode_utf16().collect();
@@ -466,5 +506,16 @@ mod tests {
 
         // Caret at 0 is a no-op
         assert_eq!(apply_ctrl_backspace("abc", 0, 0), ("abc".into(), 0));
+    }
+
+    #[test]
+    fn activate_state_arms_on_focus_and_dismisses_on_click_outside() {
+        // Stray WA_INACTIVE before initial activation must NOT dismiss
+        assert_eq!(should_dismiss_on_activate(false, 0), (false, false));
+        // WA_ACTIVE / WA_CLICKACTIVE arms dismissal without closing
+        assert_eq!(should_dismiss_on_activate(false, 1), (true, false));
+        assert_eq!(should_dismiss_on_activate(false, 2), (true, false));
+        // Once armed, WA_INACTIVE (clicking outside / switching windows) dismisses cleanly
+        assert_eq!(should_dismiss_on_activate(true, 0), (false, true));
     }
 }

@@ -2036,7 +2036,7 @@ mod tests {
         let plat = MockPlatform::new(Rect::new(100, 100, 800, 600));
         let mut st = fresh_state();
         assert_eq!(st.status.state, "idle");
-        assert!(st.cfg.exclude_from_capture);
+        assert!(!st.cfg.exclude_from_capture);
         assert_eq!(st.cfg.theme, "obsidian");
 
         let p = st.update_status(StatusRequest {
@@ -2063,12 +2063,12 @@ mod tests {
         let cfg = st
             .update_config(&ConfigPatch {
                 theme: Some("frost".into()),
-                exclude_from_capture: Some(false),
+                exclude_from_capture: Some(true),
                 ..Default::default()
             })
             .unwrap();
         assert_eq!(cfg.theme, "frost");
-        assert!(!cfg.exclude_from_capture);
+        assert!(cfg.exclude_from_capture);
         let sc = st.debug_scene(&plat);
         assert_eq!(sc["status"]["state"], "idle");
     }

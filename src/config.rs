@@ -148,7 +148,9 @@ impl Default for VisualConfig {
             font_family: "Segoe UI".into(),
             font_size: 24.0,
             theme: "obsidian".into(),
-            exclude_from_capture: true,
+            // Debug/QA default: keep overlay visible in screenshots during active debugging.
+            // PRODUCTION READINESS REQUIREMENT: restore default to `true` before public release.
+            exclude_from_capture: false,
             sense_mode: "always_on".into(),
             quick_ask_hotkey: DEFAULT_QUICK_ASK_HOTKEY.into(),
             card_opacity: 238,
@@ -356,6 +358,32 @@ mod tests {
         let path = dir.join("config.json");
         fs::write(&path, r#"{"font_size": 24.0}"#).unwrap();
         assert_eq!(VisualConfig::load_from(&path).quick_ask_hotkey, "Ctrl+Shift+Space");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exclude_from_capture_debug_default_and_persistence() {
+        let dir = std::env::temp_dir().join(format!("so-cfg-cap-{}", std::process::id()));
+        let path = dir.join("config.json");
+        let cfg = VisualConfig::default();
+        assert!(!cfg.exclude_from_capture);
+        cfg.save_to(&path).expect("save config");
+        assert!(!VisualConfig::load_from(&path).exclude_from_capture);
+
+        let mut cfg_on = cfg.clone();
+        cfg_on.apply_patch(&ConfigPatch {
+            exclude_from_capture: Some(true),
+            ..Default::default()
+        });
+        cfg_on.save_to(&path).expect("save toggled config");
+        assert!(VisualConfig::load_from(&path).exclude_from_capture);
+
+        cfg_on.apply_patch(&ConfigPatch {
+            exclude_from_capture: Some(false),
+            ..Default::default()
+        });
+        cfg_on.save_to(&path).expect("save unchecked config");
+        assert!(!VisualConfig::load_from(&path).exclude_from_capture);
         let _ = fs::remove_dir_all(&dir);
     }
 }

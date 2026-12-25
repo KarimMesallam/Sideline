@@ -158,6 +158,17 @@ def _send_key_combo(vks: list[int]) -> None:
         time.sleep(0.015)
 
 
+def _click_at(x: int, y: int) -> None:
+    MOUSEEVENTF_LEFTDOWN = 0x0002
+    MOUSEEVENTF_LEFTUP = 0x0004
+    user32.SetCursorPos(int(x), int(y))
+    time.sleep(0.025)
+    user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+    time.sleep(0.02)
+    user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+    time.sleep(0.03)
+
+
 def _get_edit_text(hwnd: int) -> str:
     WM_GETTEXT = 0x000D
     user32.SendMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
@@ -262,49 +273,94 @@ def main() -> int:
         client.configure(quick_ask_hotkey="Ctrl+Shift+Space")
         print(f"PASS check0b_quick_ask_hotkey_conflict: detected conflict warning & re-registered cleanly")
 
-        # Check 0c: Live Quick Ask dark frame (1st AND 2nd open) + Ctrl+Backspace word deletion!
+        # Check 0c: Live Quick Ask dark frame + focus/click-inside + Ctrl+Backspace + click-outside (populated & empty) + Esc!
         VK_CONTROL, VK_SHIFT, VK_MENU, VK_BACK, VK_ESCAPE, VK_F10 = 0x11, 0x10, 0x12, 0x08, 0x1B, 0x79
-        EM_SETSEL = 0x00B1
-        qa_hk = client.configure(quick_ask_hotkey="Alt+Shift+F10")["quick_ask_hotkey_status"]
-        assert qa_hk["registered"] is True, f"Failed to register Alt+Shift+F10: {qa_hk}"
-        _send_key_combo([VK_MENU, VK_SHIFT, VK_F10])
-        qa_hwnd = _wait_quick_ask_hwnd()
-        assert qa_hwnd != 0, "Quick Ask bar did not open via Alt+Shift+F10"
-        _pump(app, 250)
-        samples1 = _check_dark_frame(qa_hwnd, out_dir / "qa_open1.png")
+        outside_win = QWidget()
+        outside_win.setWindowTitle("Sideline Click-Outside Target")
+        outside_win.setGeometry(140, 140, 260, 140)
+        outside_win.show()
+        _pump(app, 180)
+        orig_pt = wt.POINT()
+        user32.GetCursorPos(ctypes.byref(orig_pt))
+        try:
+            turns_before = client.req("GET", "/brain/status")["history_turns"]
+            qa_hk = client.configure(quick_ask_hotkey="Alt+Shift+F10")["quick_ask_hotkey_status"]
+            assert qa_hk["registered"] is True, f"Failed to register Alt+Shift+F10: {qa_hk}"
 
-        edit_hwnd = int(user32.FindWindowExW(wt.HWND(qa_hwnd), None, "EDIT", None))
-        assert edit_hwnd != 0, "Could not locate Quick Ask child EDIT control"
-        for ch in "HELLO WORLD TEST":
-            _send_key_combo([0x20 if ch == " " else ord(ch)])
-        _pump(app, 100)
-        assert _get_edit_text(edit_hwnd) == "hello world test", f"Unexpected typed text: {_get_edit_text(edit_hwnd)!r}"
+            # Open #1: dark frame, click inside padding + EDIT (must stay open & focused), type + Ctrl+Backspace, then click OUTSIDE with populated text (must dismiss WITHOUT submitting!)
+            _send_key_combo([VK_MENU, VK_SHIFT, VK_F10])
+            qa_hwnd = _wait_quick_ask_hwnd()
+            assert qa_hwnd != 0, "Quick Ask bar did not open via Alt+Shift+F10"
+            _pump(app, 250)
+            samples1 = _check_dark_frame(qa_hwnd, out_dir / "qa_open1.png")
 
-        # Press Ctrl+Backspace twice -> must delete words, NEVER insert 0x7F white-box glyphs!
-        _send_key_combo([VK_CONTROL, VK_BACK])
-        _pump(app, 120)
-        txt1 = _get_edit_text(edit_hwnd)
-        assert "\x7f" not in txt1 and txt1 == "hello world ", f"Ctrl+Backspace #1 failed: {txt1!r}"
+            qa_rc = RECT()
+            user32.GetWindowRect(wt.HWND(qa_hwnd), ctypes.byref(qa_rc))
+            # Clicking dark padding & inside input keeps Quick Ask open and focused
+            _click_at(qa_rc.left + 6, (qa_rc.top + qa_rc.bottom) // 2)
+            _pump(app, 80)
+            assert user32.FindWindowW("SidelineQuickAskBar", None) == qa_hwnd, "Padding click must not dismiss Quick Ask"
+            _click_at((qa_rc.left + qa_rc.right) // 2, (qa_rc.top + qa_rc.bottom) // 2)
+            _pump(app, 80)
+            assert user32.FindWindowW("SidelineQuickAskBar", None) == qa_hwnd, "Input click must not dismiss Quick Ask"
 
-        _send_key_combo([VK_CONTROL, VK_BACK])
-        _pump(app, 120)
-        txt2 = _get_edit_text(edit_hwnd)
-        assert "\x7f" not in txt2 and txt2 == "hello ", f"Ctrl+Backspace #2 failed: {txt2!r}"
+            edit_hwnd = int(user32.FindWindowExW(wt.HWND(qa_hwnd), None, "EDIT", None))
+            assert edit_hwnd != 0, "Could not locate Quick Ask child EDIT control"
+            for ch in "HELLO WORLD TEST":
+                _send_key_combo([0x20 if ch == " " else ord(ch)])
+            _pump(app, 100)
+            assert _get_edit_text(edit_hwnd) == "hello world test", f"Unexpected typed text: {_get_edit_text(edit_hwnd)!r}"
 
-        # Dismiss via Esc and RE-OPEN a 2nd time to verify zero white frame regression!
-        _send_key_combo([VK_ESCAPE])
-        _pump(app, 250)
-        assert _wait_quick_ask_hwnd(0.3) == 0, "Quick Ask did not close on Esc"
+            # Press Ctrl+Backspace twice -> must delete words, NEVER insert 0x7F white-box glyphs!
+            _send_key_combo([VK_CONTROL, VK_BACK])
+            _pump(app, 120)
+            txt1 = _get_edit_text(edit_hwnd)
+            assert "\x7f" not in txt1 and txt1 == "hello world ", f"Ctrl+Backspace #1 failed: {txt1!r}"
 
-        _send_key_combo([VK_MENU, VK_SHIFT, VK_F10])
-        qa_hwnd2 = _wait_quick_ask_hwnd()
-        assert qa_hwnd2 != 0, "Quick Ask bar did not reopen 2nd time"
-        _pump(app, 250)
-        samples2 = _check_dark_frame(qa_hwnd2, out_dir / "qa_open2.png")
-        _send_key_combo([VK_ESCAPE])
-        _pump(app, 200)
+            _send_key_combo([VK_CONTROL, VK_BACK])
+            _pump(app, 120)
+            txt2 = _get_edit_text(edit_hwnd)
+            assert "\x7f" not in txt2 and txt2 == "hello ", f"Ctrl+Backspace #2 failed: {txt2!r}"
+
+            # Click outside with POPULATED text -> must dismiss cleanly WITHOUT submitting!
+            _click_at(240, 200)
+            _pump(app, 250)
+            assert _wait_quick_ask_hwnd(0.3) == 0, "Quick Ask did not dismiss when clicking outside (populated field)"
+            bs_after_pop = client.req("GET", "/brain/status")
+            assert bs_after_pop["history_turns"] == turns_before and bs_after_pop["busy"] is False, (
+                f"Click-outside with populated field unexpectedly submitted: {bs_after_pop}"
+            )
+
+            # Open #2: verify dark frame again + click outside with EMPTY field!
+            _send_key_combo([VK_MENU, VK_SHIFT, VK_F10])
+            qa_hwnd2 = _wait_quick_ask_hwnd()
+            assert qa_hwnd2 != 0, "Quick Ask bar did not reopen 2nd time"
+            _pump(app, 250)
+            samples2 = _check_dark_frame(qa_hwnd2, out_dir / "qa_open2.png")
+            _click_at(240, 200)
+            _pump(app, 250)
+            assert _wait_quick_ask_hwnd(0.3) == 0, "Quick Ask did not dismiss when clicking outside (empty field)"
+
+            # Open #3: verify Esc still dismisses without submitting!
+            _send_key_combo([VK_MENU, VK_SHIFT, VK_F10])
+            qa_hwnd3 = _wait_quick_ask_hwnd()
+            assert qa_hwnd3 != 0, "Quick Ask bar did not reopen 3rd time"
+            _pump(app, 180)
+            for ch in "CANCEL":
+                _send_key_combo([ord(ch)])
+            _pump(app, 80)
+            _send_key_combo([VK_ESCAPE])
+            _pump(app, 220)
+            assert _wait_quick_ask_hwnd(0.3) == 0, "Quick Ask did not close on Esc"
+            bs_after_esc = client.req("GET", "/brain/status")
+            assert bs_after_esc["history_turns"] == turns_before and bs_after_esc["busy"] is False
+        finally:
+            user32.SetCursorPos(orig_pt.x, orig_pt.y)
+            outside_win.close()
+            outside_win.deleteLater()
+            _pump(app, 100)
         client.configure(quick_ask_hotkey="Ctrl+Shift+Space")
-        print(f"PASS check0c_quick_ask_frame_and_ctrl_backspace: open1={samples1[0]} open2={samples2[0]} ctrl_bs=['{txt1}','{txt2}']")
+        print(f"PASS check0c_quick_ask_frame_click_outside_and_ctrl_backspace: open1={samples1[0]} open2={samples2[0]} ctrl_bs=['{txt1}','{txt2}'] click_outside_pop+empty+esc=ok")
 
         # Build controlled TargetApp
         win = QWidget(None, Qt.WindowStaysOnTopHint)
