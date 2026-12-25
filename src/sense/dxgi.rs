@@ -40,6 +40,127 @@ pub struct CapturedFrame {
     pub ocr_text: Option<String>,
 }
 
+/// Captured region for an interactive `/ask` turn: supports both **Adaptive Path 1**
+/// (`1:1` native foreground window crop, `<= 2.6 MP`) and **Path 2** (`<= 1920px` full virtual screen),
+/// returning BOTH JPEG bytes (for VLM) and raw BGRA bytes (for zero-VRAM Tier 2 `2×` WinRT OCR!).
+pub struct AskCapture {
+    pub width: u32,
+    pub height: u32,
+    pub screen_rect: crate::layout::Rect,
+    pub jpeg_bytes: Vec<u8>,
+    pub bgra_bytes: Vec<u8>,
+}
+
+pub fn capture_screen_for_ask(
+    crop_rect: Option<crate::layout::Rect>,
+    vscreen: crate::layout::Rect,
+) -> Result<AskCapture, String> {
+    let (src_rect, is_native_crop) = match crop_rect {
+        Some(r) => (r, true),
+        None => (vscreen, false),
+    };
+    let sw = src_rect.w.max(1) as u32;
+    let sh = src_rect.h.max(1) as u32;
+    let (out_w, out_h) = if is_native_crop {
+        (sw, sh)
+    } else {
+        let max_w = 1920u32;
+        if sw > max_w {
+            (max_w, ((sh as u64 * max_w as u64) / sw as u64).max(1) as u32)
+        } else {
+            (sw, sh)
+        }
+    };
+
+    unsafe {
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            return Err("GetDC failed".into());
+        }
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        if mem_dc.is_invalid() {
+            ReleaseDC(None, screen_dc);
+            return Err("CreateCompatibleDC failed".into());
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: out_w as i32,
+                biHeight: -(out_h as i32), // top-down BGRA
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits_ptr = std::ptr::null_mut();
+        let dib = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0);
+        let Ok(dib) = dib else {
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(None, screen_dc);
+            return Err("CreateDIBSection failed".into());
+        };
+        if bits_ptr.is_null() {
+            let _ = DeleteObject(dib.into());
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(None, screen_dc);
+            return Err("CreateDIBSection returned null bits".into());
+        }
+        let old = SelectObject(mem_dc, dib.into());
+        let _ = SetStretchBltMode(mem_dc, HALFTONE);
+        let ok = StretchBlt(
+            mem_dc,
+            0,
+            0,
+            out_w as i32,
+            out_h as i32,
+            Some(screen_dc),
+            src_rect.x,
+            src_rect.y,
+            sw as i32,
+            sh as i32,
+            SRCCOPY,
+        )
+        .as_bool();
+
+        let len = (out_w as usize) * (out_h as usize) * 4;
+        let bgra_bytes = if ok {
+            std::slice::from_raw_parts(bits_ptr as *const u8, len).to_vec()
+        } else {
+            Vec::new()
+        };
+        SelectObject(mem_dc, old);
+        let _ = DeleteObject(dib.into());
+        let _ = DeleteDC(mem_dc);
+        ReleaseDC(None, screen_dc);
+
+        if !ok || bgra_bytes.is_empty() {
+            return Err("StretchBlt screen capture failed".into());
+        }
+
+        let mut rgb = Vec::with_capacity((out_w * out_h * 3) as usize);
+        for px in bgra_bytes.chunks_exact(4) {
+            rgb.push(px[2]);
+            rgb.push(px[1]);
+            rgb.push(px[0]);
+        }
+        let mut jpeg_bytes = Vec::with_capacity(128 * 1024);
+        let encoder = Encoder::new(&mut jpeg_bytes, 82);
+        encoder
+            .encode(&rgb, out_w as u16, out_h as u16, ColorType::Rgb)
+            .map_err(|e| format!("jpeg encode: {e}"))?;
+
+        Ok(AskCapture {
+            width: out_w,
+            height: out_h,
+            screen_rect: src_rect,
+            jpeg_bytes,
+            bgra_bytes,
+        })
+    }
+}
+
 pub fn user_idle_ms() -> u64 {
     let mut lii = LASTINPUTINFO {
         cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,

@@ -24,6 +24,9 @@ ureq = { version = "2", features = ["json"] }
 ureq = { version = "2", default-features = false, features = ["json", "native-tls"] }
 windows-numerics = "0.2"
 windows = { version = "0.61", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
     "Graphics_Imaging",
     "Media_Ocr",
     "Storage_Streams",

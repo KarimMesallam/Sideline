@@ -760,7 +760,7 @@ fn normalize_short_phrase(s: &str) -> String {
 }
 
 fn is_stop_command(norm: &str) -> bool {
-    matches!(
+    if matches!(
         norm,
         "stop"
             | "stop it"
@@ -769,10 +769,19 @@ fn is_stop_command(norm: &str) -> bool {
             | "never mind"
             | "nevermind"
             | "dismiss"
+            | "clear screen"
+            | "hide that"
+            | "close that"
+            | "wrong stop"
             | "quiet"
             | "be quiet"
             | "shut up"
-    )
+    ) {
+        return true;
+    }
+    // Repeated frustration "no no" / "no no no..." cancels instead of looping into the LLM
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    words.len() >= 2 && words.iter().all(|&w| w == "no" || w == "nope")
 }
 
 fn is_backchannel_filler(norm: &str) -> bool {

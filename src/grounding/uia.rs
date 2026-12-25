@@ -1,0 +1,413 @@
+//! Tier 1 — Lazy MTA Windows UI Automation (`IUIAutomation6`) Geometric Center-Snap.
+//!
+//! Hard Win11 25H2 / Chromium safety invariants (from `Windows 11 Spatial Overlay Architecture.md`):
+//!   - Runs strictly on a dedicated `COINIT_MULTITHREADED` worker thread (never on the UI STA thread).
+//!   - Lazy instantiation: `UIAutomationCore.dll` / `CUIAutomation8` is NEVER touched at startup,
+//!     ONLY when a pointer snap is requested, with bounded timeouts (`Connection=150ms`, `Transaction=250ms`)
+//!     and `AutoSetFocus(FALSE)`.
+//!   - ZERO persistent UIA property/structure event handlers on Chrome/Edge/Electron (prevents
+//!     30–100 s UI freezes & 10–20.5 GiB AXMode RAM bloat). Drops all COM handles immediately after snap.
+//!   - Acrobat Protected Mode guard: skips document-area UIA in `Acrobat.exe` / `AcroRd32.exe`
+//!     when `SPI_GETSCREENREADER == FALSE` (prevents modal "Reading Untagged Document" dialogs).
+//!   - 4-step cascade: interactive ControlType whitelist + container area cap -> upward composite
+//!     promotion (max 2 parents) -> bounded 9-point ring probe (`r1=16s`, `r2=34s`, never `FindAll`).
+
+#![cfg(windows)]
+
+use crate::grounding::{extract_target_tokens, normalize_token, SnapResult};
+use crate::layout::Rect;
+use std::sync::mpsc::{self, Sender};
+use std::sync::OnceLock;
+use windows::core::PWSTR;
+use windows::Win32::Foundation::{CloseHandle, HWND, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::Accessibility::{
+    AutomationElementMode_Full, CUIAutomation8, IUIAutomation6, IUIAutomationCacheRequest,
+    IUIAutomationElement, TreeScope_Element, UIA_AutomationIdPropertyId,
+    UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
+    UIA_DataItemControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
+    UIA_IsControlElementPropertyId, UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId,
+    UIA_IsOffscreenPropertyId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_NamePropertyId, UIA_PaneControlTypeId, UIA_ProcessIdPropertyId,
+    UIA_RadioButtonControlTypeId, UIA_SliderControlTypeId, UIA_SpinnerControlTypeId,
+    UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
+    UIA_TreeItemControlTypeId, UIA_WindowControlTypeId,
+};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetAncestor, GetWindowThreadProcessId, SystemParametersInfoW, WindowFromPoint, GA_ROOT,
+    SPI_GETSCREENREADER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+};
+
+struct SnapReq {
+    x: i32,
+    y: i32,
+    hint_label: String,
+    reply: mpsc::SyncSender<Option<SnapResult>>,
+}
+
+static WORKER_TX: OnceLock<Sender<SnapReq>> = OnceLock::new();
+
+/// Lazily spawns the dedicated MTA UIA worker ONLY on the first snap call (0 startup cost!).
+pub fn snap_point_uia(screen_x: i32, screen_y: i32, hint_label: &str) -> Option<SnapResult> {
+    if is_blocked_acrobat_target(screen_x, screen_y) {
+        return None;
+    }
+    let tx = WORKER_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<SnapReq>();
+        std::thread::Builder::new()
+            .name("sideline-uia-mta".into())
+            .spawn(move || uia_mta_loop(rx))
+            .expect("spawn sideline-uia-mta");
+        tx
+    });
+    let (rtx, rrx) = mpsc::sync_channel(1);
+    if tx
+        .send(SnapReq {
+            x: screen_x,
+            y: screen_y,
+            hint_label: hint_label.to_string(),
+            reply: rtx,
+        })
+        .is_err()
+    {
+        return None;
+    }
+    rrx.recv_timeout(std::time::Duration::from_millis(320)).ok().flatten()
+}
+
+fn uia_mta_loop(rx: mpsc::Receiver<SnapReq>) {
+    unsafe {
+        if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+            for req in rx {
+                let _ = req.reply.send(None);
+            }
+            return;
+        }
+        let Ok(uia) = CoCreateInstance::<_, IUIAutomation6>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+        else {
+            for req in rx {
+                let _ = req.reply.send(None);
+            }
+            return;
+        };
+        let _ = uia.SetConnectionTimeout(150);
+        let _ = uia.SetTransactionTimeout(250);
+        let _ = uia.SetAutoSetFocus(false);
+
+        let Ok(cache_req) = uia.CreateCacheRequest() else {
+            for req in rx {
+                let _ = req.reply.send(None);
+            }
+            return;
+        };
+        let _ = cache_req.SetTreeScope(TreeScope_Element);
+        let _ = cache_req.SetAutomationElementMode(AutomationElementMode_Full);
+        for prop in [
+            UIA_ControlTypePropertyId,
+            UIA_BoundingRectanglePropertyId,
+            UIA_IsOffscreenPropertyId,
+            UIA_IsControlElementPropertyId,
+            UIA_IsKeyboardFocusablePropertyId,
+            UIA_IsEnabledPropertyId,
+            UIA_AutomationIdPropertyId,
+            UIA_NamePropertyId,
+            UIA_ProcessIdPropertyId,
+        ] {
+            let _ = cache_req.AddProperty(prop);
+        }
+
+        for req in rx {
+            let snapped = run_snap_cascade(&uia, &cache_req, req.x, req.y, &req.hint_label);
+            let _ = req.reply.send(snapped);
+        }
+    }
+}
+
+fn is_interactive_control(ct: i32) -> bool {
+    matches!(
+        ct,
+        x if x == UIA_ButtonControlTypeId.0
+            || x == UIA_CheckBoxControlTypeId.0
+            || x == UIA_ComboBoxControlTypeId.0
+            || x == UIA_EditControlTypeId.0
+            || x == UIA_HyperlinkControlTypeId.0
+            || x == UIA_ListItemControlTypeId.0
+            || x == UIA_MenuItemControlTypeId.0
+            || x == UIA_RadioButtonControlTypeId.0
+            || x == UIA_SliderControlTypeId.0
+            || x == UIA_SpinnerControlTypeId.0
+            || x == UIA_TabItemControlTypeId.0
+            || x == UIA_TreeItemControlTypeId.0
+            || x == UIA_DataItemControlTypeId.0
+            || x == UIA_SplitButtonControlTypeId.0
+    )
+}
+
+fn is_giant_container(ct: i32) -> bool {
+    matches!(
+        ct,
+        x if x == UIA_WindowControlTypeId.0
+            || x == UIA_DocumentControlTypeId.0
+            || x == UIA_PaneControlTypeId.0
+            || x == UIA_GroupControlTypeId.0
+    )
+}
+
+fn is_inner_composite_leaf(ct: i32) -> bool {
+    matches!(
+        ct,
+        x if x == UIA_ImageControlTypeId.0
+            || x == UIA_TextControlTypeId.0
+            || x == UIA_CustomControlTypeId.0
+    )
+}
+
+#[derive(Clone)]
+struct CachedNode {
+    ct: i32,
+    rect: Rect,
+    is_offscreen: bool,
+    is_control: bool,
+    is_focusable: bool,
+    is_enabled: bool,
+    name: String,
+    auto_id: String,
+}
+
+unsafe fn read_cached(el: &IUIAutomationElement) -> Option<CachedNode> {
+    let ct = unsafe { el.CachedControlType() }.ok()?.0;
+    let br = unsafe { el.CachedBoundingRectangle() }.ok()?;
+    let w = br.right - br.left;
+    let h = br.bottom - br.top;
+    if w <= 2 || h <= 2 {
+        return None;
+    }
+    let is_offscreen = unsafe { el.CachedIsOffscreen() }.map(|b| b.as_bool()).unwrap_or(false);
+    let is_control = unsafe { el.CachedIsControlElement() }.map(|b| b.as_bool()).unwrap_or(true);
+    let is_focusable = unsafe { el.CachedIsKeyboardFocusable() }.map(|b| b.as_bool()).unwrap_or(false);
+    let is_enabled = unsafe { el.CachedIsEnabled() }.map(|b| b.as_bool()).unwrap_or(true);
+    let name = unsafe { el.CachedName() }.map(|s| s.to_string()).unwrap_or_default();
+    let auto_id = unsafe { el.CachedAutomationId() }.map(|s| s.to_string()).unwrap_or_default();
+    Some(CachedNode {
+        ct,
+        rect: Rect::new(br.left, br.top, w, h),
+        is_offscreen,
+        is_control,
+        is_focusable,
+        is_enabled,
+        name,
+        auto_id,
+    })
+}
+
+fn node_passes_area_cap(node: &CachedNode, win_area: i64, dpi_scale: f32) -> bool {
+    if !node.is_control || node.is_offscreen || is_giant_container(node.ct) {
+        return false;
+    }
+    let area = (node.rect.w as i64) * (node.rect.h as i64);
+    let cap_dpi = (120_000.0 * dpi_scale * dpi_scale) as i64;
+    let cap_win = ((win_area as f64) * 0.15) as i64;
+    let cap = if cap_win > 0 { cap_win.min(cap_dpi) } else { cap_dpi };
+    area > 16 && area <= cap.max(64_000)
+}
+
+fn name_match_bonus(node: &CachedNode, hint_tokens: &[String]) -> f32 {
+    if hint_tokens.is_empty() {
+        return 0.0;
+    }
+    let hay = format!("{} {}", normalize_token(&node.name), normalize_token(&node.auto_id));
+    if hay.trim().is_empty() {
+        return 0.0;
+    }
+    let hits = hint_tokens.iter().filter(|t| hay.contains(t.as_str())).count();
+    (hits as f32 / hint_tokens.len() as f32) * 35.0
+}
+
+unsafe fn promote_or_accept(
+    uia: &IUIAutomation6,
+    cache_req: &IUIAutomationCacheRequest,
+    el: IUIAutomationElement,
+    win_area: i64,
+    dpi_scale: f32,
+) -> Option<CachedNode> {
+    let first = unsafe { read_cached(&el) }?;
+    if is_interactive_control(first.ct) && node_passes_area_cap(&first, win_area, dpi_scale) {
+        return Some(first);
+    }
+    // Step 2: Upward composite promotion (max 2 ancestors) for inner icon/text spans inside buttons!
+    if is_inner_composite_leaf(first.ct)
+        && !first.is_focusable
+        && let Ok(walker) = unsafe { uia.ControlViewWalker() }
+    {
+        let mut cur = el;
+        for _ in 0..2 {
+            let Ok(parent) = (unsafe { walker.GetParentElementBuildCache(&cur, cache_req) }) else {
+                break;
+            };
+            if let Some(pn) = unsafe { read_cached(&parent) }
+                && is_interactive_control(pn.ct)
+                && pn.is_enabled
+                && node_passes_area_cap(&pn, win_area, dpi_scale)
+            {
+                return Some(pn);
+            }
+            cur = parent;
+        }
+    }
+    // Accept tight non-container text leaf if it's small (e.g. a clickable label/heading)
+    if first.ct == UIA_TextControlTypeId.0
+        && !first.is_offscreen
+        && first.rect.w <= (480.0 * dpi_scale) as i32
+        && first.rect.h <= (96.0 * dpi_scale) as i32
+    {
+        return Some(first);
+    }
+    None
+}
+
+unsafe fn run_snap_cascade(
+    uia: &IUIAutomation6,
+    cache_req: &IUIAutomationCacheRequest,
+    x: i32,
+    y: i32,
+    hint_label: &str,
+) -> Option<SnapResult> {
+    let pt = POINT { x, y };
+    let dpi_scale = monitor_dpi_scale(pt);
+    let win_area = target_window_area(pt);
+    let hint_tokens = extract_target_tokens(hint_label);
+
+    // Step 1 + 2: Direct hit + upward composite promotion
+    if let Ok(el) = unsafe { uia.ElementFromPointBuildCache(pt, cache_req) }
+        && let Some(node) = unsafe { promote_or_accept(uia, cache_req, el, win_area, dpi_scale) }
+    {
+        return Some(to_snap_result(node, 1.0));
+    }
+
+    // Step 4: Bounded 8-ray ring probe (r1 = 16*s, r2 = 34*s) — NEVER unbounded FindAll!
+    let r1 = (16.0 * dpi_scale).round() as i32;
+    let r2 = (34.0 * dpi_scale).round() as i32;
+    let offsets = [
+        (r1, 0), (-r1, 0), (0, r1), (0, -r1),
+        (r1, r1), (-r1, r1), (r1, -r1), (-r1, -r1),
+        (r2, 0), (-r2, 0), (0, r2), (0, -r2),
+    ];
+    let mut best: Option<(f32, CachedNode)> = None;
+    for (dx, dy) in offsets {
+        let probe_pt = POINT { x: x + dx, y: y + dy };
+        let Ok(el) = (unsafe { uia.ElementFromPointBuildCache(probe_pt, cache_req) }) else {
+            continue;
+        };
+        let Some(node) = (unsafe { promote_or_accept(uia, cache_req, el, win_area, dpi_scale) }) else {
+            continue;
+        };
+        if !is_interactive_control(node.ct) {
+            continue;
+        }
+        let cx = node.rect.x as f32 + node.rect.w as f32 * 0.5;
+        let cy = node.rect.y as f32 + node.rect.h as f32 * 0.5;
+        let dist = (cx - x as f32).hypot(cy - y as f32);
+        let cost = dist - name_match_bonus(&node, &hint_tokens);
+        if best.as_ref().is_none_or(|(bc, _)| cost < *bc) {
+            best = Some((cost, node));
+        }
+    }
+    best.map(|(_, n)| to_snap_result(n, 0.88))
+}
+
+fn to_snap_result(node: CachedNode, score: f32) -> SnapResult {
+    let cx = node.rect.x as f32 + node.rect.w as f32 * 0.5;
+    let cy = node.rect.y as f32 + node.rect.h as f32 * 0.5;
+    SnapResult {
+        screen_x: cx,
+        screen_y: cy,
+        rect: node.rect,
+        tier: "uia",
+        label: if !node.name.trim().is_empty() { node.name } else { node.auto_id },
+        is_enabled: node.is_enabled,
+        score,
+    }
+}
+
+fn monitor_dpi_scale(pt: POINT) -> f32 {
+    unsafe {
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut dx = 96u32;
+        let mut dy = 96u32;
+        if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx >= 96 {
+            return dx as f32 / 96.0;
+        }
+    }
+    1.0
+}
+
+fn target_window_area(pt: POINT) -> i64 {
+    unsafe {
+        let hwnd = WindowFromPoint(pt);
+        if hwnd.0.is_null() {
+            return 0;
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let target = if root.0.is_null() { hwnd } else { root };
+        let mut r = RECT::default();
+        if DwmGetWindowAttribute(
+            target,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut r as *mut RECT as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok()
+        {
+            return ((r.right - r.left).max(0) as i64) * ((r.bottom - r.top).max(0) as i64);
+        }
+    }
+    0
+}
+
+/// Adobe Acrobat / Reader DC Protected Mode guard: never touch UIA inside Acrobat when
+/// no screen reader is active (`SPI_GETSCREENREADER == FALSE`), preventing modal dialogs!
+fn is_blocked_acrobat_target(x: i32, y: i32) -> bool {
+    unsafe {
+        let mut sr: i32 = 0;
+        let _ = SystemParametersInfoW(
+            SPI_GETSCREENREADER,
+            0,
+            Some(&mut sr as *mut i32 as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        if sr != 0 {
+            return false;
+        }
+        let hwnd: HWND = WindowFromPoint(POINT { x, y });
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(h);
+        if !ok || len == 0 {
+            return false;
+        }
+        let lower = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+        lower.ends_with("\\acrobat.exe") || lower.ends_with("\\acrord32.exe")
+    }
+}

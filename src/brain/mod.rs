@@ -8,6 +8,7 @@ pub mod llm;
 pub mod modes;
 
 use crate::audio::AudioService;
+use crate::grounding::{choose_capture_region, remap_crop_norm_to_screen};
 use crate::http::generate_session_token;
 use crate::platform::Platform;
 use crate::secrets::{
@@ -526,17 +527,20 @@ impl BrainService {
 
         self.audio.mark_processing("Thinking...");
 
-        // Gather rich local context (timeline + audio transcript + full Task View inventory)
+        // Gather compact local context (timeline + audio transcript + full Task View inventory)
         let t_ctx = Instant::now();
         let timeline = self
             .sense
-            .recent_context_json(3500)
+            .recent_context_json(1200)
             .get("timeline_text")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let transcript = self.audio.recent_transcript_prompt(2500);
-        let self_hwnd = self.overlay.lock().unwrap_or_else(|e| e.into_inner()).self_hwnd;
+        let transcript = self.audio.recent_transcript_prompt(800);
+        let (self_hwnd, exclude_from_capture) = {
+            let ov = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
+            (ov.self_hwnd, ov.cfg.exclude_from_capture)
+        };
         let win_inventory = self.plat.task_window_inventory(self_hwnd);
         let win_list = if win_inventory.total_windows > 0 || !win_inventory.uncertainty.is_empty() {
             win_inventory.format_prompt()
@@ -545,44 +549,115 @@ impl BrainService {
         };
         let context_ms = t_ctx.elapsed().as_millis() as u64;
 
-        // Smart visual router: skip heavy 1920x803 image prefill on pure math / open-window-count queries!
+        // Smart visual router: skip heavy image prefill on pure math / open-window-count queries!
         let want_image = should_attach_screen(&query, req.attach_screen, cfg.include_screen_image);
+        let clear_first = req.clear_first.unwrap_or(true);
+        let vscreen = self.plat.virtual_screen_rect();
+        // Adaptive 2-Path Capture Router: 1:1 native foreground window crop when <= 2.6 MP!
+        let fg_rect = self
+            .plat
+            .foreground_window()
+            .filter(|&h| h != 0 && h != self_hwnd)
+            .map(|h| self.plat.window_info(h))
+            .filter(|wi| wi.exists && wi.visible && !wi.minimized)
+            .map(|wi| wi.rect);
+        let crop_rect = if want_image {
+            choose_capture_region(fg_rect, vscreen, &query)
+        } else {
+            None
+        };
+
         self.log_event(
             "BRAIN",
             "info",
             format!(
-                "turn=#{turn_id} start model={} attach_screen={want_image} windows={} ctx={}ms query=\"{}\"",
-                cfg.model, win_inventory.total_windows, context_ms, query
+                "turn=#{turn_id} start model={} attach_screen={want_image} path={} windows={} ctx={}ms query=\"{}\"",
+                cfg.model,
+                if !want_image {
+                    "text_only"
+                } else if crop_rect.is_some() {
+                    "adaptive_1to1_crop"
+                } else {
+                    "fullscreen"
+                },
+                win_inventory.total_windows,
+                context_ms,
+                query
             ),
         );
+
+        // Pre-2C self-occlusion fix: in debug mode (exclude_from_capture == false), clear stale
+        // transient overlay cards BEFORE capturing so the VLM never sees its own old arrows blocking text!
+        if want_image && clear_first && !exclude_from_capture {
+            let had_any = {
+                let mut st = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
+                let before = st.annotations.len();
+                st.clear_for_next_request();
+                before != st.annotations.len()
+            };
+            if had_any {
+                (self.on_dirty)();
+                std::thread::sleep(Duration::from_millis(35));
+            }
+        }
+
         let t_cap = Instant::now();
+        #[cfg(windows)]
+        let mut ask_capture_bgra: Option<(Vec<u8>, u32, u32, crate::layout::Rect)> = None;
         let (frame_b64, frame_bytes) = if want_image {
-            let f = self.sense.latest_frame_json(true);
-            let bytes = f.get("bytes").and_then(Value::as_u64).unwrap_or(0) as usize;
-            (f.get("data_base64").and_then(Value::as_str).map(String::from), bytes)
+            #[cfg(windows)]
+            {
+                match crate::sense::dxgi::capture_screen_for_ask(crop_rect, vscreen) {
+                    Ok(cap) => {
+                        use base64::Engine as _;
+                        let bytes = cap.jpeg_bytes.len();
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&cap.jpeg_bytes);
+                        ask_capture_bgra =
+                            Some((cap.bgra_bytes, cap.width, cap.height, cap.screen_rect));
+                        (Some(b64), bytes)
+                    }
+                    Err(_) => {
+                        let f = self.sense.latest_frame_json(true);
+                        let bytes = f.get("bytes").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        (f.get("data_base64").and_then(Value::as_str).map(String::from), bytes)
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let f = self.sense.latest_frame_json(true);
+                let bytes = f.get("bytes").and_then(Value::as_u64).unwrap_or(0) as usize;
+                (f.get("data_base64").and_then(Value::as_str).map(String::from), bytes)
+            }
         } else {
             (None, 0)
         };
         let capture_ms = t_cap.elapsed().as_millis() as u64;
         if frame_b64.is_some() {
+            let desc = if let Some(cr) = crop_rect {
+                format!("1:1 native crop {}x{} at ({},{})", cr.w, cr.h, cr.x, cr.y)
+            } else {
+                format!("full screen {}x{}", vscreen.w, vscreen.h)
+            };
             self.log_event(
                 "CAPTURE",
                 "info",
-                format!("turn=#{turn_id} DXGI JPEG ready ({} KB) in {capture_ms}ms", frame_bytes / 1024),
+                format!("turn=#{turn_id} {desc} ({} KB) in {capture_ms}ms", frame_bytes / 1024),
             );
         }
 
         let system_prompt = format!(
             "{}\n\nYou are rendering directly onto the user's desktop via Sideline.\n\
              Respond ONLY with valid compact JSON matching:\n\
-             {{\"bubbles\":[\"1-2 concise sentences (no title needed)\"],\"pointers\":[{{\"rel_point\":[0.5,0.4],\"target_style\":\"beacon\",\"text\":\"short pointer note\",\"style\":\"info\"}}],\"retention\":\"timed|until_next|until_dismissed\",\"speak\":\"optional 1-sentence spoken reply\"}}\n\
+             {{\"bubbles\":[\"1-2 concise sentences (no title needed)\"],\"pointers\":[{{\"rel_point\":[0.5,0.4],\"target_style\":\"beacon\",\"text\":\"exact short label\",\"style\":\"info\"}}],\"retention\":\"timed|until_next|until_dismissed\",\"speak\":\"optional 1-sentence spoken reply\"}}\n\
              Rules:\n\
              - Keep `bubbles` short (1-3 bubbles max, 1-2 crisp sentences each, plain text, no markdown).\n\
              - Omit `pointers` (empty array) unless referring to a specific region on screen.\n\
-             - When pointing to an input field, button, dropdown, or slider, place `rel_point` at the exact geometric CENTER of the control (never on its border/edge), or use `rel_rect` around the full control. Never claim \"there you go\" or say you pointed unless `pointers` contains the actual coordinates!\n\
-             - Only describe or point to UI elements clearly visible in the CURRENT screenshot. If a requested field or section is scrolled out of view or unreadable, explicitly say it is not visible in the current viewport and ask the user to scroll or zoom rather than guessing.\n\
-             - Choose `retention` based on reply importance (never assume reading is detected): `timed` for brief confirmations/ephemeral facts, `until_next` for explanations or pointers that stay until the next request, `until_dismissed` for warnings, errors, checklists, or multi-step instructions that must stay until explicitly dismissed.\n\
-             - Coordinates in `rel_point` [u,v] or `rel_rect` [u1,v1,u2,v2] are normalized 0.0..1.0 of the screen (leave `window` omitted unless targeting an exact listed window title).",
+             - When pointing to an input field, button, dropdown, chat message, or slider, set `text` to the exact visible label/name of the intended target and place `rel_point` at its exact geometric CENTER. Never claim \"there you go\" unless `pointers` contains coordinates!\n\
+             - If the user corrects a previous pointer (e.g. \"you pointed at X, not Y\" or \"that is X\"), point ONLY to the original intended target Y — never point at the wrong item X the user is complaining about!\n\
+             - Only describe or point to UI elements clearly visible in the CURRENT screenshot. If scrolled out of view or unreadable, explicitly say it is not visible and omit `pointers`.\n\
+             - Choose `retention` (never assume reading is detected): `timed` for brief answers or quick single-target pointer lookups so they fade cleanly after ~15s, `until_next` for longer explanations or multi-pointer tours, `until_dismissed` for warnings, errors, checklists, or multi-step instructions.\n\
+             - Coordinates in `rel_point` [u,v] or `rel_rect` [u1,v1,u2,v2] are normalized 0.0..1.0 of the provided image (omit `window`).",
             profile.persona
         );
 
@@ -613,7 +688,6 @@ impl BrainService {
 
         // Live SSE streaming: pop up & stream the first bubble directly onto the overlay
         // as tokens arrive (zero focus steal, cuts perceived latency to true TTFT!).
-        let clear_first = req.clear_first.unwrap_or(true);
         let t_llm = Instant::now();
         let mut ttft_ms: Option<u64> = None;
         let mut live_bubble_id: Option<String> = None;
@@ -721,16 +795,51 @@ impl BrainService {
             }
         };
 
-        // Optional dual-model pointer refinement (e.g. UI-Venus-1.5-8B on :8083):
-        // ONLY runs when primary VLM confirmed targets are visible and emitted pointers!
+        // Remap primary VLM coordinates from Adaptive 1:1 foreground crop back to virtual screen!
+        if let Some(cr) = crop_rect {
+            for ptr in &mut reply.pointers {
+                if let Some(pt) = ptr.rel_point {
+                    ptr.rel_point = Some(remap_crop_norm_to_screen(cr, vscreen, pt[0], pt[1]));
+                }
+                if let Some(rc) = ptr.rel_rect {
+                    let tl = remap_crop_norm_to_screen(cr, vscreen, rc[0], rc[1]);
+                    let br = remap_crop_norm_to_screen(cr, vscreen, rc[2], rc[3]);
+                    ptr.rel_rect = Some([tl[0], tl[1], br[0], br[1]]);
+                }
+                ptr.window = None;
+            }
+        }
+
+        // Phase 2C Multi-Signal Grounding Fusion (0-VRAM Tier 2 OCR + Optional UI-Venus + Tier 1 Lazy MTA UIA):
+        //   1. Tier 2 2x Bilingual WinRT OCR matches named text/senders/buttons in ~20ms CPU (skips 1.7s VLM!).
+        //   2. Fallback to dedicated GPU Grounder (UI-Venus-1.5-8B :8083) for unlabelled icons/charts.
+        //   3. Tier 1 Lazy MTA UIA ElementFromPointBuildCache snaps to exact geometric control center!
         let mut grounder_ms: u64 = 0;
         let mut grounder_refined: usize = 0;
-        if !reply.pointers.is_empty()
-            && !cfg.grounder_base_url.trim().is_empty()
-            && let Some(ref b64) = frame_b64
-            && check_egress_allowed(&cfg.grounder_base_url, hosted_cloud_opt_in).is_ok()
-        {
+        if !reply.pointers.is_empty() && frame_b64.is_some() {
             let t_g = Instant::now();
+
+            #[cfg(windows)]
+            let ocr_words = if let Some((ref bgra, bw, bh, srect)) = ask_capture_bgra {
+                let t_ocr = Instant::now();
+                let need_ar = query.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c))
+                    || reply.pointers.iter().any(|p| p.text.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c)));
+                let w = crate::grounding::ocr_snap::extract_ocr_word_boxes(bgra, bw, bh, srect, need_ar);
+                self.log_event(
+                    "GROUNDER",
+                    "info",
+                    format!("turn=#{turn_id} Tier-2 2x WinRT OCR extracted {} words in {}ms", w.len(), t_ocr.elapsed().as_millis()),
+                );
+                w
+            } else {
+                Vec::new()
+            };
+
+            #[cfg(windows)]
+            let diag = ((vscreen.w as f32).hypot(vscreen.h as f32)).max(1000.0);
+            let can_gpu_ground = !cfg.grounder_base_url.trim().is_empty()
+                && check_egress_allowed(&cfg.grounder_base_url, hosted_cloud_opt_in).is_ok();
+
             for ptr in reply.pointers.iter_mut().take(3) {
                 let lbl = if !ptr.text.trim().is_empty() {
                     ptr.text.trim().to_string()
@@ -740,45 +849,120 @@ impl BrainService {
                     query.clone()
                 };
                 let old_pt = ptr.rel_point;
-                let tg_one = Instant::now();
-                match refine_pointer_with_grounder(
-                    &cfg.grounder_base_url,
-                    &cfg.grounder_model,
-                    &lbl,
-                    &query,
-                    b64,
-                ) {
-                    Ok(Some(snapped)) => {
-                        ptr.rel_point = Some(snapped);
-                        ptr.rel_rect = None;
-                        ptr.window = None;
-                        grounder_refined += 1;
-                        self.log_event(
-                            "GROUNDER",
-                            "info",
-                            format!(
-                                "turn=#{turn_id} \"{lbl}\" {:?} -> [{:.3},{:.3}] in {}ms ({})",
-                                old_pt,
-                                snapped[0],
-                                snapped[1],
-                                tg_one.elapsed().as_millis(),
-                                cfg.grounder_model
-                            ),
-                        );
+                #[cfg(windows)]
+                let hint_xy = old_pt.map(|p| {
+                    (
+                        vscreen.x as f32 + p[0] * vscreen.w as f32,
+                        vscreen.y as f32 + p[1] * vscreen.h as f32,
+                    )
+                });
+                #[cfg_attr(not(windows), allow(unused_mut))]
+                let mut ocr_snapped = false;
+
+                // Signal 1: Tier 2 Fuzzy Bilingual OCR word/phrase match (0 VRAM, ~20ms!)
+                #[cfg(windows)]
+                if let Some(hit) = crate::grounding::match_ocr_target(&ocr_words, &lbl, hint_xy, diag)
+                    && hit.score >= 0.78
+                {
+                    let nu = ((hit.screen_x - vscreen.x as f32) / vscreen.w.max(1) as f32).clamp(0.0, 1.0);
+                    let nv = ((hit.screen_y - vscreen.y as f32) / vscreen.h.max(1) as f32).clamp(0.0, 1.0);
+                    ptr.rel_point = Some([nu, nv]);
+                    ptr.rel_rect = None;
+                    ptr.window = None;
+                    ocr_snapped = true;
+                    grounder_refined += 1;
+                    self.log_event(
+                        "GROUNDER",
+                        "info",
+                        format!(
+                            "turn=#{turn_id} [OCR-SNAP] \"{lbl}\" -> \"{}\" ({:.0},{:.0}) [{:.3},{:.3}] score={:.2} (skipped GPU grounder)",
+                            hit.label, hit.screen_x, hit.screen_y, nu, nv, hit.score
+                        ),
+                    );
+                }
+
+                // Signal 2: Dedicated GPU Grounder (UI-Venus-1.5-8B :8083) when OCR didn't find a text match
+                if !ocr_snapped
+                    && can_gpu_ground
+                    && let Some(ref b64) = frame_b64
+                {
+                    let tg_one = Instant::now();
+                    match refine_pointer_with_grounder(
+                        &cfg.grounder_base_url,
+                        &cfg.grounder_model,
+                        &lbl,
+                        &query,
+                        b64,
+                    ) {
+                        Ok(Some(raw_pt)) => {
+                            let snapped = if let Some(cr) = crop_rect {
+                                remap_crop_norm_to_screen(cr, vscreen, raw_pt[0], raw_pt[1])
+                            } else {
+                                raw_pt
+                            };
+                            ptr.rel_point = Some(snapped);
+                            ptr.rel_rect = None;
+                            ptr.window = None;
+                            grounder_refined += 1;
+                            self.log_event(
+                                "GROUNDER",
+                                "info",
+                                format!(
+                                    "turn=#{turn_id} [VLM-GROUND] \"{lbl}\" {:?} -> [{:.3},{:.3}] in {}ms ({})",
+                                    old_pt,
+                                    snapped[0],
+                                    snapped[1],
+                                    tg_one.elapsed().as_millis(),
+                                    cfg.grounder_model
+                                ),
+                            );
+                        }
+                        Ok(None) => {
+                            self.log_event(
+                                "GROUNDER",
+                                "warn",
+                                format!("turn=#{turn_id} \"{lbl}\" returned no coord, keeping primary VLM point"),
+                            );
+                        }
+                        Err(ge) => {
+                            self.log_event(
+                                "GROUNDER",
+                                "warn",
+                                format!("turn=#{turn_id} grounder fallback ({ge})"),
+                            );
+                        }
                     }
-                    Ok(None) => {
-                        self.log_event(
-                            "GROUNDER",
-                            "warn",
-                            format!("turn=#{turn_id} \"{lbl}\" returned no coord, keeping primary VLM point"),
-                        );
-                    }
-                    Err(ge) => {
-                        self.log_event(
-                            "GROUNDER",
-                            "warn",
-                            format!("turn=#{turn_id} grounder fallback ({ge})"),
-                        );
+                }
+
+                // Signal 3: Tier 1 Lazy MTA UIA Center-Snap (0 VRAM, zero browser event sinks!)
+                #[cfg(windows)]
+                if let Some(cur_pt) = ptr.rel_point {
+                    let sx = (vscreen.x as f32 + cur_pt[0] * vscreen.w as f32).round() as i32;
+                    let sy = (vscreen.y as f32 + cur_pt[1] * vscreen.h as f32).round() as i32;
+                    let t_uia = Instant::now();
+                    if let Some(uia_hit) = crate::grounding::uia::snap_point_uia(sx, sy, &lbl) {
+                        let nu = ((uia_hit.screen_x - vscreen.x as f32) / vscreen.w.max(1) as f32).clamp(0.0, 1.0);
+                        let nv = ((uia_hit.screen_y - vscreen.y as f32) / vscreen.h.max(1) as f32).clamp(0.0, 1.0);
+                        let shift_px = (uia_hit.screen_x - sx as f32).hypot(uia_hit.screen_y - sy as f32);
+                        // Only apply UIA snap when OCR didn't already lock a narrow text line inside a huge row,
+                        // or when the UIA control is compact (<= 420px wide & <= 140px tall)!
+                        let compact_ctrl = uia_hit.rect.w <= 420 && uia_hit.rect.h <= 140;
+                        if !ocr_snapped || compact_ctrl {
+                            ptr.rel_point = Some([nu, nv]);
+                            self.log_event(
+                                "GROUNDER",
+                                "info",
+                                format!(
+                                    "turn=#{turn_id} [UIA-SNAP] \"{}\" ({}x{}) shift={:.1}px enabled={} in {}ms",
+                                    uia_hit.label,
+                                    uia_hit.rect.w,
+                                    uia_hit.rect.h,
+                                    shift_px,
+                                    uia_hit.is_enabled,
+                                    t_uia.elapsed().as_millis()
+                                ),
+                            );
+                        }
                     }
                 }
             }
@@ -1119,11 +1303,13 @@ pub fn classify_reply_retention(
     let short_single_bubble = reply.pointers.is_empty()
         && reply.bubbles.len() == 1
         && reply.bubbles[0].chars().count() <= 140;
+    let quick_single_pointer = reply.pointers.len() == 1
+        && reply.bubbles.len() <= 1
+        && reply.bubbles.first().is_none_or(|b| b.chars().count() <= 140);
     let stateful_mode = matches!(profile.id.as_str(), "meeting" | "copilot" | "tutor");
-    if short_single_bubble && !stateful_mode {
-        let ttl = req_ttl_ms
-            .filter(|&m| m > 0)
-            .unwrap_or(DEFAULT_TIMED_TTL_MS);
+    if (short_single_bubble || quick_single_pointer) && !stateful_mode {
+        let default_ttl = if quick_single_pointer { 15_000 } else { DEFAULT_TIMED_TTL_MS };
+        let ttl = req_ttl_ms.filter(|&m| m > 0).unwrap_or(default_ttl);
         return (Retention::Timed, Some(ttl));
     }
 
