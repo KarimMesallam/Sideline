@@ -91,6 +91,7 @@ pub struct BrainService {
     pub inner: Mutex<BrainInner>,
     pub executor: Arc<crate::executor::InputExecutor>,
     wipe_epoch: std::sync::atomic::AtomicU64,
+    attachment_epoch: std::sync::atomic::AtomicU64,
     overlay: Arc<Mutex<OverlayState>>,
     plat: Arc<dyn Platform>,
     sense: Arc<SenseService>,
@@ -148,6 +149,7 @@ impl BrainService {
             }),
             executor: crate::executor::InputExecutor::new(),
             wipe_epoch: std::sync::atomic::AtomicU64::new(0),
+            attachment_epoch: std::sync::atomic::AtomicU64::new(0),
             overlay,
             plat,
             sense,
@@ -237,6 +239,8 @@ impl BrainService {
     }
 
     pub fn strip_debug_attachment_images(&self) {
+        self.attachment_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -625,11 +629,14 @@ impl BrainService {
             route,
             TemporalRoute::LiveScreen | TemporalRoute::MultiFrameLookback
         );
-        let (desktop_activity, mut drm_blackout) = self.sense.activity_and_drm();
+        let (mut desktop_activity, mut drm_blackout) = self.sense.activity_and_drm();
         {
             let sm = self.sense.mem.lock().unwrap_or_else(|e| e.into_inner());
             if sm.mode == SenseMode::OnDemand || sm.paused {
                 drm_blackout = false;
+                if desktop_activity == crate::sense::memory::ActivityKind::DrmBlackout {
+                    desktop_activity = crate::sense::memory::ActivityKind::Idle;
+                }
             }
         }
         #[cfg(windows)]
@@ -927,6 +934,7 @@ impl BrainService {
             ));
             user_payload.push('\n');
         }
+        let start_attach_epoch = self.attachment_epoch.load(std::sync::atomic::Ordering::Acquire);
         let attachments_text = self.sense.attachments_text_prompt(3000);
         // Gate image attachment encoding strictly on `want_image` so `TextOnly` and `RecallText` stay zero-vision!
         let attachments_imgs = if want_image {
@@ -1011,6 +1019,9 @@ impl BrainService {
                         format!("turn=#{turn_id} first bubble token rendered (TTFT={first_ms}ms)"),
                     );
                     let mut st = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
+                    if self.wipe_epoch.load(std::sync::atomic::Ordering::Acquire) != start_wipe_epoch {
+                        return;
+                    }
                     if (clear_first || force_full_clear) && !cleared_during_stream.get() {
                         if force_full_clear {
                             st.clear();
@@ -1050,6 +1061,9 @@ impl BrainService {
                     && let Some(ref bid) = live_bubble_id
                 {
                     let mut st = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
+                    if self.wipe_epoch.load(std::sync::atomic::Ordering::Acquire) != start_wipe_epoch {
+                        return;
+                    }
                     let _ = st.patch(
                         bid,
                         PatchRequest {
@@ -1092,6 +1106,9 @@ impl BrainService {
                     );
                 }
                 let mut st = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
+                if self.wipe_epoch.load(std::sync::atomic::Ordering::Acquire) != start_wipe_epoch {
+                    return;
+                }
                 if (clear_first || force_full_clear) && !cleared_during_stream.get() {
                     if force_full_clear {
                         st.clear();
@@ -1154,23 +1171,21 @@ impl BrainService {
                 v
             }
             Err(primary_err) => {
-                // Phase 4B Step 1: Try automatic loopback-only failover ONLY on connectivity/5xx/timeout
-                // errors (never on HTTP 4xx client/auth/payload errors!), capped at <= 2 fallbacks.
+                // Phase 4B Step 1: Try automatic loopback-only failover ONLY on connectivity/5xx/408/429
+                // errors (never on non-retryable HTTP 4xx client/auth/payload errors!), capped at <= 2 fallbacks.
                 let err_low = primary_err.to_ascii_lowercase();
-                let is_retryable_failover = ![
-                    "status code 400",
-                    "status code 401",
-                    "status code 403",
-                    "status code 404",
-                    "status code 413",
-                    "status code 422",
-                ]
-                .iter()
-                .any(|c| err_low.contains(c));
+                let is_non_retryable_4xx = err_low.find("status code 4").is_some_and(|idx| {
+                    let code = err_low.get(idx + 12..idx + 15).unwrap_or("");
+                    code != "408" && code != "429"
+                });
+                let is_retryable_failover = !is_non_retryable_4xx;
                 let mut failover_res = None;
                 if endpoint_class == EndpointClass::LocalLoopback && is_retryable_failover {
                     let mut tried = 0usize;
                     for prov in discover_local_providers() {
+                        if self.wipe_epoch.load(std::sync::atomic::Ordering::Acquire) != start_wipe_epoch {
+                            break;
+                        }
                         if tried >= 2 {
                             break;
                         }
@@ -1276,7 +1291,11 @@ impl BrainService {
                         live_bubble_zone.as_deref(),
                         fg_hwnd,
                         fg_rect,
+                        Some(start_wipe_epoch),
                     );
+                    if self.wipe_epoch.load(std::sync::atomic::Ordering::Acquire) != start_wipe_epoch {
+                        return Err("Turn cancelled by Panic Pause & Wipe.".into());
+                    }
                     let render_ms = t_ren.elapsed().as_millis() as u64;
                     let e2e_ms = t_start.elapsed().as_millis() as u64;
                     if is_to {
@@ -1288,6 +1307,9 @@ impl BrainService {
                     let fb_outcome = if is_to { TurnOutcome::Timeout } else { TurnOutcome::Error };
                     {
                         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if self.wipe_epoch.load(std::sync::atomic::Ordering::Acquire) != start_wipe_epoch {
+                            return Err("Turn cancelled by Panic Pause & Wipe.".into());
+                        }
                         g.telemetry.record(TurnTrace {
                             turn_id,
                             ts_epoch_ms: ts_fb,
@@ -1418,6 +1440,9 @@ impl BrainService {
             // On multi-pointer turns, push each refined pointer live immediately as it finishes!
             let multi_ptr = reply.pointers.len() > 1;
             for (ptr_idx, ptr) in reply.pointers.iter_mut().take(12).enumerate() {
+                if self.wipe_epoch.load(std::sync::atomic::Ordering::Acquire) != start_wipe_epoch {
+                    return Err("Turn cancelled by Panic Pause & Wipe.".into());
+                }
                 let lbl = if !ptr.text.trim().is_empty() {
                     ptr.text.trim().to_string()
                 } else if !ptr.title.trim().is_empty() {
@@ -1592,6 +1617,9 @@ impl BrainService {
                 // Live one-by-one refinement update on multi-pointer turns (zero waiting for all 9!)
                 if multi_ptr {
                     let mut st = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
+                    if self.wipe_epoch.load(std::sync::atomic::Ordering::Acquire) != start_wipe_epoch {
+                        return Err("Turn cancelled by Panic Pause & Wipe.".into());
+                    }
                     let _ = st.upsert(
                         PointRequest {
                             id: Some(format!("brain-ptr-{reply_seq}-{ptr_idx}")),
@@ -1670,7 +1698,11 @@ impl BrainService {
             live_bubble_zone.as_deref(),
             fg_hwnd,
             fg_rect,
+            Some(start_wipe_epoch),
         );
+        if self.wipe_epoch.load(std::sync::atomic::Ordering::Acquire) != start_wipe_epoch {
+            return Err("Turn cancelled by Panic Pause & Wipe.".into());
+        }
         let render_ms = t_ren.elapsed().as_millis() as u64;
         let e2e_ms = t_start.elapsed().as_millis() as u64;
         let final_ttft = ttft_ms.get().unwrap_or(e2e_ms);
@@ -1706,16 +1738,20 @@ impl BrainService {
                 jpeg_bytes: raw_jpg,
             });
         }
-        for (lbl, mime, _, raw_img) in attachments_imgs {
-            if raw_img.len() <= crate::telemetry::MAX_DEBUG_IMAGE_BYTES {
-                debug_images.push(DebugTurnImage {
-                    label: lbl,
-                    mime,
-                    is_live: false,
-                    width: 0,
-                    height: 0,
-                    jpeg_bytes: raw_img,
-                });
+        let attach_wiped =
+            self.attachment_epoch.load(std::sync::atomic::Ordering::Acquire) != start_attach_epoch;
+        if !attach_wiped {
+            for (lbl, mime, _, raw_img) in attachments_imgs {
+                if raw_img.len() <= crate::telemetry::MAX_DEBUG_IMAGE_BYTES {
+                    debug_images.push(DebugTurnImage {
+                        label: lbl,
+                        mime,
+                        is_live: false,
+                        width: 0,
+                        height: 0,
+                        jpeg_bytes: raw_img,
+                    });
+                }
             }
         }
         if let Some((raw_jpg, iw, ih)) = live_debug_img {
@@ -1735,6 +1771,13 @@ impl BrainService {
         let ts_now = crate::sense::memory::now_epoch_ms();
         {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if self.wipe_epoch.load(std::sync::atomic::Ordering::Acquire) != start_wipe_epoch {
+                return Err("Turn cancelled by Panic Pause & Wipe.".into());
+            }
+            let attach_wiped_now =
+                attach_wiped
+                    || self.attachment_epoch.load(std::sync::atomic::Ordering::Acquire)
+                        != start_attach_epoch;
             g.last_parse_json = parsed_json;
             g.last_pointers_requested = reply.pointers.len();
             g.last_pointers_rendered = rendered_ptrs;
@@ -1790,6 +1833,9 @@ impl BrainService {
                 reply_json: serde_json::to_value(&reply).unwrap_or_else(|_| json!({})),
                 images: debug_images,
             });
+            if attach_wiped_now {
+                g.telemetry.strip_attachment_images();
+            }
             if want_image && !cur_fg_sig.is_empty() {
                 g.last_fg_sig = cur_fg_sig;
             }
@@ -1860,8 +1906,14 @@ impl BrainService {
         locked_zone: Option<&str>,
         fg_hwnd: Option<i64>,
         fg_rect: Option<crate::layout::Rect>,
+        expected_wipe_epoch: Option<u64>,
     ) -> usize {
         let mut st = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(exp) = expected_wipe_epoch
+            && self.wipe_epoch.load(std::sync::atomic::Ordering::Acquire) != exp
+        {
+            return 0;
+        }
         // Seamless reading-speed finalization: if a single non-pinned bubble was already streaming
         // live at `cfg.stream_cps` (e.g. 22 c/s) with no pointers, patch it in-place instead of
         // clearing & snapping all text instantly!
@@ -2724,14 +2776,14 @@ mod tests {
             }],
             ..Default::default()
         };
-        brain.render_spatial_reply(&r1, &ambient, true, false, Retention::UntilDismissed, None, 1, None, false, None, None, None);
+        brain.render_spatial_reply(&r1, &ambient, true, false, Retention::UntilDismissed, None, 1, None, false, None, None, None, None);
 
         // Turn 2: until_next reply -> must NOT clear Turn 1's pinned bubble or pointer!
         let r2 = SpatialReply {
             bubbles: vec!["Here is a regular explanation.".into()],
             ..Default::default()
         };
-        brain.render_spatial_reply(&r2, &ambient, true, false, Retention::UntilNext, None, 2, None, false, None, None, None);
+        brain.render_spatial_reply(&r2, &ambient, true, false, Retention::UntilNext, None, 2, None, false, None, None, None, None);
         assert_eq!(ov.lock().unwrap_or_else(|e| e.into_inner()).annotations.len(), 3);
 
         // Turn 3: timed reply -> replaces Turn 2's until_next, STILL preserves Turn 1's pinned items!
@@ -2739,7 +2791,7 @@ mod tests {
             bubbles: vec!["Done.".into()],
             ..Default::default()
         };
-        brain.render_spatial_reply(&r3, &ambient, true, false, Retention::Timed, Some(15_000), 3, None, false, None, None, None);
+        brain.render_spatial_reply(&r3, &ambient, true, false, Retention::Timed, Some(15_000), 3, None, false, None, None, None, None);
         let st = ov.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(st.annotations.len(), 3);
         assert_eq!(
@@ -2753,7 +2805,7 @@ mod tests {
         drop(st);
 
         // Turn 4: explicit verbal clear (`force_full_clear = true`) wipes even pinned items!
-        brain.render_spatial_reply(&r3, &ambient, true, true, Retention::Timed, Some(15_000), 4, None, false, None, None, None);
+        brain.render_spatial_reply(&r3, &ambient, true, true, Retention::Timed, Some(15_000), 4, None, false, None, None, None, None);
         assert_eq!(ov.lock().unwrap_or_else(|e| e.into_inner()).annotations.len(), 1);
     }
 

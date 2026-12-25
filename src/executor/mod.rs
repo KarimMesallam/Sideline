@@ -221,10 +221,10 @@ impl InputExecutor {
     }
 
     pub fn save_checkpoint(&self, cp: RunCheckpoint) -> Result<Value, String> {
+        let mut store = self.checkpoints.lock().unwrap_or_else(|e| e.into_inner());
         if !self.enabled.load(Ordering::Acquire) {
             return Err("Checkpoints are disabled while desktop actions are off (read-only mode).".into());
         }
-        let mut store = self.checkpoints.lock().unwrap_or_else(|e| e.into_inner());
         let sanitized = store.save(&cp)?;
         Ok(json!({
             "ok": true,

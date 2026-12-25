@@ -418,10 +418,11 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
         ("GET", "/sense/status") => (200, sense.status_json()),
         ("POST", "/sense/mode") => match serde_json::from_slice::<SenseModeRequest>(body) {
             Ok(req) => {
-                let wants_always_on = req
+                let parsed_mode = req
                     .mode
                     .as_deref()
-                    .is_some_and(|m| m.eq_ignore_ascii_case("always_on"));
+                    .map(crate::sense::memory::SenseMode::from_str_lossy);
+                let wants_always_on = parsed_mode == Some(crate::sense::memory::SenseMode::AlwaysOn);
                 {
                     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                     if req.consent == Some(true) {
@@ -434,8 +435,12 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
                             json!({ "error": "Explicit consent required before enabling Always-On RAM screen memory." }),
                         );
                     }
-                    if let Some(ref m) = req.mode {
-                        st.cfg.sense_mode = m.clone();
+                    if let Some(m) = parsed_mode {
+                        st.cfg.sense_mode = match m {
+                            crate::sense::memory::SenseMode::AlwaysOn => "always_on",
+                            crate::sense::memory::SenseMode::OnDemand => "on_demand",
+                        }
+                        .into();
                         st.cfg = st.cfg.clone().clamp();
                     }
                 }
@@ -729,26 +734,8 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
                 let want_hk = patch.quick_ask_hotkey.is_some();
                 match st.update_config(&patch) {
                     Ok(cfg) => {
-                        let excl = cfg.privacy_exclusions.clone();
-                        let always_on_ok = cfg.consent.always_on_consented;
-                        let mic_ok = cfg.consent.mic_consented;
-                        let loopback_ok = cfg.consent.loopback_consented;
                         drop(st);
-                        sense.set_user_exclusions(&excl);
-                        if !always_on_ok {
-                            let mut mem = sense.mem.lock().unwrap_or_else(|e| e.into_inner());
-                            if mem.mode == crate::sense::memory::SenseMode::AlwaysOn {
-                                mem.mode = crate::sense::memory::SenseMode::OnDemand;
-                                mem.paused = true;
-                            }
-                        }
-                        if !mic_ok || !loopback_ok {
-                            let _ = audio.apply_config(AudioConfigPatch {
-                                enabled: (!mic_ok).then_some(false),
-                                loopback_enabled: (!loopback_ok).then_some(false),
-                                ..Default::default()
-                            });
-                        }
+                        sync_config_revocations(&cfg, sense, audio);
                         on_dirty();
                         if want_hk {
                             for _ in 0..25 {
@@ -774,6 +761,7 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
             let _ = st.cfg.save_to(&st.cfg_path);
             let cfg = st.cfg.clone();
             drop(st);
+            sync_config_revocations(&cfg, sense, audio);
             on_dirty();
             for _ in 0..25 {
                 if state.lock().unwrap_or_else(|e| e.into_inner()).hotkey_gen > before_gen {
@@ -836,6 +824,45 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
             (200, v)
         }
         _ => (404, json!({ "error": "not found" })),
+    }
+}
+
+/// Immediately revokes live sensing exclusions, Always-On capture, mic/loopback capture,
+/// and any non-loopback audio STT/TTS endpoints whenever consent is cleared via `/config`
+/// or `/config/reset`.
+fn sync_config_revocations(
+    cfg: &crate::config::VisualConfig,
+    sense: &SenseService,
+    audio: &AudioService,
+) {
+    sense.set_user_exclusions(&cfg.privacy_exclusions);
+    if !cfg.consent.always_on_consented {
+        let mut mem = sense.mem.lock().unwrap_or_else(|e| e.into_inner());
+        if mem.mode == crate::sense::memory::SenseMode::AlwaysOn {
+            mem.mode = crate::sense::memory::SenseMode::OnDemand;
+            mem.paused = true;
+        }
+    }
+    if !cfg.consent.mic_consented || !cfg.consent.loopback_consented {
+        let _ = audio.apply_config(AudioConfigPatch {
+            enabled: (!cfg.consent.mic_consented).then_some(false),
+            loopback_enabled: (!cfg.consent.loopback_consented).then_some(false),
+            ..Default::default()
+        });
+    }
+    if !cfg.consent.hosted_cloud_opt_in {
+        let mut au = audio.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if sideline_policy::classify_endpoint(&au.stt.url)
+            != sideline_policy::EndpointClass::LocalLoopback
+        {
+            au.stt.url = crate::audio::speech::SttConfig::default().url;
+            au.stt.api_key.clear();
+        }
+        if sideline_policy::classify_endpoint(&au.tts.url)
+            != sideline_policy::EndpointClass::LocalLoopback
+        {
+            au.tts.url = crate::audio::speech::TtsConfig::default().url;
+        }
     }
 }
 
