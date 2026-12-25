@@ -391,6 +391,10 @@ function setTab(t){
 async function refreshKeyframes(){
   try {
     const d = await fetch('/api/keyframes?limit=80').then(r=>r.json());
+    if (d.ok === false) {
+      $('kf_summary').textContent = 'RAM keyframes error: ' + (d.error || 'unavailable');
+      return;
+    }
     keyframesData = d.keyframes || [];
     const mb = ((d.ram_bytes || 0) / 1048576).toFixed(2);
     $('kf_summary').textContent = `${d.total || keyframesData.length} lookback keyframes in RAM · ${mb} MB (tap any frame to zoom)`;
@@ -408,13 +412,14 @@ function renderKeyframes(){
     return;
   }
   grid.innerHTML = list.map(k => {
-    const src = '/api/keyframe_image?id=' + k.frame_id;
+    const fid = encodeURIComponent(k.frame_id);
+    const src = '/api/keyframe_image?id=' + fid;
     const kb = Math.round((k.bytes || 0) / 1024);
     const ago = k.ago_s < 60 ? `${k.ago_s}s ago` : `${Math.floor(k.ago_s/60)}m ${k.ago_s%60}s ago`;
     const cap = `#${k.frame_id} · ${ago} · ${k.app_title} (${k.width}x${k.height}, ${kb} KB)`;
     const ocrHtml = k.ocr_snippet ? `<div style="padding:5px 8px;font-size:11px;color:#94a3b8;border-top:1px solid #1a2636;max-height:56px;overflow:hidden">${esc(k.ocr_snippet)}</div>` : '';
     return `<div class="img-wrap">
-      <div class="img-cap"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:72%" title="${esc(k.app_title)}"><b>#${k.frame_id}</b> ${esc(k.app_title)}</span><span>${esc(ago)} · ${kb} KB</span></div>
+      <div class="img-cap"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:72%" title="${esc(k.app_title)}"><b>#${esc(k.frame_id)}</b> ${esc(k.app_title)}</span><span>${esc(ago)} · ${kb} KB</span></div>
       <div class="img-stage" data-src="${src}" data-cap="${esc(cap)}" onclick="openLightbox(this.dataset.src,this.dataset.cap)">
         <img src="${src}" loading="lazy" alt="${esc(k.app_title)}" />
       </div>${ocrHtml}
@@ -688,6 +693,9 @@ def main() -> int:
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)

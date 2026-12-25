@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DEPLOY_DIR = Path(os.environ.get("SIDELINE_DEPLOY_DIR", "/mnt/c/Users/user/AppData/Local/sideline"))
 BIN_SRC = ROOT / "target/x86_64-pc-windows-msvc/release/sideline.exe"
 DIST_DIR = ROOT / "dist"
-VERSION = "0.2.0-beta.1"
+VERSION = "0.2.0-beta.2"
 
 
 def sha256_file(path: Path) -> str:

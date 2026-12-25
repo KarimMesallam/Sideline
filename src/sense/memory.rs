@@ -373,51 +373,51 @@ impl EpisodicMemory {
     }
 
     pub fn evict_if_needed(&mut self, now_ms: u64) {
-        // Idle-aware aging: when the user is away (>= 60s idle), pause time-based eviction so
-        // stepping away for coffee never wipes recent active work out of RAM! Hard RAM ceiling
-        // (`max_ram_bytes`) is ALWAYS enforced regardless of idle state.
+        // Idle-aware aging: when the user is away (>= 60s idle), pause hard `cutoff` expiry so
+        // stepping away for coffee never wipes recent active work out of RAM, while STILL running
+        // tiered pyramid thinning on redundant same-app frames AND unconditionally enforcing `max_ram_bytes`.
         let idle_paused = self.user_idle_ms >= 60_000;
-        if !idle_paused {
-            let cutoff = now_ms.saturating_sub(self.retention_ms);
-            let tier1_cutoff = now_ms.saturating_sub(5 * 60 * 1000); // 0..5 min: full density
-            let tier2_cutoff = now_ms.saturating_sub(30 * 60 * 1000); // 5..30 min: thinned; 30..120m: 1/app/5m
+        let cutoff = now_ms.saturating_sub(self.retention_ms);
+        let tier1_cutoff = now_ms.saturating_sub(5 * 60 * 1000); // 0..5 min: full density
+        let tier2_cutoff = now_ms.saturating_sub(30 * 60 * 1000); // 5..30 min: thinned; 30..120m: 1/app/5m
 
-            // Tiered RAM pyramid thinning on older keyframes (keeps distinct apps & major changes!)
-            if self.keyframes.len() > 24 {
-                let mut kept: VecDeque<Keyframe> = VecDeque::with_capacity(self.keyframes.len());
-                let mut last_kept_by_app: std::collections::HashMap<String, (u64, u64)> =
-                    std::collections::HashMap::new();
-                for kf in self.keyframes.drain(..) {
-                    if kf.ts_ms < cutoff {
-                        continue;
-                    }
-                    let keep = if kf.ts_ms >= tier1_cutoff {
-                        true
-                    } else if kf.ts_ms >= tier2_cutoff {
-                        // 5..30 min: keep if >= 30s since last kept in same app OR major visual jump (dHash >= 10)
-                        match last_kept_by_app.get(&kf.app_title) {
-                            Some(&(prev_ts, prev_hash)) => {
-                                kf.ts_ms.saturating_sub(prev_ts) >= 30_000
-                                    || dhash_distance(prev_hash, kf.dhash) >= 10
-                            }
-                            None => true,
-                        }
-                    } else {
-                        // 30..120 min: keep 1 representative keyframe per app per 5-min window
-                        match last_kept_by_app.get(&kf.app_title) {
-                            Some(&(prev_ts, _)) => kf.ts_ms.saturating_sub(prev_ts) >= 300_000,
-                            None => true,
-                        }
-                    };
-                    if keep {
-                        last_kept_by_app.insert(kf.app_title.clone(), (kf.ts_ms, kf.dhash));
-                        kept.push_back(kf);
-                    }
+        // Tiered RAM pyramid thinning on older keyframes (keeps distinct apps & major changes!)
+        if self.keyframes.len() > 24 {
+            let mut kept: VecDeque<Keyframe> = VecDeque::with_capacity(self.keyframes.len());
+            let mut last_kept_by_app: std::collections::HashMap<String, (u64, u64)> =
+                std::collections::HashMap::new();
+            for kf in self.keyframes.drain(..) {
+                if !idle_paused && kf.ts_ms < cutoff {
+                    continue;
                 }
-                self.keyframes = kept;
-                self.recalc_bytes();
+                let keep = if kf.ts_ms >= tier1_cutoff {
+                    true
+                } else if kf.ts_ms >= tier2_cutoff {
+                    // 5..30 min: keep if >= 30s since last kept in same app OR major visual jump (dHash >= 10)
+                    match last_kept_by_app.get(&kf.app_title) {
+                        Some(&(prev_ts, prev_hash)) => {
+                            kf.ts_ms.saturating_sub(prev_ts) >= 30_000
+                                || dhash_distance(prev_hash, kf.dhash) >= 10
+                        }
+                        None => true,
+                    }
+                } else {
+                    // 30..120 min: keep 1 representative keyframe per app per 5-min window
+                    match last_kept_by_app.get(&kf.app_title) {
+                        Some(&(prev_ts, _)) => kf.ts_ms.saturating_sub(prev_ts) >= 300_000,
+                        None => true,
+                    }
+                };
+                if keep {
+                    last_kept_by_app.insert(kf.app_title.clone(), (kf.ts_ms, kf.dhash));
+                    kept.push_back(kf);
+                }
             }
+            self.keyframes = kept;
+            self.recalc_bytes();
+        }
 
+        if !idle_paused {
             while let Some(front) = self.keyframes.front() {
                 if front.ts_ms < cutoff {
                     if let Some(k) = self.keyframes.pop_front() {
@@ -512,6 +512,18 @@ impl EpisodicMemory {
 
     pub fn list_keyframes_json(&self, now_ms: u64, limit: usize) -> serde_json::Value {
         let lim = limit.clamp(1, 120);
+        // One-pass frame_id -> OCR summary map (O(D) instead of O(K * D) under mutex)
+        let mut ocr_by_frame: std::collections::HashMap<u64, &str> =
+            std::collections::HashMap::new();
+        for s in &self.sessions {
+            for d in &s.deltas {
+                if d.kind == "ocr"
+                    && let Some(fid) = d.frame_id
+                {
+                    ocr_by_frame.insert(fid, d.summary.as_str());
+                }
+            }
+        }
         let items: Vec<serde_json::Value> = self
             .keyframes
             .iter()
@@ -519,13 +531,9 @@ impl EpisodicMemory {
             .take(lim)
             .map(|kf| {
                 let ago_s = now_ms.saturating_sub(kf.ts_ms) / 1000;
-                let ocr_snip = self
-                    .sessions
-                    .iter()
-                    .rev()
-                    .flat_map(|s| s.deltas.iter().rev())
-                    .find(|d| d.frame_id == Some(kf.frame_id) && d.kind == "ocr")
-                    .map(|d| compact_whitespace(&d.summary, 240));
+                let ocr_snip = ocr_by_frame
+                    .get(&kf.frame_id)
+                    .map(|s| compact_whitespace(s, 240));
                 serde_json::json!({
                     "frame_id": kf.frame_id,
                     "ts_ms": kf.ts_ms,
@@ -716,9 +724,10 @@ impl EpisodicMemory {
             }
         }
         // 2. Backfill with the most recent keyframe from each DISTINCT app/window in RAM
-        //    (so "what screens have you seen?" covers YouTube, Settings, Debugger, etc. instead of 4x desk!)
+        //    (skipping the newest live frame when > 1 frame exists so we don't duplicate live)
         if chosen.len() < max_frames {
-            for kf in self.keyframes.iter().rev() {
+            let skip_n = usize::from(self.keyframes.len() > 1);
+            for kf in self.keyframes.iter().rev().skip(skip_n) {
                 if chosen.len() >= max_frames {
                     break;
                 }
@@ -1106,17 +1115,18 @@ mod tests {
         // Plus 1 distinct app frame in the same 5..30 min window
         mem.record_frame(2, "VS Code", 960, 540, 0xFFFF_FFFF_0000_0000, vec![2u8; 512], 5.0, Some("fn test".into()), now - 10 * 60 * 1000, false);
 
-        // 1. While idle >= 60s, time-based eviction is paused even past retention_ms!
+        // 1. While idle >= 60s, hard cutoff expiry is paused even past retention_ms (VS Code + Docs survive!),
+        //    while tiered pyramid thinning still prevents passive video bloat!
         mem.user_idle_ms = 120_000;
         let before_idle = mem.keyframes.len();
         mem.evict_if_needed(now + 10_000_000);
-        assert_eq!(mem.keyframes.len(), before_idle, "idle user must not lose active RAM keyframes");
+        assert!(!mem.keyframes.is_empty(), "idle user must not lose all active RAM keyframes to cutoff");
+        assert!(mem.keyframes.iter().any(|k| k.app_title == "VS Code"));
+        assert!(mem.keyframes.len() < before_idle, "tiered pyramid still thins redundant frames while idle");
 
-        // 2. When active again, tiered pyramid thins redundant 5..30m same-app frames (< 30s apart, dHash < 10)
-        //    while preserving the distinct VS Code frame!
+        // 2. When active again at `now`, distinct apps remain intact!
         mem.user_idle_ms = 0;
         mem.evict_if_needed(now);
-        assert!(mem.keyframes.len() < before_idle, "tiered pyramid should thin dense 5..30m same-app frames");
         assert!(mem.keyframes.iter().any(|k| k.app_title == "VS Code"));
 
         // 3. Keyframe gallery JSON returns valid metadata + OCR snippet

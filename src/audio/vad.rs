@@ -305,10 +305,7 @@ pub fn match_wake_word(transcript: &str, custom_wake: &str) -> Option<String> {
         "side, line",
         "site line",
         "sidelines",
-        "hide line",
-        "high line",
         "hey hide line",
-        "his headline",
         "hey headline",
         "يا سايدلاين",
         "يا سايد لاين",
@@ -338,6 +335,12 @@ pub fn match_wake_word(transcript: &str, custom_wake: &str) -> Option<String> {
                 .to_string();
             return Some(rest);
         }
+    }
+    // Standalone bare Phonon-2 wake mishearings ONLY when the entire utterance is the wake phrase
+    // (never triggers mid-sentence on normal speech like "hide line numbers" or "his headline news").
+    let bare = lower.trim_matches(|c: char| !c.is_alphanumeric());
+    if matches!(bare, "hide line" | "his headline") {
+        return Some(String::new());
     }
     None
 }

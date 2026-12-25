@@ -703,8 +703,8 @@ impl DxgiSensor {
         let mut max_r = i32::MIN;
         let mut max_b = i32::MIN;
         for r in &self.dirty_buf[..count] {
-            let rw = (r.right - r.left).max(0) as u64;
-            let rh = (r.bottom - r.top).max(0) as u64;
+            let rw = r.right.saturating_sub(r.left).max(0) as u64;
+            let rh = r.bottom.saturating_sub(r.top).max(0) as u64;
             if rw > 0 && rh > 0 {
                 area += rw * rh;
                 min_l = min_l.min(r.left);
@@ -716,8 +716,8 @@ impl DxgiSensor {
         let total = (w as u64 * h as u64).max(1);
         let pct = ((area as f64 / total as f64) * 100.0).min(100.0) as f32;
         let (bbox_area, bbox) = if min_l < max_r && min_t < max_b {
-            let bw = (max_r - min_l) as u64;
-            let bh = (max_b - min_t) as u64;
+            let bw = max_r.saturating_sub(min_l) as u64;
+            let bh = max_b.saturating_sub(min_t) as u64;
             (bw.saturating_mul(bh), Some((min_l, min_t, max_r, max_b)))
         } else {
             (0, None)

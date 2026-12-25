@@ -196,6 +196,21 @@ impl SenseService {
         (total, cat)
     }
 
+    pub fn keyframe_count(&self) -> usize {
+        self.mem
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keyframes
+            .len()
+    }
+
+    pub fn is_title_private(&self, title: &str) -> bool {
+        self.mem
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_title_private(title)
+    }
+
     pub fn latest_frame_json(&self, force_fresh: bool) -> Value {
         if force_fresh {
             let before = self.capture_gen.load(Ordering::Acquire);
@@ -395,18 +410,20 @@ impl SenseService {
                     && !settle_due
                     && last_video_kf.elapsed() < Duration::from_secs(8);
                 let should_ocr = forced
-                    || settle_due
+                    || (settle_due && last_ocr.elapsed() >= Duration::from_millis(1200))
                     || (!in_video_throttle && last_ocr.elapsed() >= Duration::from_millis(2400));
 
                 if forced || focus_changed || settle_due || min_interval_ok {
                     match sensor.poll_frame(120, min_dirty, should_ocr, forced, fg_hwnd, in_video_throttle) {
                         Ok(Some(frame)) => {
                             // Break video throttle early on major scene/slide cuts (>= 55% dirty after >= 2.5s)
+                            let mut broke_video_throttle = false;
                             if in_video_throttle
                                 && frame.dirty_area_pct >= 55.0
                                 && last_video_kf.elapsed() >= Duration::from_millis(2500)
                             {
                                 last_video_kf = Instant::now() - Duration::from_secs(10);
+                                broke_video_throttle = true;
                             }
                             let same_video_box = match (last_dirty_bbox, frame.dirty_bbox) {
                                 (Some(a), Some(b)) if frame.dirty_bbox_area_px >= 40_000 => {
@@ -435,7 +452,10 @@ impl SenseService {
                                 frame.dirty_bbox_area_px,
                                 repeating_video_ticks,
                             );
-                            if activity == memory::ActivityKind::Scroll {
+                            if activity == memory::ActivityKind::Scroll
+                                && !settle_due
+                                && scroll_settle_at.is_none()
+                            {
                                 scroll_settle_at = Some(Instant::now() + Duration::from_millis(350));
                             }
 
@@ -472,8 +492,11 @@ impl SenseService {
                                 }
                             }
                             drop(mem);
-                            // Always advance throttle clocks on handled ticks (prevents spin on DRM/video/dedupe!)
-                            last_capture = Instant::now();
+                            // Always advance throttle clocks on handled ticks (unless we just broke
+                            // video throttle on a scene cut — capture that frame on the very next tick!).
+                            if !broke_video_throttle {
+                                last_capture = Instant::now();
+                            }
                             if should_ocr {
                                 last_ocr = Instant::now();
                             }

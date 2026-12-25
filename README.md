@@ -3,7 +3,7 @@
 > **Open-source, local-first spatial AI desktop companion — built in pure Rust.**
 > **Author:** Karim Mesallam · **Website:** [getsideline.dev](https://getsideline.dev) · **License:** MIT
 
-Sideline (`v0.2.0-beta.1`) renders click-through, GPU-accelerated spatial overlays (Windows 11 DirectComposition + Direct2D/DirectWrite) directly onto your desktop with **0 MiB extra GPU VRAM**, paired with zero-GPU continuous DXGI perception, bounded RAM-only episodic memory, pure-Rust embedded voice DSP (`sonora-aec3`, Silero VAD, Pipecat Smart Turn v3.2, native WinRT EN+AR TTS), composable Mode Profiles, a Silent Quick-Ask Bar, and a zero-dependency MCP server.
+Sideline (`v0.2.0-beta.2`) renders click-through, GPU-accelerated spatial overlays (Windows 11 DirectComposition + Direct2D/DirectWrite) directly onto your desktop with **0 MiB extra GPU VRAM**, paired with zero-GPU continuous DXGI perception, bounded RAM-only episodic memory, pure-Rust embedded voice DSP (`sonora-aec3`, Silero VAD, Pipecat Smart Turn v3.2, native WinRT EN+AR TTS), composable Mode Profiles, a Silent Quick-Ask Bar, and a zero-dependency MCP server.
 
 ---
 

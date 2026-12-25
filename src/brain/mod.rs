@@ -624,7 +624,14 @@ impl BrainService {
             } else {
                 Vec::new()
             };
-        let (ram_keyframes_total, keyframe_catalog) = self.sense.keyframe_catalog_prompt(12);
+        let (ram_keyframes_total, keyframe_catalog) = if matches!(
+            route,
+            TemporalRoute::RecallText | TemporalRoute::MultiFrameLookback
+        ) {
+            self.sense.keyframe_catalog_prompt(12)
+        } else {
+            (self.sense.keyframe_count(), String::new())
+        };
         let lookback_frames_count = lookback_raw.len();
         let want_image = matches!(
             route,
@@ -890,8 +897,8 @@ impl BrainService {
             "OFF (microphone listening is currently disabled)".to_string()
         };
 
-        let fg_now_desc = if cur_fg_title.is_empty() {
-            "unknown / desktop".to_string()
+        let fg_now_safe = if cur_fg_title.is_empty() || self.sense.is_title_private(&cur_fg_title) {
+            String::new()
         } else {
             cur_fg_title.clone()
         };
@@ -901,7 +908,6 @@ impl BrainService {
             "Runtime facts (ground truth — never contradict):\n\
              - Input channel for this message: {channel_desc}\n\
              - Live microphone listening: {mic_desc}\n\
-             - Currently active foreground window NOW: {fg_now_desc}\n\
              - Desktop activity: {}\n\
              - RAM screenshot buffer right now: {ram_keyframes_total} captured keyframe(s) in RAM\n\
              - Fresh live screenshot attached this turn: {}{}{}{}\n\n",
@@ -925,6 +931,14 @@ impl BrainService {
                 ""
             }
         ));
+        if !fg_now_safe.is_empty() && want_image {
+            user_payload.push_str(&wrap_untrusted_observation(
+                nonce,
+                "active_window_title",
+                &fg_now_safe,
+            ));
+            user_payload.push('\n');
+        }
         if !keyframe_catalog.is_empty()
             && matches!(
                 route,

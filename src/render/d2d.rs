@@ -2025,6 +2025,8 @@ fn spawn_content_scroll_tracker(
                 // in the same window (e.g. password/API-key inputs that didn't UIA-snap) so
                 // ALL overlays in a scrolling page move & edge-pin in exact lockstep!
                 let mut hwnd_scroll_deltas: HashMap<i64, Vec<(i32, i32)>> = HashMap::new();
+                let mut tier1_moved_hwnds: std::collections::HashSet<i64> =
+                    std::collections::HashSet::new();
                 if !uia_items.is_empty() {
                     let ids: Vec<u64> = uia_items.iter().map(|(_, _, aid)| *aid).collect();
                     let updates = poll_uia_anchors(&ids);
@@ -2057,8 +2059,8 @@ fn spawn_content_scroll_tracker(
                             if let (Some(h), Some((px, py))) = (*hwnd_opt, prev_center)
                                 && let Some(cur) = st.annotations.iter().find(|a| a.id == *ann_id)
                             {
-                                let dx = cur.rel_target.cx() - px;
-                                let dy = cur.rel_target.cy() - py;
+                                let dx = cur.rel_target.cx().saturating_sub(px);
+                                let dy = cur.rel_target.cy().saturating_sub(py);
                                 if dx != 0 || dy != 0 {
                                     hwnd_scroll_deltas.entry(h).or_default().push((dx, dy));
                                 }
@@ -2079,14 +2081,21 @@ fn spawn_content_scroll_tracker(
                             let med_dy = dys[dys.len() / 2];
                             if (med_dx != 0 || med_dy != 0) && st.apply_scroll_delta(id, med_dx, med_dy) {
                                 any_moved = true;
+                                tier1_moved_hwnds.insert(h);
                             }
                         }
                     }
                 }
 
-                // --- Tier 3: Visual FFT Fallback ONLY for non-UIA targets when overlay is capture-excluded ---
-                if exclude_cap && !fft_items.is_empty() {
-                    let (_, primary_hwnd, _, primary_clip_rel) = fft_items[0];
+                // --- Tier 3: Visual FFT Fallback ONLY for non-UIA targets NOT already moved by Tier 1 ---
+                let fft_remaining: Vec<(String, Option<i64>, Rect, Rect)> = fft_items
+                    .into_iter()
+                    .filter(|(_, h_opt, _, _)| {
+                        h_opt.is_none_or(|h| !tier1_moved_hwnds.contains(&h))
+                    })
+                    .collect();
+                if exclude_cap && !fft_remaining.is_empty() {
+                    let (_, primary_hwnd, _, primary_clip_rel) = fft_remaining[0];
                     let (clip_abs, win_origin) = if let Some(h) = primary_hwnd {
                         let wi = plat.window_info(h);
                         if !wi.exists || !wi.visible || wi.minimized || wi.rect.w < 160 || wi.rect.h < 160 {
@@ -2122,13 +2131,13 @@ fn spawn_content_scroll_tracker(
                                 session.update_band_bgra(clip_abs, &bgra, bw as usize, bh as usize)
                         {
                             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                            for (id, hwnd, _, _) in &fft_items {
+                            for (id, hwnd, _, _) in &fft_remaining {
                                 if *hwnd == primary_hwnd && st.apply_scroll_delta(id, dx, dy) {
                                     any_moved = true;
                                 }
                             }
                         }
-                        for (id, hwnd, rel_t, _) in &fft_items {
+                        for (id, hwnd, rel_t, _) in &fft_remaining {
                             if *hwnd != primary_hwnd {
                                 continue;
                             }
