@@ -44,7 +44,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -299,7 +299,7 @@ impl D2DRenderer {
                     w!("en-us"),
                 )
                 .map_err(|e| format!("body font: {e}"))?;
-            let _ = body.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            let _ = body.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
             let _ = body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
 
             let title_sz = (sz * 0.62).clamp(11.0, 28.0);
@@ -481,6 +481,7 @@ impl D2DRenderer {
                         cfg.card_opacity as f32 / 255.0,
                         s.effective_font_size,
                         s.retention == Retention::UntilDismissed,
+                        s.centered,
                         title_fmt,
                         body_fmt,
                         fade,
@@ -754,6 +755,7 @@ impl D2DRenderer {
         card_alpha: f32,
         eff_font: f32,
         pinned: bool,
+        centered: bool,
         title_fmt: &IDWriteTextFormat,
         body_fmt: &IDWriteTextFormat,
         fade: f32,
@@ -839,13 +841,25 @@ impl D2DRenderer {
             y += t_h + 8.0;
         }
 
-        // Keep top alignment steady while streaming so line 1 never jumps upward as line 2 appears
-        let _ = unsafe { body_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR) };
-        let brc = D2D_RECT_F {
-            left: tx,
-            top: y,
-            right: tx + tw + 6.0,
-            bottom: (rc.bottom - pad + 6.0).max(y + eff_font),
+        // Center only very short single-line title-less replies; keep all prose left-aligned.
+        let brc = if centered && title.is_empty() {
+            let _ = unsafe { body_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER) };
+            let _ = unsafe { body_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER) };
+            D2D_RECT_F {
+                left: rc.left + pad * 0.5,
+                top: rc.top + pad * 0.5,
+                right: rc.right - pad * 0.5,
+                bottom: rc.bottom - pad * 0.5,
+            }
+        } else {
+            let _ = unsafe { body_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING) };
+            let _ = unsafe { body_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR) };
+            D2D_RECT_F {
+                left: tx,
+                top: y,
+                right: (tx + tw + 4.0).min(rc.right - 4.0),
+                bottom: (rc.bottom - pad + 4.0).max(y + eff_font),
+            }
         };
         if let Ok(fg) = unsafe { self.target.CreateSolidColorBrush(&rgba(th.fg.0, th.fg.1, th.fg.2, fade), None) } {
             let wide: Vec<u16> = body.encode_utf16().collect();

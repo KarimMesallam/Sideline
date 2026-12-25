@@ -536,6 +536,37 @@ def main() -> int:
         _capture(out_dir / "sideline_multibubble.png")
         print(f"PASS check8_multibubble_say: 3 title-less 24px bubbles x={r0[0]} w={r0[2]} y=[{r0[1]},{r1[1]},{r2[1]}]")
 
+        # Check 8b: Reply-bubble formatting ("4." compact centered vs short sentence vs long multiline/unbroken/Unicode)
+        client.clear()
+        client.say(thread="fmt-4", text="4.", position="top-left", stream_cps=0)
+        client.say(thread="fmt-sent", text="Port 8081 is healthy and ready.", position="mid-left", stream_cps=0)
+        client.say(
+            thread="fmt-long",
+            text=(
+                "Here is a longer multiline answer that should wrap cleanly and remain left-aligned.\n\n"
+                "Unbroken token: https://example.com/very/long/unbroken/path/segment/alpha/beta/gamma/1234567890abcdef\n"
+                "Unicode check: مرحباً 👋 テスト"
+            ),
+            position="bottom-right",
+            stream_cps=0,
+        )
+        _pump(app, 550)
+        sc8b = {it["thread"]: it for it in client.scene()["items"]}
+        r_4 = sc8b["fmt-4"]["card_rect"]
+        r_s = sc8b["fmt-sent"]["card_rect"]
+        r_l = sc8b["fmt-long"]["card_rect"]
+        assert r_4[2] <= 120 and r_4[3] <= 96 and sc8b["fmt-4"]["centered"] is True, f"Expected compact centered '4.', got {sc8b['fmt-4']}"
+        assert r_4[2] < r_s[2] < 520 and sc8b["fmt-sent"]["centered"] is False, f"Expected snug left-aligned sentence, got {sc8b['fmt-sent']}"
+        assert r_l[2] <= 560 and r_l[3] > r_4[3] * 2 and sc8b["fmt-long"]["centered"] is False, f"Expected wrapped multiline prose, got {sc8b['fmt-long']}"
+        for rr in (r_4, r_s, r_l):
+            assert inside_rect(tuple(rr), work), f"Bubble escaped work area: {rr}"
+        _capture(out_dir / "sideline_bubble_formatting.png")
+        s_grab = QGuiApplication.primaryScreen()
+        if s_grab is not None:
+            for name, rr in [("bubble_4.png", r_4), ("bubble_sentence.png", r_s), ("bubble_long.png", r_l)]:
+                s_grab.grabWindow(0, max(0, rr[0] - 12), max(0, rr[1] - 12), rr[2] + 24, rr[3] + 24).save(str(out_dir / name), "PNG")
+        print(f"PASS check8b_bubble_formatting: '4.'={r_4[2]}x{r_4[3]}(centered) sent={r_s[2]}x{r_s[3]}(left) long={r_l[2]}x{r_l[3]}(left)")
+
         # Check 9: Normalized `rel_rect` + `underline` target style
         client.point(
             id="ul-1", kind="callout", style="warn", title="KEY LINE", target_style="underline",

@@ -177,6 +177,7 @@ pub struct SolvedItem {
     pub minimized: bool,
     pub revealed_chars: usize,
     pub effective_font_size: f32,
+    pub centered: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -191,6 +192,7 @@ pub struct DebugSceneItem {
     pub text: String,
     pub revealed_chars: usize,
     pub effective_font_size: f32,
+    pub centered: bool,
     pub style: String,
     pub retention: Retention,
     pub expires_in_ms: Option<u64>,
@@ -358,6 +360,132 @@ impl OverlayState {
         (font_size * 0.92).round().clamp(16.0, 44.0) as i32
     }
 
+    /// Compact minimum card width: lets very short reply bubbles like `"4."` stay crisp and
+    /// compact while keeping titled callouts/notes legible.
+    pub fn compact_min_width(kind: &str, title: &str, font_size: f32) -> i32 {
+        if kind == "bubble" && title.is_empty() {
+            (font_size * 3.4).round().clamp(64.0, 140.0) as i32
+        } else {
+            (font_size * 6.5).round().clamp(140.0, 260.0) as i32
+        }
+    }
+
+    /// Center ONLY very short, single-line, title-less reply bubbles (e.g., `"4."`, `"Yes."`,
+    /// `"Done!"`, `"42 ms"`). All sentences and multiline prose stay left-aligned.
+    pub fn should_center_bubble(
+        kind: &str,
+        title: &str,
+        text: &str,
+        body_w: i32,
+        body_h: i32,
+        font_size: f32,
+    ) -> bool {
+        let trimmed = text.trim();
+        if kind != "bubble" || !title.is_empty() || trimmed.is_empty() || trimmed.contains('\n') {
+            return false;
+        }
+        let single_line = body_h <= (font_size * 1.9).ceil() as i32;
+        let char_count = trimmed.chars().count();
+        single_line && char_count <= 12 && body_w <= (font_size * 7.5).ceil() as i32
+    }
+
+    fn screen_cap_width(work_area: Rect) -> i32 {
+        let max_fit = (work_area.w - 40).max(160);
+        ((work_area.w as f32 * 0.62) as i32).min(max_fit).clamp(160, 1400)
+    }
+
+    fn measure_body_inner(
+        &self,
+        text: &str,
+        font_size: f32,
+        inner_w: i32,
+        plat: &dyn Platform,
+    ) -> (i32, i32) {
+        if text.is_empty() {
+            return (
+                (font_size * 1.5).ceil() as i32,
+                (font_size * 1.32).ceil() as i32,
+            );
+        }
+        if let Some((mw, mh)) =
+            plat.measure_text(&self.cfg.font_family, font_size, false, text, inner_w as f32)
+        {
+            // Exact DirectWrite metrics + 4px caret headroom -> zero early wraps or wasted margin.
+            return ((mw.ceil() as i32 + 4).min(inner_w), mh.ceil() as i32);
+        }
+        // Calibrated Unicode-aware fallback (with emergency mid-word break for unbroken tokens).
+        let base_char_w = (font_size * 0.50).max(6.0);
+        let line_h = (font_size * 1.32).ceil() as i32;
+        let max_px = inner_w.max(40) as f32;
+        let char_px = |ch: char| -> f32 {
+            let cp = ch as u32;
+            if cp >= 0x2E80 {
+                // CJK ideographs, Hangul, Kana, and Emoji occupy ~1.8x Latin advance width.
+                base_char_w * 1.8
+            } else if matches!(ch, 'i' | 'l' | 'I' | '.' | ',' | ':' | ';' | '!' | '|' | '\'' | ' ') {
+                base_char_w * 0.55
+            } else {
+                base_char_w
+            }
+        };
+        let space_px = base_char_w * 0.55;
+        let mut lines = 0usize;
+        let mut longest_px = 0.0f32;
+        for para in text.split('\n') {
+            if para.trim().is_empty() {
+                lines += 1;
+                continue;
+            }
+            let mut cur_px = 0.0f32;
+            for word in para.split_whitespace() {
+                let w_px: f32 = word.chars().map(&char_px).sum();
+                if cur_px == 0.0 {
+                    if w_px <= max_px {
+                        cur_px = w_px;
+                    } else {
+                        // Emergency break for long unbroken tokens (URLs, hashes, unspaced CJK)
+                        let mut seg_px = 0.0f32;
+                        for ch in word.chars() {
+                            let cp = char_px(ch);
+                            if seg_px > 0.0 && seg_px + cp > max_px {
+                                lines += 1;
+                                longest_px = longest_px.max(seg_px);
+                                seg_px = cp;
+                            } else {
+                                seg_px += cp;
+                            }
+                        }
+                        cur_px = seg_px;
+                    }
+                } else if cur_px + space_px + w_px <= max_px {
+                    cur_px += space_px + w_px;
+                } else {
+                    lines += 1;
+                    longest_px = longest_px.max(cur_px);
+                    if w_px <= max_px {
+                        cur_px = w_px;
+                    } else {
+                        let mut seg_px = 0.0f32;
+                        for ch in word.chars() {
+                            let cp = char_px(ch);
+                            if seg_px > 0.0 && seg_px + cp > max_px {
+                                lines += 1;
+                                longest_px = longest_px.max(seg_px);
+                                seg_px = cp;
+                            } else {
+                                seg_px += cp;
+                            }
+                        }
+                        cur_px = seg_px;
+                    }
+                }
+            }
+            lines += 1;
+            longest_px = longest_px.max(cur_px);
+        }
+        ((longest_px.ceil() as i32 + 4).min(inner_w), lines as i32 * line_h)
+    }
+
     /// Measure card dimensions at an exact `font_size` with equal padding on all 4 sides.
     /// Uses OS-native DirectWrite layout metrics on Windows so line breaks & padding match 1:1.
     #[allow(clippy::too_many_arguments)]
@@ -371,51 +499,36 @@ impl OverlayState {
         work_area: Rect,
         plat: &dyn Platform,
     ) -> (i32, i32) {
-        let screen_cap_w = ((work_area.w as f32 * 0.62) as i32).clamp(260, 1400);
+        let (w, h, _) =
+            self.measure_card_detail(title, text, kind, fixed_width, font_size, work_area, plat);
+        (w, h)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn measure_card_detail(
+        &self,
+        title: &str,
+        text: &str,
+        kind: &str,
+        fixed_width: Option<i32>,
+        font_size: f32,
+        work_area: Rect,
+        plat: &dyn Platform,
+    ) -> (i32, i32, bool) {
+        let screen_cap_w = Self::screen_cap_width(work_area);
+        let min_w = Self::compact_min_width(kind, title, font_size).min(screen_cap_w);
         let base_max_w = if let Some(fw) = fixed_width {
-            fw.clamp(220, screen_cap_w)
+            fw.clamp(min_w.min(64), screen_cap_w)
         } else if kind == "note" || kind == "bubble" {
-            (self.cfg.max_card_width + 40).min(screen_cap_w)
+            (self.cfg.max_card_width + 40).min(screen_cap_w).max(min_w)
         } else {
-            self.cfg.max_card_width.min(screen_cap_w)
+            self.cfg.max_card_width.min(screen_cap_w).max(min_w)
         };
 
         let pad = Self::card_pad(font_size);
-        let inner_w = (base_max_w - pad * 2).max(120);
+        let inner_w = (base_max_w - pad * 2).max(32);
 
-        let (body_w, body_h) = if text.is_empty() {
-            (120, (font_size * 1.32).ceil() as i32)
-        } else if let Some((mw, mh)) =
-            plat.measure_text(&self.cfg.font_family, font_size, false, text, inner_w as f32)
-        {
-            // Exact DirectWrite metrics + 4px caret headroom -> zero early wraps or wasted margin!
-            (mw.ceil() as i32 + 4, mh.ceil() as i32)
-        } else {
-            // Calibrated proportional fallback for non-Windows / headless unit tests
-            let char_w = (font_size * 0.48).max(6.0);
-            let line_h = (font_size * 1.32).ceil() as i32;
-            let max_chars_per_line = ((inner_w as f32) / char_w).floor().max(12.0) as usize;
-            let mut lines = 0usize;
-            let mut longest_line_px = 0i32;
-            for para in text.split('\n') {
-                let mut cur = 0usize;
-                for word in para.split_whitespace() {
-                    let wlen = word.chars().count();
-                    if cur == 0 {
-                        cur = wlen;
-                    } else if cur + 1 + wlen <= max_chars_per_line {
-                        cur += 1 + wlen;
-                    } else {
-                        lines += 1;
-                        longest_line_px = longest_line_px.max((cur as f32 * char_w).ceil() as i32);
-                        cur = wlen;
-                    }
-                }
-                lines += 1;
-                longest_line_px = longest_line_px.max((cur as f32 * char_w).ceil() as i32);
-            }
-            (longest_line_px + 4, lines as i32 * line_h)
-        };
+        let (body_w, body_h) = self.measure_body_inner(text, font_size, inner_w, plat);
 
         let (title_w, title_h) = if title.is_empty() {
             (0, 0)
@@ -426,20 +539,21 @@ impl OverlayState {
             if let Some((tw, th)) =
                 plat.measure_text(&self.cfg.font_family, t_sz, true, &up, inner_w as f32)
             {
-                (tw.ceil() as i32 + 4, (th.ceil() as i32).max(base_th) + 8)
+                ((tw.ceil() as i32 + 4).min(inner_w), (th.ceil() as i32).max(base_th) + 8)
             } else {
                 let tw = (up.chars().count() as f32 * (t_sz * 0.60 + 0.6)).ceil() as i32;
-                (tw + 4, base_th + 8)
+                ((tw + 4).min(inner_w), base_th + 8)
             }
         };
 
-        let min_w = (font_size * 9.0).round().clamp(180.0, 380.0) as i32;
         let w = fixed_width
-            .map(|fw| fw.clamp(220, screen_cap_w))
+            .map(|fw| fw.clamp(min_w.min(64), screen_cap_w))
             .unwrap_or_else(|| (body_w.max(title_w) + pad * 2).clamp(min_w, base_max_w));
         let min_h = pad * 2 + (font_size * 1.30).ceil() as i32;
-        let h = (title_h + body_h + pad * 2).max(min_h);
-        (w, h)
+        let max_h = (work_area.h - 40).max(min_h);
+        let h = (title_h + body_h + pad * 2).clamp(min_h, max_h);
+        let centered = Self::should_center_bubble(kind, title, text, body_w, body_h, font_size);
+        (w, h, centered)
     }
 
     /// Adapt font size & card dimensions so a card or bubble stack fits cleanly inside the
@@ -503,23 +617,29 @@ impl OverlayState {
             .collect();
         let is_new_thread = existing_in_thread.is_empty();
 
-        // Match width across every bubble in the thread for a sleek, bold uniform stack
+        // Size bubble thread snugly to its rendered content (uniform width across multi-bubble stacks,
+        // compact for ultra-short single answers like "4.", capped cleanly at max_card_width).
         let vs = plat.virtual_screen_rect();
         let wa = plat.monitor_work_area(vs);
         let eff_sz = self.screen_adapted_font(wa);
-        let screen_cap_w = ((wa.w as f32 * 0.62) as i32).clamp(280, 1400);
+        let screen_cap_w = Self::screen_cap_width(wa);
         let title_first = req.title.unwrap_or_default();
+        let max_bubble_w = (self.cfg.max_card_width + 40).min(screen_cap_w);
         let stack_width = if let Some(w) = req.width {
-            w.clamp(220, screen_cap_w)
+            w.clamp(64, screen_cap_w)
         } else if let Some(anchor) = self.threads.get(&thread) {
-            anchor.width.min(screen_cap_w)
+            let mut max_w = anchor.width.min(max_bubble_w);
+            for m in &msgs {
+                max_w = max_w.max(self.measure_card_at("", m, "bubble", None, eff_sz, wa, plat).0);
+            }
+            max_w.clamp(Self::compact_min_width("bubble", "", eff_sz), max_bubble_w)
         } else {
-            let mut max_w = (self.cfg.max_card_width.min(screen_cap_w) as f32 * 0.85) as i32;
+            let mut max_w = Self::compact_min_width("bubble", &title_first, eff_sz);
             for (i, m) in msgs.iter().enumerate() {
                 let t = if i == 0 { title_first.as_str() } else { "" };
                 max_w = max_w.max(self.measure_card_at(t, m, "bubble", None, eff_sz, wa, plat).0);
             }
-            max_w.clamp(280, (self.cfg.max_card_width + 40).min(screen_cap_w))
+            max_w.clamp(Self::compact_min_width("bubble", &title_first, eff_sz), max_bubble_w)
         };
 
         // Pick & lock quiet screen zone on brand-new thread
@@ -1010,24 +1130,30 @@ impl OverlayState {
                     explicit_width: None,
                     position: "auto".into(),
                 });
-                let screen_cap_w = ((wa_default.w as f32 * 0.62) as i32).clamp(260, 1400);
+                let screen_cap_w = Self::screen_cap_width(wa_default);
+                let max_bubble_w = (self.cfg.max_card_width + 40).min(screen_cap_w);
                 let max_stack_h = ((wa_default.h as f32) * 0.78) as i32;
 
-                // Adapt font size & live width so the ENTIRE stack responds immediately to settings
-                // and fits comfortably without obstructing or colliding!
+                // Adapt font size & live content-fitted width so the stack responds immediately to
+                // settings, stays compact for short replies ("4."), and fits cleanly within display bounds.
                 let mut eff_sz = self.screen_adapted_font(wa_default);
-                let mut width = anchor.explicit_width.unwrap_or(anchor.width).clamp(240, screen_cap_w);
+                let mut width = anchor.explicit_width.unwrap_or(anchor.width).clamp(64, screen_cap_w);
                 let mut total_h = 0i32;
                 for _ in 0..8 {
                     if anchor.explicit_width.is_none() {
-                        let mut dyn_w = (self.cfg.max_card_width.min(screen_cap_w) as f32 * 0.85) as i32;
+                        let mut dyn_w = 0i32;
                         for &ai in &idxs {
                             let a = &self.annotations[ai];
                             dyn_w = dyn_w.max(
                                 self.measure_card_at(&a.title, &a.text, "bubble", None, eff_sz, wa_default, plat).0,
                             );
                         }
-                        width = dyn_w.clamp(280, (self.cfg.max_card_width + 40).min(screen_cap_w));
+                        let floor_w = Self::compact_min_width(
+                            "bubble",
+                            idxs.first().map(|&i| self.annotations[i].title.as_str()).unwrap_or(""),
+                            eff_sz,
+                        );
+                        width = dyn_w.clamp(floor_w.min(max_bubble_w), max_bubble_w);
                     }
                     total_h = 0;
                     for (k, &ai) in idxs.iter().enumerate() {
@@ -1079,7 +1205,7 @@ impl OverlayState {
                     .get(&th_key)
                     .cloned()
                     .unwrap_or((wa_default.right() - 28 - self.cfg.max_card_width, wa_default.y + 60, self.cfg.max_card_width, self.screen_adapted_font(wa_default), "auto".into()));
-                let (_, bh) = self.measure_card_at(
+                let (_, bh, centered) = self.measure_card_detail(
                     &self.annotations[idx].title,
                     &self.annotations[idx].text,
                     "bubble",
@@ -1126,6 +1252,7 @@ impl OverlayState {
                     minimized: false,
                     revealed_chars: rev,
                     effective_font_size: eff_sz,
+                    centered,
                 });
                 continue;
             }
@@ -1255,6 +1382,7 @@ impl OverlayState {
                     minimized: false,
                     revealed_chars: rev,
                     effective_font_size: eff_sz,
+                    centered: false,
                 });
                 continue;
             }
@@ -1301,6 +1429,7 @@ impl OverlayState {
                     minimized: winfo.minimized,
                     revealed_chars: rev,
                     effective_font_size: eff_sz,
+                    centered: false,
                 });
                 continue;
             }
@@ -1332,6 +1461,7 @@ impl OverlayState {
                     minimized: false,
                     revealed_chars: rev,
                     effective_font_size: eff_sz,
+                    centered: false,
                 });
                 continue;
             }
@@ -1425,6 +1555,7 @@ impl OverlayState {
                 minimized: false,
                 revealed_chars: rev,
                 effective_font_size: eff_sz,
+                centered: false,
             });
         }
 
@@ -1508,6 +1639,7 @@ impl OverlayState {
                 text: s.text.clone(),
                 revealed_chars: s.revealed_chars,
                 effective_font_size: s.effective_font_size,
+                centered: s.centered,
                 style: s.style.clone(),
                 retention: s.retention,
                 expires_in_ms: s
@@ -2151,5 +2283,117 @@ mod tests {
         assert_eq!(ack["dismissed"], 1);
         assert_eq!(ack["remaining"], 0);
         assert!(st.threads.is_empty());
+    }
+
+    #[test]
+    fn reply_bubble_sizing_compact_short_prose_unbroken_unicode_and_streaming() {
+        let plat = MockPlatform::new(Rect::new(0, 0, 1920, 1040));
+        let mut st = fresh_state();
+
+        // 1. Ultra-short answer "4." -> compact pill, centered!
+        let r_short = st
+            .say(
+                SayRequest {
+                    thread: Some("b-short".into()),
+                    text: Some("4.".into()),
+                    stream_cps: Some(0.0),
+                    position: Some("top-left".into()),
+                    ..Default::default()
+                },
+                &plat,
+            )
+            .unwrap();
+        let short_id = r_short["ids"][0].as_str().unwrap().to_string();
+
+        // 2. Short sentence -> snug content width (wider than "4.", narrower than max), left-aligned!
+        st.say(
+            SayRequest {
+                thread: Some("b-sent".into()),
+                text: Some("Port 8081 is healthy and ready.".into()),
+                stream_cps: Some(0.0),
+                position: Some("mid-left".into()),
+                ..Default::default()
+            },
+            &plat,
+        )
+        .unwrap();
+
+        // 3. Long multiline prose + unbroken URL -> wraps readably inside max width, left-aligned!
+        st.say(
+            SayRequest {
+                thread: Some("b-long".into()),
+                text: Some(
+                    "First line of a longer explanation that wraps across multiple lines.\n\nSecond paragraph with an unbroken URL: https://example.com/very/long/unbroken/path/segment/alpha/beta/gamma/1234567890abcdef"
+                        .into(),
+                ),
+                stream_cps: Some(0.0),
+                position: Some("bottom-right".into()),
+                ..Default::default()
+            },
+            &plat,
+        )
+        .unwrap();
+
+        // 4. Unicode (Arabic + Emoji + CJK) -> stays bounded inside display without overflow
+        st.say(
+            SayRequest {
+                thread: Some("b-uni".into()),
+                text: Some("مرحباً! 👋 テスト文字列 — Unicode wraps cleanly.".into()),
+                stream_cps: Some(0.0),
+                position: Some("top-right".into()),
+                ..Default::default()
+            },
+            &plat,
+        )
+        .unwrap();
+
+        let sc = st.debug_scene(&plat);
+        let by_th: HashMap<&str, &Value> = sc["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| (it["thread"].as_str().unwrap(), it))
+            .collect();
+
+        let cr_short = by_th["b-short"]["card_rect"].as_array().unwrap();
+        let w_short = cr_short[2].as_i64().unwrap();
+        let h_short = cr_short[3].as_i64().unwrap();
+        assert!(w_short <= 110 && h_short <= 96, "expected compact box for '4.', got {w_short}x{h_short}");
+        assert_eq!(by_th["b-short"]["centered"], true);
+
+        let cr_sent = by_th["b-sent"]["card_rect"].as_array().unwrap();
+        let w_sent = cr_sent[2].as_i64().unwrap();
+        assert!(w_sent > w_short && w_sent < 520, "expected snug width for short sentence, got {w_sent}");
+        assert_eq!(by_th["b-sent"]["centered"], false);
+
+        let cr_long = by_th["b-long"]["card_rect"].as_array().unwrap();
+        let w_long = cr_long[2].as_i64().unwrap();
+        let h_long = cr_long[3].as_i64().unwrap();
+        assert!(w_long <= 560 && h_long > h_short * 2, "expected wrapped multiline box, got {w_long}x{h_long}");
+        assert_eq!(by_th["b-long"]["centered"], false);
+
+        let cr_uni = by_th["b-uni"]["card_rect"].as_array().unwrap();
+        assert!(cr_uni[2].as_i64().unwrap() <= 560 && cr_uni[0].as_i64().unwrap() >= 0);
+        assert_eq!(by_th["b-uni"]["centered"], false);
+
+        // 5. Streaming append grows compact "4." cleanly into left-aligned prose without escaping bounds
+        st.patch(
+            &short_id,
+            PatchRequest {
+                append: Some(" Because 2 + 2 equals 4 in standard arithmetic.".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let sc2 = st.debug_scene(&plat);
+        let grew = sc2["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|it| it["id"] == short_id)
+            .unwrap();
+        let cr_grew = grew["card_rect"].as_array().unwrap();
+        assert!(cr_grew[2].as_i64().unwrap() > w_short && cr_grew[2].as_i64().unwrap() <= 560);
+        assert_eq!(grew["centered"], false);
     }
 }
