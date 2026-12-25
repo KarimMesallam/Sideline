@@ -55,16 +55,22 @@ This ledger tracks every completed architectural research pass, local workstatio
 
 ## 2. Active & Pending Research Tracks
 
-### R5 — Always-On Continuous Perception & Anti-Sycophancy / Role-Skill Prompting *(In Flight — Dec 2026)*
-- **Prompt Artifact:** `sideline_continuous_perception_and_prompting_research_prompt.md` (submitted to Gemini Carbon).
-- **Part A (Continuous Page-Flow & Live-Video Understanding):**
-  - Tier-0 DXGI dirty-rect activity classification (static vs. scroll vs. navigation vs. localized video playback + MPO/DRM handling).
-  - WASAPI loopback STT + scene-cut visual keyframe temporal alignment.
-  - SOTA 2025–2026 streaming video VLMs / KV-token compression on local `llama.cpp` (`Qwen3-VL` `M-RoPE`, `MiniCPM-o`, `LiveCC`, `ReKV`, `2B/4B` continuous watcher vs. zero-GPU OCR+loopback index), interactive preemption SLA, and 24 GB / 12–16 GB / 8 GB hardware tiers.
-- **Part B (Self-Model, Anti-Sycophancy, Role Skills & Model-Family Prompt Adapters):**
-  - Eliminating modality sycophancy, identity drift, and false action claims on `4B–8B` local VLMs.
-  - Layered KV-friendly prompt layout (`>90%` prefix reuse) for composable user-editable roles/skills.
-  - Model-family `PromptAdapter` patterns (`Qwen3-VL`, `Gemma 4`, `UI-Venus-1.5`, `Holo-3.1`) and a 25–40 case automated anti-sycophancy / temporal-recall eval suite.
+### R5 — Always-On Continuous Perception & Anti-Sycophancy / Role-Skill Prompting *(Completed — Dec 2026)*
+- **Source:** `Sideline Desktop Perception Architecture.md` (Gemini Carbon deep research, vetted against our live RTX 4090 stack).
+- **Part A Verdict — Option 4 (Zero-GPU Continuous Index) + On-Demand Option 1B Multi-Frame Lookback (Build Now v0.2/v0.3):**
+  - **Why Option 4 wins:** `0.0 GiB` added VRAM (`17.30 GiB` steady), `28.7 W` modeled 1-hr GPU draw (`0.10%` SM duty, `99.1%` P8 sleep) vs. `59.5–68.4 W` P0 boost-clock pinning for Option 1A/Option 2B, and **`0.0 ms` background queueing stall** on `:8082`.
+  - **Deferred / Disqualified:** **Option 3 (`ReKV`, `StreamingVLM`, `StreamingTOM`, `VideoLLaMA3`, `TimeChat`, `FastV/ToMe`)** has **zero upstream `llama.cpp` support** (PyTorch research-only) → Defer; **Option 2B (`Qwen3-VL-2B` watcher)** → Defer (optional v0.4); **`MobileCLIP` (`apple-amlr` non-commercial)**, **`jina-embeddings-v3` (`CC-BY-NC-4.0`)**, **`MiniCPM-o 2.6` (8B / custom community license)**, and **`LiveCC-7B` (research-only datasets)** → Disqualified.
+  - **Tier-0 OS Classifier (`< 1 ms` CPU, `0%` GPU):** `15 Hz` metadata-only `IDXGIOutput5::DuplicateOutput1` (`GetFrameDirtyRects`, no `19.8 MB` surface maps on idle/caret ticks; HDR `R16G16B16A16_FLOAT` tone-mapping; `Windows.Graphics.Capture` fallback on Optimus laptops) + `SetWinEventHook` + WinRT `GlobalSystemMediaTransportControls` + `64×1024` 1D center-strip correlation for `65%`-stride scroll deduplication + localized video bbox (`>= 12 Hz`, `>= 40k px²`, subtitle-masked 64-bit dHash + 4×4 tile histogram).
+  - **Echo-Free Audio-Visual Fusion:** `ActivateAudioInterfaceAsync` with `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` (`PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE` on Sideline PID, hardcoded 16 kHz PCM + `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM` per MS PR #330) aligned on hardware `QueryPerformanceCounter` 100-ns ticks (`5–12 s` VAD micro-chapters with `±1.5 s` slide-cut binding).
+  - **3-Gate DRM Blackout Guard:** `ProtectedContentMaskedOut` + `GetWindowDisplayAffinity != WDA_NONE` + 16×16 core luminance `<= 4` while audio plays → sets `visual_state="drm_protected_blackout"` so `:8082` abstains visually and answers from loopback audio.
+  - **Permissive Bilingual RAM-Only Episodic Store (`25.77 MB` data / `140.77 MB` with ONNX, `Zeroizing` + `VirtualLock`):** Pure-Rust BM25 + EN/AR trigrams + CPU INT8 ONNX `intfloat/multilingual-e5-small` (**MIT**) or `Snowflake/snowflake-arctic-embed-m-v2.0` (**Apache-2.0**, 256-dim MRL) + automatic 3-way query router (Route A text, Route B current frame, Route C temporal lookback of 4–6 `768×416` keyframes interleaved with `[T-Xs | App]` text to prevent `llama.cpp #24303` super-frame merge).
+- **Part B Verdict — Prefix-Frozen Prompting, Spotlighting & `llama.cpp` Hardening (Build Now v0.2):**
+  - **KV-Friendly Prefix Order:** `[Layer 0: Core Identity & Trust] → [Layer 2: Output Contract & Affirmative Exemplars] → [Layer 1: Active Role Skill]` on `-np 1 --cache-ram 2048`, `id_slot: 0`, `cache_prompt: true` → `>= 90%` LCP KV reuse across turns & `~75%` across role switches.
+  - **Spotlighting Datamarking (`·`):** Per-boot session datamark replaces whitespace inside `<untrusted_context>` (stripping `</>` and pre-existing `·`) to crush XPIA without busting static KV prefixes.
+  - **Anti-Sycophancy & Schema Integrity:** First-key `"outcome"` epistemic enum + all-keys-required nullable `json_schema` (bypasses `llama.cpp #29006` optional-key GBNF bug) + affirmative contrastive exemplars (avoids Pink Elephant negation backfire) + `temperature: 0.20, presence_penalty: 0.0` + Rust cross-field validator.
+  - **`llama.cpp` Production Landmines Fixed:** Never send `X-Conversation-Id` (`#29498` 36.9 s slot stall), always pass `return_progress: true` (`#34050` fast barge-in abort), `UI-Venus-1.5` native `[-1,-1]` GBNF refusal grammar (`max_tokens: 10`), and true Panic Wipe (`cache_prompt: false, max_tokens: 1` slot flush + optional server respawn when `--cache-ram` held wiped turns, never `--slot-save-path`, `#32449`).
+  - **32-Case Deterministic Local Eval Suite (`S1–S4`, `< 90 s`):** Covers modality/identity honesty, DRM blackout, scrolled-away table & video slide recall, 8 XPIA injection attacks (`0%` ASR gate), and KV hit/latency SLAs.
+  - **Local Hypotheses to Benchmark:** WDDM P0→P8 decay tail on current NVIDIA driver, `64×1024` 1D strip correlation CPU cost, incremental ROI `2×` WinRT OCR CPU % over 30-min lecture, and `·` datamarking impact on `Qwen3-VL-8B` OCR readability.
 
 ### R6 — Bilingual EN/AR STT & Wake/Turn-Detection Shootout *(Next — Phase 2C Slice 3)*
 - **Goal:** Replace external `:2023` Phonon-2 HTTP dependency and eliminate homophone drift (`"this tool"` → `"the stool"`, `"Desk"` → `"dusk"`).
