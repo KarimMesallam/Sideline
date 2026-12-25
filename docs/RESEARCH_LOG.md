@@ -72,10 +72,20 @@ This ledger tracks every completed architectural research pass, local workstatio
   - **32-Case Deterministic Local Eval Suite (`S1–S4`, `< 90 s`):** Covers modality/identity honesty, DRM blackout, scrolled-away table & video slide recall, 8 XPIA injection attacks (`0%` ASR gate), and KV hit/latency SLAs.
   - **Local Hypotheses to Benchmark:** WDDM P0→P8 decay tail on current NVIDIA driver, `64×1024` 1D strip correlation CPU cost, incremental ROI `2×` WinRT OCR CPU % over 30-min lecture, and `·` datamarking impact on `Qwen3-VL-8B` OCR readability.
 
-### R6 — Bilingual EN/AR STT & Wake/Turn-Detection Shootout *(Next — Phase 2C Slice 3)*
-- **Goal:** Replace external `:2023` Phonon-2 HTTP dependency and eliminate homophone drift (`"this tool"` → `"the stool"`, `"Desk"` → `"dusk"`).
-- **Candidates to Benchmark Locally:** `Qwen3-ASR` vs. `QwenCleo-ASR` (Egyptian Arabic + EN/AR code-switching) vs. `Whisper` / `Zipformer` (`sherpa-onnx` v2.x) + screen-vocabulary biasing, paired with `Silero VAD v6.3` + `Pipecat Smart Turn v3.2` + `sonora-aec3`.
-- **Metrics:** EN WER, AR/Egyptian CS WER, homophone rate on UI/dev vocabulary, endpoint-to-transcript p50/p95 latency, RAM/VRAM delta, and open-speaker barge-in reliability.
+### R6 — Bilingual EN/AR STT & Embedded Audio/Turn-Detection Shootout *(Phase 2C Slice 3 — COMPLETED 2026-12-25)*
+- **Benchmark Harness:** [scripts/bench_audio_2c3.py](file:///home/karim/sideline/scripts/bench_audio_2c3.py) across 11 16 kHz mono WAV fixtures (`en_01..en_05`, `ar_01..ar_04` via native WinRT `Microsoft David` + `Microsoft Hoda ar-EG`, plus real human `human_ar1.wav` & `human_codeswitch.wav`), stored on `E:\Models\sideline-eval\audio\`.
+- **Measured Bilingual STT Results (Ryzen 9 7950X3D, `0.0 GiB` VRAM for candidates):**
+  | Engine (License) | VRAM | EN WER | Arabic (MSA+EG) WER | p50 | p95 | Notes |
+  |---|---|---|---|---|---|---|
+  | Host `:2023` (`Phonon-2` + `Qwen3.5-2B`) | `~1.4 GiB` polish | `9.2%` *(0% semantic; spelled-out `18901`)* | **`132.2%` (0% Arabic)** | **`116 ms`** | **`155 ms`** | Fastest English-only comparator; completely garbles Arabic into phonetic Latin. |
+  | **`Qwen3-ASR-0.6B` INT8** (`sherpa-onnx 2.0.4`, **Apache-2.0**) | **`0.0 GiB`** | `12.6%` *(~3.4% semantic)* | **`29.4%`** (MSA `10%`, EG `12.5–28.6%`) | **`810 ms`** | **`1,059 ms`** | **Winner for bilingual EN/AR + code-switching at 0 VRAM** (~4× faster than Whisper Turbo CPU, zero repetition hallucination). |
+  | `Whisper large-v3-turbo-q5_0` (`whisper.cpp`, **MIT**) | **`0.0 GiB`** | **`3.6%`** | **`20.2%`** | `3,143 ms` | `3,573 ms` | Lowest WER on pure single-language clips, but `3.1 s` on CPU and looped `"I'm all alone" ×3` on `human_codeswitch.wav`. |
+- **Embedded Native Audio Pipeline Verified Live on Windows (`sideline.exe` = `3.6 MB`, `223/223` permissive SPDX packages):**
+  - **`sonora-aec3 v0.3.0`** (pure Rust WebRTC AEC3, BSD-3-Clause): verified `>= 75%` synthetic delayed speaker echo attenuation in unit test + live `aec3_active: true`.
+  - **`ort v2.0.0-rc.15` (`load-dynamic`) + shared `onnxruntime.dll`** (MIT): `0 MB` added to `sideline.exe`; loads **`silero_vad.onnx`** (`2.2 MB`, MIT) and **`smart-turn-v3.2-cpu.onnx`** (`8.3 MB`, BSD-2-Clause) cleanly (`silero_vad_active: true`, `smart_turn_active: true`).
+  - **Smart Turn v3.2 Empirical Prosody Sweep (EN + MSA Arabic + Real Human Arabic):** Mid-sentence cuts scored `p_complete = 0.0120–0.6436`; terminal turns scored `0.9420–0.9893`. Calibrated `DEFAULT_SMART_TURN_THRESHOLD = 0.70` (commits complete turns at `~440 ms` pause; holds mid-thought hesitations open up to `2400 ms`).
+  - **0-MB Native WinRT `SpeechSynthesizer` (`Media_SpeechSynthesis`):** Replaced PowerShell SAPI spawn with in-process WinRT synthesis auto-selecting `Microsoft Hoda (ar-EG)` for Arabic and `en-US` for English, `10 ms` barge-in polling flush, and direct AEC3 render-reference feeding.
+- **Follow-up Track (`R6b`):** Benchmark `QwenCleo-ASR-1.7B` ONNX export (Egyptian+CS specialized pack) and `sherpa-onnx` open-vocab Zipformer KWS when ready to retire `:2023` entirely for bilingual users.
 
 ### R7 — Phase 3 Computer-Use Action Planner & Verification Models *(Pre-v0.3)*
 - **Goal:** Before enabling autonomous clicking/typing/scrolling, evaluate whether `Qwen3-VL-8B` + `UI-Venus-1.5-8B` suffices for multi-step desktop planning/verification or whether a newer permissive agentic VLM (e.g., `Holo-3.1`, `UI-TARS` permissive successor, or `Qwen3.5/4-VL`) reduces wrong-action rate below the Clopper-Pearson `< 1%` reversible / `0%` irreversible gate.
