@@ -9,7 +9,7 @@ Sideline (`v0.2.0-beta.1`) renders click-through, GPU-accelerated spatial overla
 
 ## Highlights (v0.2 Windows Beta)
 
-- **~3.7 MB Native Rust Single Binary (`sideline.exe`):** Zero Python, zero Electron, dynamic UCRT linking, `223/223` permissive SPDX packages audited in CI.
+- **~4.0 MB Native Rust Single Binary (`sideline.exe`):** Zero Python, zero Electron, dynamic UCRT linking, `223/223` permissive SPDX packages audited in CI (`~17.4 MB` compressed Tier-1 portable ZIP including ONNX Runtime + Silero VAD + Smart Turn v3.2).
 - **Zero-Jitter DirectComposition Spatial Overlay (`125 Hz`, `0` Idle CPU):**
   - Exact DirectWrite text measurement across **every installed system font** (`GET /fonts`), 4 themes (`Obsidian`, `Frost`, `Minimal`, `High-Contrast`), title-less compact bubbles, smooth 125 Hz scroll-gliding callouts, hover-reveal dismiss-all (`×`), and 4-way scrollport edge pinning (`↑/↓/←/→ Scrolled out of view`).
   - Hybrid 3-tier grounding: Tier-1 lazy MTA UIA center-snap (`AutoDisableAccessibility` safe), Tier-2 2× bilingual WinRT OCR, and optional dedicated GUI grounder (`UI-Venus-1.5-8B`).

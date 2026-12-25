@@ -147,7 +147,7 @@ pub struct ChatTurn {
 /// `on_live_pointer(index, ptr)` as soon as each pointer object `{...}` finishes streaming!
 /// Automatically falls back to non-streaming JSON if the server returns `application/json`.
 ///
-/// `images` carries `(label, jpeg_base64)` pairs; when a label is non-empty (e.g. multi-frame
+/// `images` carries `(label, mime, base64)` tuples; when a label is non-empty (e.g. multi-frame
 /// temporal lookback `"[Historical frame T-42s | YouTube]"`), it is interleaved as a text block
 /// immediately before its `image_url` so `llama.cpp` never merges adjacent frames.
 #[allow(clippy::too_many_arguments)]
@@ -156,7 +156,7 @@ pub fn query_brain_streaming<F, P>(
     system_prompt: &str,
     history: &[ChatTurn],
     user_text: &str,
-    images: &[(&str, &str)],
+    images: &[(&str, &str, &str)],
     mut on_live_bubble: F,
     mut on_live_pointer: P,
 ) -> Result<(SpatialReply, String, bool, bool), String>
@@ -172,13 +172,13 @@ where
 
     let user_msg = if cfg.include_screen_image && !images.is_empty() {
         let mut content = vec![json!({ "type": "text", "text": user_text })];
-        for (label, b64) in images {
+        for (label, mime, b64) in images {
             if !label.is_empty() {
                 content.push(json!({ "type": "text", "text": label }));
             }
             content.push(json!({
                 "type": "image_url",
-                "image_url": { "url": format!("data:image/jpeg;base64,{b64}") }
+                "image_url": { "url": format!("data:{mime};base64,{b64}") }
             }));
         }
         json!({ "role": "user", "content": content })

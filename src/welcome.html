@@ -143,6 +143,9 @@
 <script>
 const TOKEN = "__SIDELINE_SESSION_TOKEN__";
 const $ = id => document.getElementById(id);
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
 
 async function api(method, path, body) {
   const r = await fetch(path, {
@@ -178,7 +181,7 @@ async function scanProviders() {
     $('prov_list').innerHTML = provs.map((p, idx) => {
       const m = (p.models && p.models[0]) || '';
       return `<div class="prov">
-        <div><strong>${p.name}</strong><div style="font-size:12.5px;color:var(--muted)">${p.base_url} · <code>${m}</code></div></div>
+        <div><strong>${esc(p.name)}</strong><div style="font-size:12.5px;color:var(--muted)">${esc(p.base_url)} · <code>${esc(m)}</code></div></div>
         <button type="button" class="btn" onclick="pickProvider(${idx})">Use This</button>
       </div>`;
     }).join('');
@@ -255,11 +258,11 @@ async function loadSummary() {
     const au = a.audio || {};
     const sn = h.sense || {};
     $('ready_summary').innerHTML = `
-      <div><strong>Version:</strong> ${h.version} · <strong>Schema:</strong> v${h.config?.schema_version || 2}</div>
-      <div><strong>Brain:</strong> <code>${b.config?.model || '—'}</code> (${b.endpoint_class})</div>
-      <div><strong>Screen Memory:</strong> ${sn.mode} (${sn.paused ? 'paused' : 'active'}, RAM-only)</div>
+      <div><strong>Version:</strong> ${esc(h.version)} · <strong>Schema:</strong> v${esc(h.config?.schema_version || 2)}</div>
+      <div><strong>Brain:</strong> <code>${esc(b.config?.model || '—')}</code> (${esc(b.endpoint_class)})</div>
+      <div><strong>Screen Memory:</strong> ${esc(sn.mode)} (${sn.paused ? 'paused' : 'active'}, RAM-only)</div>
       <div><strong>Voice DSP:</strong> Mic ${au.enabled ? 'ON' : 'OFF'} · AEC3 ${au.aec3_active ? 'OK' : 'off'} · Silero VAD ${au.silero_vad_active ? 'OK' : 'off'} · Smart Turn ${au.smart_turn_active ? 'OK' : 'off'}</div>
-      <div><strong>Quick Ask Shortcut:</strong> <kbd>${h.config?.quick_ask_hotkey || 'Ctrl+Shift+Space'}</kbd></div>
+      <div><strong>Quick Ask Shortcut:</strong> <kbd>${esc(h.config?.quick_ask_hotkey || 'Ctrl+Shift+Space')}</kbd></div>
     `;
   } catch (e) {
     $('ready_summary').textContent = 'Status check failed: ' + e.message;

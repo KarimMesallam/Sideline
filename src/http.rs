@@ -317,7 +317,17 @@ fn handle_conn(
         }
     }
 
-    let mut body = vec![0u8; content_len.min(1024 * 1024)];
+    let max_body = if method == "POST" && path == "/context/attachments" {
+        44 * 1024 * 1024 // allows full 32 MB binary attachment base64-encoded (~43 MB JSON)
+    } else {
+        1024 * 1024
+    };
+    if content_len > max_body {
+        let out = serde_json::to_vec(&json!({ "error": "request body exceeds limit" }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+        return write_resp(&mut stream, 413, "application/json", &out);
+    }
+    let mut body = vec![0u8; content_len];
     if !body.is_empty() {
         reader.read_exact(&mut body)?;
     }
@@ -360,7 +370,7 @@ fn handle_conn(
             }
         }
         return match deps.brain.debug_turn_image(turn_id, idx) {
-            Some(bytes) => write_resp(&mut stream, 200, "image/jpeg", &bytes),
+            Some((bytes, mime)) => write_resp(&mut stream, 200, &mime, &bytes),
             None => write_resp(&mut stream, 404, "application/json", br#"{"error":"image not found"}"#),
         };
     }
@@ -813,6 +823,7 @@ fn write_resp(stream: &mut TcpStream, code: u16, content_type: &str, body: &[u8]
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        413 => "Payload Too Large",
         _ => "Error",
     };
     let head = format!(

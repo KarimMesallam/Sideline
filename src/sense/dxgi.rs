@@ -292,6 +292,9 @@ impl DxgiSensor {
 
     /// Waits up to `timeout_ms` for a DWM compositor frame update (0% CPU/GPU when idle!).
     /// Returns `Ok(None)` on timeout or negligible change (`dirty_area_pct < min_dirty_pct` unless `force`).
+    /// When `skip_pixels` is true (or `fg_affinity_protected` without `force`), returns metadata-only
+    /// with ZERO GPU->CPU staging copy, ZERO JPEG encode, and ZERO OCR!
+    #[allow(clippy::too_many_arguments)]
     pub fn poll_frame(
         &mut self,
         timeout_ms: u32,
@@ -299,6 +302,7 @@ impl DxgiSensor {
         run_ocr: bool,
         force: bool,
         fg_hwnd: i64,
+        skip_pixels: bool,
     ) -> Result<Option<CapturedFrame>, String> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut res = None;
@@ -340,6 +344,7 @@ impl DxgiSensor {
             force,
             info.ProtectedContentMaskedOut.as_bool(),
             fg_affinity_protected,
+            skip_pixels,
         );
         unsafe {
             let _ = self.dupl.ReleaseFrame();
@@ -453,6 +458,7 @@ impl DxgiSensor {
         force: bool,
         dxgi_protected_masked: bool,
         fg_affinity_protected: bool,
+        skip_pixels: bool,
     ) -> Result<Option<CapturedFrame>, String> {
         let res = res.ok_or_else(|| "missing DXGI resource".to_string())?;
         let tex: ID3D11Texture2D = res.cast().map_err(|e| format!("cast tex: {e}"))?;
@@ -473,6 +479,23 @@ impl DxgiSensor {
         };
         if !force && !fg_affinity_protected && dirty_pct < min_dirty_pct {
             return Ok(None);
+        }
+
+        // Zero-GPU metadata-only fast path: skip CopyResource/Map/JPEG/OCR completely during
+        // Gate 2 protected windows or VideoPlayback 5s pacing throttle!
+        if !force && (fg_affinity_protected || skip_pixels) {
+            return Ok(Some(CapturedFrame {
+                width: w,
+                height: h,
+                dhash: 0,
+                jpeg_bytes: Vec::new(),
+                dirty_area_pct: dirty_pct,
+                dirty_bbox_area_px,
+                dirty_bbox,
+                fg_affinity_protected,
+                protected_region_black: false,
+                ocr_text: None,
+            }));
         }
 
         // Reuse one persistent staging texture (zero per-frame GPU allocation)
@@ -552,28 +575,49 @@ impl DxgiSensor {
             Vec::new()
         };
 
-        for y in 0..out_h as usize {
-            let sy = (y * h as usize) / out_h as usize;
-            let row_off = sy * pitch;
-            for x in 0..out_w as usize {
-                let sx = (x * w as usize) / out_w as usize;
-                let off = row_off + sx * 4;
-                rgb.push(bgra_slice[off + 2]);
-                rgb.push(bgra_slice[off + 1]);
-                rgb.push(bgra_slice[off]);
-            }
-        }
-        if collect_ocr {
-            for y in 0..ocr_h as usize {
-                let sy = (y * h as usize) / ocr_h as usize;
+        if collect_ocr && out_w == ocr_w && out_h == ocr_h {
+            for y in 0..out_h as usize {
+                let sy = (y * h as usize) / out_h as usize;
                 let row_off = sy * pitch;
-                for x in 0..ocr_w as usize {
-                    let sx = (x * w as usize) / ocr_w as usize;
+                for x in 0..out_w as usize {
+                    let sx = (x * w as usize) / out_w as usize;
                     let off = row_off + sx * 4;
-                    ocr_bgra.push(bgra_slice[off]);
-                    ocr_bgra.push(bgra_slice[off + 1]);
-                    ocr_bgra.push(bgra_slice[off + 2]);
+                    let b = bgra_slice[off];
+                    let g = bgra_slice[off + 1];
+                    let r = bgra_slice[off + 2];
+                    rgb.push(r);
+                    rgb.push(g);
+                    rgb.push(b);
+                    ocr_bgra.push(b);
+                    ocr_bgra.push(g);
+                    ocr_bgra.push(r);
                     ocr_bgra.push(255);
+                }
+            }
+        } else {
+            for y in 0..out_h as usize {
+                let sy = (y * h as usize) / out_h as usize;
+                let row_off = sy * pitch;
+                for x in 0..out_w as usize {
+                    let sx = (x * w as usize) / out_w as usize;
+                    let off = row_off + sx * 4;
+                    rgb.push(bgra_slice[off + 2]);
+                    rgb.push(bgra_slice[off + 1]);
+                    rgb.push(bgra_slice[off]);
+                }
+            }
+            if collect_ocr {
+                for y in 0..ocr_h as usize {
+                    let sy = (y * h as usize) / ocr_h as usize;
+                    let row_off = sy * pitch;
+                    for x in 0..ocr_w as usize {
+                        let sx = (x * w as usize) / ocr_w as usize;
+                        let off = row_off + sx * 4;
+                        ocr_bgra.push(bgra_slice[off]);
+                        ocr_bgra.push(bgra_slice[off + 1]);
+                        ocr_bgra.push(bgra_slice[off + 2]);
+                        ocr_bgra.push(255);
+                    }
                 }
             }
         }

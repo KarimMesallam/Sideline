@@ -78,30 +78,56 @@ impl CheckpointStore {
         Self { dir }
     }
 
-    fn path_for(&self, run_id: &str) -> PathBuf {
-        let clean: String = run_id
+    fn sanitize_run_id(raw: &str) -> Result<String, String> {
+        let clean: String = raw
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
             .take(40)
             .collect();
-        self.dir.join(format!("{clean}.dpapi"))
+        if clean.is_empty() {
+            return Err("invalid run_id: must contain at least one alphanumeric character".into());
+        }
+        Ok(clean)
     }
 
-    pub fn save(&self, cp: &RunCheckpoint) -> Result<(), String> {
-        if cp.is_expired(now_epoch_ms()) {
+    fn path_for(&self, clean_run_id: &str) -> PathBuf {
+        self.dir.join(format!("{clean_run_id}.dpapi"))
+    }
+
+    pub fn save(&self, cp: &RunCheckpoint) -> Result<RunCheckpoint, String> {
+        let now = now_epoch_ms();
+        let clean_id = Self::sanitize_run_id(&cp.run_id)?;
+        if cp.is_expired(now) {
             return Err("refusing to persist already-expired checkpoint".into());
         }
+        // Strictly clamp TTL to 15 minutes max & sanitize metadata fields server-side!
+        let max_exp = now.saturating_add(CHECKPOINT_TTL_MS);
+        let sanitized = RunCheckpoint {
+            run_id: clean_id.clone(),
+            goal_label: cp.goal_label.trim().chars().take(120).collect(),
+            step_index: cp.step_index.min(64),
+            total_steps: cp.total_steps.min(64),
+            step_kinds: cp
+                .step_kinds
+                .iter()
+                .take(32)
+                .map(|s| s.trim().chars().take(32).collect())
+                .collect(),
+            created_ts_ms: cp.created_ts_ms.min(now),
+            expires_ts_ms: cp.expires_ts_ms.min(max_exp),
+        };
         fs::create_dir_all(&self.dir).map_err(|e| format!("create runs dir: {e}"))?;
-        let plain = serde_json::to_vec(cp).map_err(|e| format!("serialize checkpoint: {e}"))?;
+        let plain = serde_json::to_vec(&sanitized).map_err(|e| format!("serialize checkpoint: {e}"))?;
         let protected = protect_bytes(&plain)?;
-        let path = self.path_for(&cp.run_id);
+        let path = self.path_for(&clean_id);
         write_owner_only(&path, &protected).map_err(|e| format!("write checkpoint: {e}"))?;
-        Ok(())
+        Ok(sanitized)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn load(&self, run_id: &str) -> Option<RunCheckpoint> {
-        let path = self.path_for(run_id);
+        let clean_id = Self::sanitize_run_id(run_id).ok()?;
+        let path = self.path_for(&clean_id);
         let raw = fs::read(&path).ok()?;
         let plain = unprotect_bytes(&raw).ok()?;
         let cp: RunCheckpoint = serde_json::from_slice(&plain).ok()?;
@@ -113,7 +139,9 @@ impl CheckpointStore {
     }
 
     pub fn delete(&self, run_id: &str) -> bool {
-        fs::remove_file(self.path_for(run_id)).is_ok()
+        Self::sanitize_run_id(run_id)
+            .ok()
+            .is_some_and(|clean| fs::remove_file(self.path_for(&clean)).is_ok())
     }
 
     /// Startup crash-sweep: deletes every expired or corrupt `.dpapi` file and returns count purged.
@@ -302,6 +330,17 @@ mod tests {
         let purged = store.sweep_expired();
         assert_eq!(purged, 1);
         assert_eq!(store.list_valid().len(), 1);
+
+        // Path-traversal / empty run_id must be rejected; excessive TTL must be clamped to 15 min!
+        let mut bad_id = RunCheckpoint::new("ok", "Goal", vec!["click".into()]);
+        bad_id.run_id = "../..".into();
+        assert!(store.save(&bad_id).is_err());
+
+        let mut long_ttl = RunCheckpoint::new("ttl-check", "Goal", vec!["click".into()]);
+        long_ttl.expires_ts_ms = u64::MAX;
+        let saved = store.save(&long_ttl).unwrap();
+        assert!(saved.expires_ts_ms <= now_epoch_ms() + CHECKPOINT_TTL_MS + 1000);
+        let _ = store.delete("ttl-check");
 
         // Panic wipe removes every remaining checkpoint
         let wiped = store.wipe_all();

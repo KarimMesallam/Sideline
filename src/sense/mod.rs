@@ -217,13 +217,14 @@ impl SenseService {
     }
 
     pub fn wipe(&self, req: SenseWipeRequest) -> Value {
+        let now = now_epoch_ms();
         let mut mem = self.mem.lock().unwrap_or_else(|e| e.into_inner());
-        let removed = mem.wipe(req.last_seconds, now_epoch_ms());
+        let removed = mem.wipe(req.last_seconds, now);
         let att_removed = self
             .attachments
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clear();
+            .wipe(req.last_seconds, now);
         json!({ "ok": true, "removed": removed, "attachments_removed": att_removed, "sense": mem.metrics() })
     }
 
@@ -259,7 +260,7 @@ impl SenseService {
             .format_text_prompt(max_chars)
     }
 
-    pub fn attachments_images(&self, max_images: usize) -> Vec<(String, String, Vec<u8>)> {
+    pub fn attachments_images(&self, max_images: usize) -> Vec<(String, String, String, Vec<u8>)> {
         self.attachments
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -339,10 +340,12 @@ impl SenseService {
                 // Event-driven DXGI wait (sleeps cleanly at 0% GPU/CPU when desktop is static)
                 let min_dirty = if focus_changed { 0.05 } else { 0.45 };
                 let min_interval_ok = last_capture.elapsed() >= Duration::from_millis(900);
-                let should_ocr = forced || last_ocr.elapsed() >= Duration::from_millis(2400);
+                let in_video_throttle =
+                    repeating_video_ticks >= 4 && !focus_changed && last_video_kf.elapsed() < Duration::from_secs(5);
+                let should_ocr = forced || (!in_video_throttle && last_ocr.elapsed() >= Duration::from_millis(2400));
 
                 if forced || focus_changed || min_interval_ok {
-                    match sensor.poll_frame(120, min_dirty, should_ocr, forced, fg_hwnd) {
+                    match sensor.poll_frame(120, min_dirty, should_ocr, forced, fg_hwnd, in_video_throttle) {
                         Ok(Some(frame)) => {
                             let same_video_box = match (last_dirty_bbox, frame.dirty_bbox) {
                                 (Some(a), Some(b)) if frame.dirty_bbox_area_px >= 40_000 => {
@@ -380,18 +383,11 @@ impl SenseService {
                             } else {
                                 fg_title.clone()
                             };
-                            let fid = if drm_blackout && !forced {
+                            if drm_blackout && !forced {
                                 mem.record_drm_blackout(fg_hwnd, &title, now_epoch_ms());
-                                None
-                            } else if activity == memory::ActivityKind::VideoPlayback
-                                && !forced
-                                && !focus_changed
-                                && last_video_kf.elapsed() < Duration::from_secs(5)
-                            {
-                                // Pace continuous video playback to ~1 keyframe / 5s (zero GPU cost,
-                                // crisp chronological milestones for on-demand multi-frame lookback!)
+                            } else if frame.jpeg_bytes.is_empty() && !forced {
+                                // Metadata-only VideoPlayback throttle tick (0 GPU readback, 0 OCR!)
                                 mem.drm_blackout = false;
-                                None
                             } else {
                                 mem.drm_blackout = drm_blackout;
                                 let id = mem.record_frame(
@@ -409,14 +405,12 @@ impl SenseService {
                                 if id.is_some() && activity == memory::ActivityKind::VideoPlayback {
                                     last_video_kf = Instant::now();
                                 }
-                                id
-                            };
+                            }
                             drop(mem);
-                            if fid.is_some() {
-                                last_capture = Instant::now();
-                                if should_ocr {
-                                    last_ocr = Instant::now();
-                                }
+                            // Always advance throttle clocks on handled ticks (prevents spin on DRM/video/dedupe!)
+                            last_capture = Instant::now();
+                            if should_ocr {
+                                last_ocr = Instant::now();
                             }
                             if forced {
                                 svc.capture_gen.fetch_add(1, Ordering::Release);

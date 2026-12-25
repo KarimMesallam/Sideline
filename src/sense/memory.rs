@@ -462,7 +462,13 @@ impl EpisodicMemory {
     pub fn record_drm_blackout(&mut self, hwnd: i64, app_title: &str, ts_ms: u64) {
         self.drm_blackout = true;
         self.activity = ActivityKind::DrmBlackout;
-        let _ = self.record_focus(hwnd, app_title, ts_ms);
+        if self.paused || self.is_title_private(app_title) {
+            self.privacy_blocked = self.is_title_private(app_title);
+            return;
+        }
+        if !self.record_focus(hwnd, app_title, ts_ms) {
+            return;
+        }
         if let Some(sess) = self.sessions.back_mut() {
             let already_marked = sess
                 .deltas
@@ -508,20 +514,26 @@ impl EpisodicMemory {
         }
         let n_docs = docs.len() as f32;
         let avg_dl = (docs.iter().map(|x| x.2.len()).sum::<usize>() as f32 / n_docs).max(1.0);
+        // Precompute document frequencies once per query term: O(Q * N * W) instead of O(N^2 * Q * W)
+        let q_dfs: Vec<f32> = q_words
+            .iter()
+            .map(|qw| {
+                docs.iter()
+                    .filter(|(_, _, ws, _)| ws.iter().any(|w| w == qw))
+                    .count() as f32
+            })
+            .collect();
 
         let mut scored: Vec<EpisodeHit> = Vec::new();
         for (sess, delta, d_words, d_tris) in &docs {
             let dl = d_words.len() as f32;
             let mut bm25 = 0.0f32;
-            for qw in &q_words {
+            for (qi, qw) in q_words.iter().enumerate() {
                 let tf = d_words.iter().filter(|w| *w == qw).count() as f32;
                 if tf <= 0.0 {
                     continue;
                 }
-                let df = docs
-                    .iter()
-                    .filter(|(_, _, ws, _)| ws.iter().any(|w| w == qw))
-                    .count() as f32;
+                let df = q_dfs[qi];
                 let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln();
                 let k1 = 1.2f32;
                 let b = 0.75f32;
@@ -586,9 +598,10 @@ impl EpisodicMemory {
                 chosen.push(kf.clone());
             }
         }
-        // 2. Backfill with recent visually distinct keyframes (excluding the very newest live duplicate)
+        // 2. Backfill with recent visually distinct keyframes (skipping newest live duplicate when > 1 frame exists)
         if chosen.len() < max_frames {
-            for kf in self.keyframes.iter().rev() {
+            let skip_n = usize::from(self.keyframes.len() > 1);
+            for kf in self.keyframes.iter().rev().skip(skip_n) {
                 if chosen.len() >= max_frames {
                     break;
                 }
@@ -671,10 +684,14 @@ pub fn compact_whitespace(raw: &str, max_chars: usize) -> String {
         out.trim().to_string()
 }
 
-/// Bilingual EN + Arabic tokenizer (normalizes Arabic Alef/Teh-Marbuta/Yaa & strips stop words).
+/// Bilingual EN + Arabic tokenizer (strips Arabic tashkeel/tatweel, normalizes Alef/Teh-Marbuta/Yaa & stop words).
 fn bilingual_tokens(text: &str) -> Vec<String> {
     let mut norm = String::with_capacity(text.len());
     for ch in text.chars() {
+        // Strip Arabic diacritics (tashkeel) and tatweel without splitting words!
+        if matches!(ch, '\u{064B}'..='\u{065F}' | '\u{0670}' | '\u{0640}') {
+            continue;
+        }
         let mapped = match ch {
             'أ' | 'إ' | 'آ' => 'ا',
             'ة' => 'ه',

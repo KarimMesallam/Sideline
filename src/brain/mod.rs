@@ -209,7 +209,7 @@ impl BrainService {
             .turn_details_json(limit)
     }
 
-    pub fn debug_turn_image(&self, turn_id: u64, img_idx: usize) -> Option<Vec<u8>> {
+    pub fn debug_turn_image(&self, turn_id: u64, img_idx: usize) -> Option<(Vec<u8>, String)> {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -934,15 +934,15 @@ impl BrainService {
         let mut last_live_push = Instant::now() - Duration::from_secs(1);
         let allow_live_ptr_stream = want_image && query_wants_spatial(&query);
 
-        // Build interleaved `(label, jpeg_base64)` slice for single-frame OR multi-frame lookback
+        // Build interleaved `(label, mime, base64)` slice for single-frame OR multi-frame lookback
         // plus any RAM-only user image attachments (interleaving text before each image prevents llama.cpp #24303 merge).
-        let mut llm_images: Vec<(&str, &str)> =
+        let mut llm_images: Vec<(&str, &str, &str)> =
             Vec::with_capacity(lookback_frames_count + attachments_imgs.len() + 1);
         for (lbl, b64, _, _, _) in &lookback_raw {
-            llm_images.push((lbl.as_str(), b64.as_str()));
+            llm_images.push((lbl.as_str(), "image/jpeg", b64.as_str()));
         }
-        for (lbl, b64, _) in &attachments_imgs {
-            llm_images.push((lbl.as_str(), b64.as_str()));
+        for (lbl, mime, b64, _) in &attachments_imgs {
+            llm_images.push((lbl.as_str(), mime.as_str(), b64.as_str()));
         }
         if let Some(ref live_b64) = frame_b64 {
             let live_lbl = if lookback_frames_count == 0 && attachments_imgs.is_empty() {
@@ -950,7 +950,7 @@ impl BrainService {
             } else {
                 "[Current live screen]"
             };
-            llm_images.push((live_lbl, live_b64.as_str()));
+            llm_images.push((live_lbl, "image/jpeg", live_b64.as_str()));
         }
 
         let llm_res = query_brain_streaming(
@@ -1087,54 +1087,66 @@ impl BrainService {
             },
         );
         let llm_total_ms = t_llm.elapsed().as_millis() as u64;
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
 
         let mut used_failover_model: Option<String> = None;
+        let norm_local_url = |u: &str| {
+            u.trim()
+                .trim_end_matches('/')
+                .to_ascii_lowercase()
+                .replace("://localhost:", "://127.0.0.1:")
+                .replace("://[::1]:", "://127.0.0.1:")
+        };
+        let primary_norm = norm_local_url(&cfg.base_url);
+        let grounder_norm = norm_local_url(&cfg.grounder_base_url);
+
         let (mut reply, raw_text, parsed_json, used_stream) = match llm_res {
-            Ok(v) => v,
+            Ok(v) => {
+                self.inner.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
+                v
+            }
             Err(primary_err) => {
-                // Phase 4B Step 1: Try automatic loopback-only failover to another healthy local provider
-                // (never crosses into hosted cloud; skips dedicated grounder port :8083).
-                let failover_res = if endpoint_class == EndpointClass::LocalLoopback {
-                    discover_local_providers()
-                        .into_iter()
-                        .find(|p| {
-                            p.base_url != cfg.base_url
-                                && p.base_url != cfg.grounder_base_url
-                                && !p.base_url.contains(":8083")
-                                && !p.models.is_empty()
-                        })
-                        .and_then(|prov| {
-                            let mut fb_cfg = cfg.clone();
-                            fb_cfg.base_url = prov.base_url.clone();
-                            fb_cfg.model = prov.models[0].clone();
-                            self.log_event(
-                                "BRAIN",
-                                "warn",
-                                format!(
-                                    "turn=#{turn_id} primary failed ({primary_err}); failing over to local {} ({})",
-                                    fb_cfg.model, fb_cfg.base_url
-                                ),
-                            );
-                            match query_brain_streaming(
-                                &fb_cfg,
-                                &system_prompt,
-                                &history,
-                                &final_payload,
-                                &llm_images,
-                                |_| {},
-                                |_, _| {},
-                            ) {
-                                Ok(ok) => {
-                                    used_failover_model = Some(fb_cfg.model);
-                                    Some(ok)
-                                }
-                                Err(_) => None,
-                            }
-                        })
-                } else {
-                    None
-                };
+                // Phase 4B Step 1: Try automatic loopback-only failover across ALL healthy local
+                // providers while keeping `busy = true` (never crosses into hosted cloud; strips
+                // primary api_key; skips dedicated grounder port :8083).
+                let mut failover_res = None;
+                if endpoint_class == EndpointClass::LocalLoopback {
+                    for prov in discover_local_providers() {
+                        let p_norm = norm_local_url(&prov.base_url);
+                        if p_norm == primary_norm
+                            || (!grounder_norm.is_empty() && p_norm == grounder_norm)
+                            || p_norm.contains(":8083")
+                            || prov.models.is_empty()
+                        {
+                            continue;
+                        }
+                        let mut fb_cfg = cfg.clone();
+                        fb_cfg.base_url = prov.base_url.clone();
+                        fb_cfg.model = prov.models[0].clone();
+                        fb_cfg.api_key.clear(); // NEVER send primary endpoint credentials to another server!
+                        self.log_event(
+                            "BRAIN",
+                            "warn",
+                            format!(
+                                "turn=#{turn_id} primary failed ({primary_err}); failing over to local {} ({})",
+                                fb_cfg.model, fb_cfg.base_url
+                            ),
+                        );
+                        if let Ok(ok) = query_brain_streaming(
+                            &fb_cfg,
+                            &system_prompt,
+                            &history,
+                            &final_payload,
+                            &llm_images,
+                            |_| {},
+                            |_, _| {},
+                        ) {
+                            used_failover_model = Some(fb_cfg.model);
+                            failover_res = Some(ok);
+                            break;
+                        }
+                    }
+                }
+                self.inner.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
 
                 if let Some(ok_fb) = failover_res {
                     ok_fb
@@ -1546,13 +1558,26 @@ impl BrainService {
         } else {
             "fullscreen"
         };
-        let mut debug_images: Vec<DebugTurnImage> = Vec::with_capacity(lookback_frames_count + 1);
+        let mut debug_images: Vec<DebugTurnImage> =
+            Vec::with_capacity(lookback_frames_count + attachments_imgs.len() + 1);
         for (lbl, _, raw_jpg, iw, ih) in lookback_raw {
             debug_images.push(DebugTurnImage {
                 label: lbl,
+                mime: "image/jpeg".into(),
+                is_live: false,
                 width: iw,
                 height: ih,
                 jpeg_bytes: raw_jpg,
+            });
+        }
+        for (lbl, mime, _, raw_img) in attachments_imgs {
+            debug_images.push(DebugTurnImage {
+                label: lbl,
+                mime,
+                is_live: false,
+                width: 0,
+                height: 0,
+                jpeg_bytes: raw_img,
             });
         }
         if let Some((raw_jpg, iw, ih)) = live_debug_img {
@@ -1562,6 +1587,8 @@ impl BrainService {
                 } else {
                     "Live fullscreen capture".into()
                 },
+                mime: "image/jpeg".into(),
+                is_live: true,
                 width: iw,
                 height: ih,
                 jpeg_bytes: raw_jpg,

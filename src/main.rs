@@ -314,7 +314,8 @@ fn cmd_open_url(url: &str) -> Result<(), String> {
 /// NEVER includes raw transcripts, OCR text, screenshots, window titles, queries, or secrets.
 fn build_doctor_report(port: u16, cfg_path: &std::path::Path) -> Value {
     let cfg_exists = cfg_path.exists();
-    let cfg = VisualConfig::load_from(cfg_path);
+    // Strictly read-only load: `sideline doctor` NEVER writes `.bak` or modifies `config.json`!
+    let cfg = VisualConfig::load_readonly(cfg_path);
     let exe_meta = std::env::current_exe()
         .ok()
         .and_then(|p| std::fs::metadata(&p).ok().map(|m| (p, m.len())));
@@ -411,25 +412,68 @@ fn cmd_doctor(port: u16) -> Result<(), String> {
 
 fn execute_clean_uninstall(
     cfg_dir: &std::path::Path,
-    token_path: &std::path::Path,
+    local_dir: &std::path::Path,
     models_dir: &std::path::Path,
     purge_models: bool,
     apply: bool,
 ) -> Value {
+    let models_nested_in_cfg = models_dir.starts_with(cfg_dir) && models_dir != cfg_dir;
     let mut targets: Vec<std::path::PathBuf> = Vec::new();
-    if token_path.exists() {
-        targets.push(token_path.to_path_buf());
+
+    // 1. All session-*.token files & DPAPI runs/ checkpoints under local_dir (0 orphans!)
+    if let Ok(entries) = std::fs::read_dir(local_dir) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if let Some(name) = p.file_name().and_then(|s| s.to_str())
+                && name.starts_with("session-")
+                && name.ends_with(".token")
+            {
+                targets.push(p);
+            }
+        }
     }
-    if cfg_dir.exists() {
-        targets.push(cfg_dir.to_path_buf());
+    let runs_dir = local_dir.join("runs");
+    if runs_dir.exists() {
+        targets.push(runs_dir);
     }
+
+    // 2. Models directory (explicitly removed only when purge_models == true; removed BEFORE cfg_dir!)
     if purge_models && models_dir.exists() {
         targets.push(models_dir.to_path_buf());
     }
+
+    // 3. Config directory: if models_dir is nested inside cfg_dir (Unix) and !purge_models,
+    //    remove only config files inside cfg_dir so models_dir is preserved!
+    if cfg_dir.exists() {
+        if models_nested_in_cfg && !purge_models {
+            if let Ok(entries) = std::fs::read_dir(cfg_dir) {
+                for ent in entries.flatten() {
+                    let p = ent.path();
+                    if p != models_dir {
+                        targets.push(p);
+                    }
+                }
+            }
+        } else {
+            targets.push(cfg_dir.to_path_buf());
+        }
+    }
+
+    // Deduplicate targets while preserving order
+    let mut dedup: Vec<std::path::PathBuf> = Vec::new();
+    for t in targets {
+        if !dedup.contains(&t) {
+            dedup.push(t);
+        }
+    }
+
     let mut removed = Vec::new();
     let mut errors = Vec::new();
     if apply {
-        for p in &targets {
+        for p in &dedup {
+            if !p.exists() {
+                continue;
+            }
             let res = if p.is_dir() {
                 std::fs::remove_dir_all(p)
             } else {
@@ -445,7 +489,7 @@ fn execute_clean_uninstall(
         "ok": errors.is_empty(),
         "dry_run": !apply,
         "purge_models": purge_models,
-        "planned_paths": targets.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        "planned_paths": dedup.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
         "removed_paths": removed,
         "errors": errors,
     })
@@ -464,8 +508,12 @@ fn cmd_uninstall(port: u16, args: &[String]) -> Result<(), String> {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("."));
     let tok_path = crate::http::token_file_path(port);
+    let local_dir = tok_path
+        .parent()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| cfg_dir.clone());
     let models_dir = crate::audio::onnx_turn::default_models_dir();
-    let res = execute_clean_uninstall(&cfg_dir, &tok_path, &models_dir, purge_models, apply);
+    let res = execute_clean_uninstall(&cfg_dir, &local_dir, &models_dir, purge_models, apply);
     println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
     if !apply {
         eprintln!("Dry run only. Re-run with `--yes` (and optionally `--purge-models`) to remove.");
@@ -583,25 +631,54 @@ mod tests {
     #[test]
     fn uninstall_plan_and_clean_execution_leaves_zero_orphans() {
         let root = std::env::temp_dir().join(format!("so-uninst-{}", std::process::id()));
-        let cfg_dir = root.join("cfg");
-        let models_dir = root.join("models");
-        let tok = root.join("session-18901.token");
-        let _ = std::fs::create_dir_all(&cfg_dir);
-        let _ = std::fs::create_dir_all(&models_dir);
-        std::fs::write(cfg_dir.join("config.json"), "{}").unwrap();
-        std::fs::write(models_dir.join("silero_vad.onnx"), b"fake").unwrap();
-        std::fs::write(&tok, "deadbeef").unwrap();
+        let _ = std::fs::remove_dir_all(&root);
 
-        // Dry run must NOT delete anything
-        let dry = execute_clean_uninstall(&cfg_dir, &tok, &models_dir, true, false);
+        // Case A: Nested Unix layout (`models/` inside `cfg_dir`)
+        let unix_cfg = root.join("unix_cfg");
+        let unix_models = unix_cfg.join("models");
+        let _ = std::fs::create_dir_all(&unix_models);
+        std::fs::write(unix_cfg.join("config.json"), "{}").unwrap();
+        std::fs::write(unix_cfg.join("session-18901.token"), "tok").unwrap();
+        std::fs::write(unix_models.join("silero_vad.onnx"), b"fake").unwrap();
+
+        // Dry run deletes nothing
+        let dry = execute_clean_uninstall(&unix_cfg, &unix_cfg, &unix_models, true, false);
         assert_eq!(dry["dry_run"], true);
-        assert!(cfg_dir.exists() && models_dir.exists() && tok.exists());
+        assert!(unix_cfg.join("config.json").exists() && unix_models.exists());
 
-        // Apply with --purge-models removes all targets with 0 orphans
-        let done = execute_clean_uninstall(&cfg_dir, &tok, &models_dir, true, true);
-        assert_eq!(done["ok"], true);
-        assert_eq!(done["dry_run"], false);
-        assert!(!cfg_dir.exists() && !models_dir.exists() && !tok.exists());
+        // Uninstall WITHOUT --purge-models preserves nested models/!
+        let keep_m = execute_clean_uninstall(&unix_cfg, &unix_cfg, &unix_models, false, true);
+        assert_eq!(keep_m["ok"], true);
+        assert!(!unix_cfg.join("config.json").exists());
+        assert!(unix_models.join("silero_vad.onnx").exists());
+
+        // Re-create config + uninstall WITH --purge-models removes everything cleanly with 0 errors!
+        std::fs::write(unix_cfg.join("config.json"), "{}").unwrap();
+        let purge_u = execute_clean_uninstall(&unix_cfg, &unix_cfg, &unix_models, true, true);
+        assert_eq!(purge_u["ok"], true);
+        assert!(!unix_cfg.exists() && !unix_models.exists());
+
+        // Case B: Split Windows Roaming (cfg_dir) + Local (local_dir with runs/*.dpapi + multiple tokens)
+        let win_roaming = root.join("roaming");
+        let win_local = root.join("local");
+        let win_models = win_local.join("models");
+        let win_runs = win_local.join("runs");
+        let _ = std::fs::create_dir_all(&win_roaming);
+        let _ = std::fs::create_dir_all(&win_models);
+        let _ = std::fs::create_dir_all(&win_runs);
+        std::fs::write(win_roaming.join("config.json"), "{}").unwrap();
+        std::fs::write(win_local.join("session-18901.token"), "t1").unwrap();
+        std::fs::write(win_local.join("session-18902.token"), "t2").unwrap();
+        std::fs::write(win_runs.join("task-1.dpapi"), b"enc").unwrap();
+        std::fs::write(win_models.join("silero_vad.onnx"), b"fake").unwrap();
+
+        let done_w = execute_clean_uninstall(&win_roaming, &win_local, &win_models, true, true);
+        assert_eq!(done_w["ok"], true);
+        assert!(!win_roaming.exists());
+        assert!(!win_runs.exists());
+        assert!(!win_models.exists());
+        assert!(!win_local.join("session-18901.token").exists());
+        assert!(!win_local.join("session-18902.token").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -339,7 +339,7 @@ let openTurns = new Set();
 let lastTurnSig = '';
 const $ = id => document.getElementById(id);
 
-function esc(s){return String(s??'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
+function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function fmtTs(ms){const d=new Date(ms);return d.toTimeString().slice(0,8)+'.'+String(d.getMilliseconds()).padStart(3,'0');}
 
 function openLightbox(src, cap){
@@ -450,14 +450,14 @@ function renderTurns(){
     const ptrs = t.reply?.pointers || [];
     const imgs = t.images || [];
     const routeCls = t.route === 'multi_frame_lookback' ? 'purp' : (t.route === 'recall_text' ? 'info' : 'ok');
-    const imgsHtml = imgs.length ? `<div class="img-grid">${imgs.map((im, i) => {
-      const src = `/api/turn_image?turn=${t.turn_id}&idx=${im.idx}`;
-      const isLive = (i === imgs.length - 1) && t.capture_path !== 'text_only';
+    const imgsHtml = imgs.length ? `<div class="img-grid">${imgs.map((im) => {
+      const src = `/api/turn_image?turn=${encodeURIComponent(t.turn_id)}&idx=${encodeURIComponent(im.idx)}`;
+      const isLive = Boolean(im.is_live);
       const cap = `${im.label} · ${im.width}×${im.height} · ${(im.bytes/1024).toFixed(0)} KB`;
       return `<div class="img-wrap">
         <div class="img-cap"><span>${esc(im.label)}</span><span>${im.width}×${im.height} · ${(im.bytes/1024).toFixed(0)}KB</span></div>
-        <div class="img-stage" onclick="openLightbox('${src}','${esc(cap)}')">
-          <img loading="lazy" src="${src}" alt="${esc(im.label)}" />
+        <div class="img-stage" data-lb-src="${esc(src)}" data-lb-cap="${esc(cap)}">
+          <img loading="lazy" src="${esc(src)}" alt="${esc(im.label)}" />
           ${renderPointerSvg(t, isLive)}
         </div>
       </div>`;
@@ -614,6 +614,12 @@ async function poll(){
     $('ts').textContent = 'Err: ' + e;
   }
 }
+$('turns_box').addEventListener('click', (ev) => {
+  const stage = ev.target.closest('.img-stage');
+  if (stage && stage.dataset.lbSrc) {
+    openLightbox(stage.dataset.lbSrc, stage.dataset.lbCap || '');
+  }
+});
 poll();
 pollTurns(true);
 setInterval(() => { if (!paused) poll(); }, 1000);
@@ -665,17 +671,21 @@ def main() -> int:
                 body = json.dumps(build_state(scratch_dir, after)).encode("utf-8")
                 self._send(200, "application/json", body)
             elif parsed.path == "/api/turns":
-                lim = (qs.get("limit") or ["12"])[0]
+                lim_raw = (qs.get("limit") or ["12"])[0]
+                lim = min(max(int(lim_raw), 1), 24) if lim_raw.isdigit() else 12
                 try:
                     res = sideline_fetch(18901, f"/debug/turns?limit={lim}")
                     self._send(200, "application/json", json.dumps(res or {"ok": True, "turns": []}).encode("utf-8"))
                 except Exception as e:
                     self._send(200, "application/json", json.dumps({"ok": False, "turns": [], "error": str(e)}).encode("utf-8"))
             elif parsed.path == "/api/turn_image":
-                turn = (qs.get("turn") or ["0"])[0]
-                idx = (qs.get("idx") or ["0"])[0]
+                turn_raw = (qs.get("turn") or ["0"])[0]
+                idx_raw = (qs.get("idx") or ["0"])[0]
+                if not (turn_raw.isdigit() and idx_raw.isdigit()):
+                    self._send(400, "application/json", b'{"error":"invalid turn or idx"}')
+                    return
                 try:
-                    res = sideline_fetch_raw(18901, f"/debug/turn_image?turn={turn}&idx={idx}")
+                    res = sideline_fetch_raw(18901, f"/debug/turn_image?turn={int(turn_raw)}&idx={int(idx_raw)}")
                     if res:
                         self._send(200, res[1], res[0])
                         return

@@ -17,6 +17,8 @@ const MAX_DEBUG_TURNS: usize = 12;
 #[derive(Debug, Clone)]
 pub struct DebugTurnImage {
     pub label: String,
+    pub mime: String,
+    pub is_live: bool,
     pub width: u32,
     pub height: u32,
     pub jpeg_bytes: Vec<u8>,
@@ -227,6 +229,8 @@ impl TelemetryStore {
                         json!({
                             "idx": idx,
                             "label": im.label,
+                            "mime": im.mime,
+                            "is_live": im.is_live,
                             "width": im.width,
                             "height": im.height,
                             "bytes": im.jpeg_bytes.len(),
@@ -271,12 +275,12 @@ impl TelemetryStore {
         json!({ "ok": true, "count": items.len(), "turns": items })
     }
 
-    pub fn turn_image_bytes(&self, turn_id: u64, img_idx: usize) -> Option<Vec<u8>> {
+    pub fn turn_image_bytes(&self, turn_id: u64, img_idx: usize) -> Option<(Vec<u8>, String)> {
         self.debug_turns
             .iter()
             .find(|t| t.turn_id == turn_id)
             .and_then(|t| t.images.get(img_idx))
-            .map(|im| im.jpeg_bytes.clone())
+            .map(|im| (im.jpeg_bytes.clone(), im.mime.clone()))
     }
 
     pub fn record(&mut self, trace: TurnTrace) {

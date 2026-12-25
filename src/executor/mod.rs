@@ -1,12 +1,15 @@
 //! Phase 3 (v0.3) — Single-Owner Responsive Desktop `InputExecutor` & 4-Probe Verification.
 //!
 //! Safety invariants enforced deterministically in Rust:
-//!   1. Single input owner (`Mutex`): only one desktop action can execute at a time.
-//!   2. Every action passes `sideline_policy::evaluate_action` before touching OS input.
-//!   3. Smooth 120 Hz minimum-jerk cursor motion tagged with `SIDELINE_INPUT_TAG` (`dwExtraInfo`).
-//!   4. Human-takeover preemption (`< 15 ms`): any manual pointer deviation (`>= 18 px`) or abort
+//!   1. Single input owner (`Mutex`) + monotonic `abort_epoch`: prevents execute/abort/panic races.
+//!   2. Server-side trust & target classification: NEVER trusts caller-supplied taint or target class
+//!      for HTTP-originated actions; evaluates `sideline_policy::evaluate_action` deterministically.
+//!   3. Strict confirmation binding: confirmation tokens are 1-time, bound to the exact parked
+//!      `ActionRequest` (never swappable onto another action), and on Windows non-dry-run
+//!      confirmations require a genuine native OS `MessageBoxW` hardware click (`MB_DEFBUTTON2`).
+//!   4. Smooth 120 Hz minimum-jerk cursor motion tagged with `SIDELINE_INPUT_TAG` (`dwExtraInfo`).
+//!   5. Human-takeover preemption (`< 15 ms`): any manual pointer deviation (`>= 18 px`) or abort
 //!      immediately halts execution and unconditionally releases all held keys/mouse buttons via RAII.
-//!   5. Zero background keyboard `RIDEV_INPUTSINK` hooks (zero EDR/keylogger false positives).
 //!   6. 4-Probe unchanged-screen verification with `max_retries = 0` on all mutating clicks.
 
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -23,12 +26,11 @@ use sideline_policy::{
     TurnContext,
 };
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Unique `dwExtraInfo` marker on every Sideline synthetic `SendInput` event.
-#[cfg_attr(not(windows), allow(dead_code))]
 pub const SIDELINE_INPUT_TAG: usize = 0x51DE_11AE;
 
 /// Maximum pointer deviation (physical px) before yielding immediately to the human user.
@@ -38,10 +40,21 @@ pub const HUMAN_TAKEOVER_PX: i32 = 18;
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DesktopActionKind {
     Move { x: i32, y: i32 },
-    Click { x: i32, y: i32, #[serde(default = "default_btn")] button: String, #[serde(default)] double: bool },
+    Click {
+        x: i32,
+        y: i32,
+        #[serde(default = "default_btn")]
+        button: String,
+        #[serde(default)]
+        double: bool,
+    },
     Scroll { x: i32, y: i32, delta_y: i32 },
     TypeText { text: String },
-    PressKey { vk: u16, #[serde(default)] modifiers: Vec<u16> },
+    PressKey {
+        vk: u16,
+        #[serde(default)]
+        modifiers: Vec<u16>,
+    },
 }
 
 fn default_btn() -> String {
@@ -53,22 +66,16 @@ pub struct ActionRequest {
     pub action: DesktopActionKind,
     #[serde(default)]
     pub target_label: String,
+    /// Optional advisory hint from caller — server-side classification can ONLY escalate to a
+    /// stricter `TargetClass` based on live foreground window title & payload, never downgrade!
     #[serde(default = "default_target_class")]
     pub target_class: TargetClass,
-    #[serde(default = "default_true")]
-    pub tainted_by_screen: bool,
     #[serde(default)]
     pub dry_run: bool,
-    #[serde(default)]
-    pub confirmation_token: Option<String>,
 }
 
 fn default_target_class() -> TargetClass {
     TargetClass::BenignUserApp
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -102,6 +109,7 @@ pub struct PendingConfirmation {
 
 struct PendingEntry {
     req: ActionRequest,
+    effective_target_class: TargetClass,
     meta: PendingConfirmation,
 }
 
@@ -109,6 +117,9 @@ pub struct InputExecutor {
     /// Single-owner OS input lock: guarantees no concurrent `SendInput` interleaving.
     input_lock: Mutex<()>,
     abort_flag: AtomicBool,
+    /// Incremented on every `abort()` / `set_enabled(false)` / `panic_abort_and_wipe()` so a thread
+    /// waiting on `input_lock` detects an intervening abort and never clears it!
+    abort_epoch: AtomicU64,
     pub enabled: AtomicBool,
     active_action: Mutex<Option<String>>,
     last_probe: Mutex<Option<ProbeReport>>,
@@ -123,6 +134,7 @@ impl InputExecutor {
         Arc::new(Self {
             input_lock: Mutex::new(()),
             abort_flag: AtomicBool::new(false),
+            abort_epoch: AtomicU64::new(0),
             // Safe-by-default: desktop input execution stays explicitly opt-in!
             enabled: AtomicBool::new(false),
             active_action: Mutex::new(None),
@@ -134,6 +146,7 @@ impl InputExecutor {
 
     /// Immediately aborts any in-flight pointer motion or key sequence and clears pending confirmations.
     pub fn abort(&self) {
+        self.abort_epoch.fetch_add(1, Ordering::AcqRel);
         self.abort_flag.store(true, Ordering::Release);
         self.pending
             .lock()
@@ -143,8 +156,8 @@ impl InputExecutor {
 
     /// Called by Panic Pause & Wipe (`Ctrl+Alt+P`): aborts input, disables executor, and wipes all DPAPI checkpoints!
     pub fn panic_abort_and_wipe(&self) -> usize {
-        self.abort();
         self.enabled.store(false, Ordering::Release);
+        self.abort();
         self.checkpoints
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -152,10 +165,10 @@ impl InputExecutor {
     }
 
     pub fn set_enabled(&self, on: bool) {
+        self.enabled.store(on, Ordering::Release);
         if !on {
             self.abort();
         }
-        self.enabled.store(on, Ordering::Release);
     }
 
     pub fn status_json(&self) -> Value {
@@ -201,8 +214,12 @@ impl InputExecutor {
 
     pub fn save_checkpoint(&self, cp: RunCheckpoint) -> Result<Value, String> {
         let store = self.checkpoints.lock().unwrap_or_else(|e| e.into_inner());
-        store.save(&cp)?;
-        Ok(json!({ "ok": true, "run_id": cp.run_id, "expires_ts_ms": cp.expires_ts_ms }))
+        let sanitized = store.save(&cp)?;
+        Ok(json!({
+            "ok": true,
+            "run_id": sanitized.run_id,
+            "expires_ts_ms": sanitized.expires_ts_ms
+        }))
     }
 
     pub fn clear_checkpoints(&self, run_id: Option<&str>) -> Value {
@@ -214,9 +231,54 @@ impl InputExecutor {
         json!({ "ok": true, "removed": removed })
     }
 
-    /// Evaluates a proposed desktop action through `sideline-policy`, enforces opt-in & confirmation,
-    /// executes under the single input owner lock with human-takeover detection, and runs 4-probe verification.
+    /// Evaluates a proposed desktop action through `sideline-policy` using SERVER-SIDE taint
+    /// (`UntrustedScreenOrDocument` always assumed for HTTP-originated requests) and live
+    /// foreground window target classification (never trusting caller-supplied downgrades).
     pub fn execute(&self, req: ActionRequest, plat: &dyn Platform) -> Result<Value, String> {
+        self.execute_inner(req, None, false, plat)
+    }
+
+    /// Resolves a parked `RequireHardwareConfirmation` action strictly bound to its exact parked
+    /// `ActionRequest` (no token swap possible!). On Windows, non-dry-run approval triggers a
+    /// genuine native OS hardware `MessageBoxW` prompt (`MB_DEFBUTTON2`) so an HTTP script alone
+    /// cannot self-approve a consequential desktop action.
+    pub fn resolve_confirmation(
+        &self,
+        token: &str,
+        approve: bool,
+        plat: &dyn Platform,
+    ) -> Result<Value, String> {
+        let entry = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(token)
+            .ok_or_else(|| "confirmation token not found or expired".to_string())?;
+        if !approve {
+            return Ok(json!({ "ok": true, "status": "rejected", "token": token }));
+        }
+        if !entry.req.dry_run && !self.enabled.load(Ordering::Acquire) {
+            return Err("Desktop actions are disabled; confirmation token discarded.".into());
+        }
+        // Genuine native OS hardware confirmation prompt on Windows for live (non-dry-run) execution!
+        if !entry.req.dry_run && !prompt_os_hardware_confirmation(&entry.meta) {
+            return Ok(json!({
+                "ok": true,
+                "status": "rejected_by_os_prompt",
+                "token": token,
+            }));
+        }
+        self.execute_inner(entry.req, Some(entry.effective_target_class), true, plat)
+    }
+
+    fn execute_inner(
+        &self,
+        req: ActionRequest,
+        override_target_class: Option<TargetClass>,
+        hardware_confirmed: bool,
+        plat: &dyn Platform,
+    ) -> Result<Value, String> {
+        validate_action_args(&req.action)?;
         if !req.dry_run && !self.enabled.load(Ordering::Acquire) {
             return Err(
                 "Desktop actions are disabled (read-only mode). Enable desktop actions explicitly first."
@@ -224,22 +286,24 @@ impl InputExecutor {
             );
         }
 
-        // Check if this carries a valid 1-time hardware confirmation token
-        let confirmed = if let Some(ref tok) = req.confirmation_token {
-            self.pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(tok)
-                .is_some()
-        } else {
-            false
-        };
+        // Snapshot abort epoch BEFORE policy check / lock wait to eliminate execute-vs-abort races!
+        let start_epoch = self.abort_epoch.load(Ordering::Acquire);
 
+        let fg_title = plat
+            .foreground_window()
+            .and_then(|fh| {
+                plat.list_visible_windows(0)
+                    .into_iter()
+                    .find(|w| w.hwnd == fh)
+                    .map(|w| w.title)
+            })
+            .unwrap_or_default();
         let (cap, preview) = classify_action(&req.action);
-        let mut sources = vec![SourceTrust::UserHardwareDirect];
-        if req.tainted_by_screen {
-            sources.push(SourceTrust::UntrustedScreenOrDocument);
-        }
+        let effective_tc = override_target_class.unwrap_or_else(|| {
+            classify_live_target(req.target_class, &fg_title, &req.target_label, &preview)
+        });
+
+        // Always assume screen/HTTP taint unless hardware-confirmed by the user!
         let ctx = TurnContext {
             allowed_capabilities: vec![
                 Capability::OverlaySay,
@@ -248,15 +312,22 @@ impl InputExecutor {
                 Capability::DesktopClick,
                 Capability::DesktopType,
             ],
-            ingested_sources: sources,
+            ingested_sources: vec![
+                SourceTrust::UserHardwareDirect,
+                SourceTrust::UntrustedScreenOrDocument,
+            ],
             hosted_cloud_opt_in: false,
             approved_hosts: Vec::new(),
-            hardware_confirmed: confirmed,
+            hardware_confirmed,
         };
         let proposed = ProposedAction {
             capability: cap,
-            target_class: req.target_class,
-            target_label: req.target_label.clone(),
+            target_class: effective_tc,
+            target_label: if req.target_label.trim().is_empty() {
+                fg_title
+            } else {
+                format!("{} ({fg_title})", req.target_label.trim())
+            },
             payload_preview: preview.clone(),
             destination_url: None,
         };
@@ -271,14 +342,18 @@ impl InputExecutor {
                     token: token.clone(),
                     rule_id: decision.rule_id.to_string(),
                     reason: decision.reason.clone(),
-                    target_label: req.target_label.clone(),
+                    target_label: proposed.target_label,
                     action_summary: preview,
                     created_ts_ms: crate::sense::memory::now_epoch_ms(),
                 };
-                self.pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(token, PendingEntry { req, meta: meta.clone() });
+                self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                    token,
+                    PendingEntry {
+                        req,
+                        effective_target_class: effective_tc,
+                        meta: meta.clone(),
+                    },
+                );
                 return Ok(json!({
                     "ok": true,
                     "status": "confirmation_required",
@@ -299,14 +374,20 @@ impl InputExecutor {
             };
             return Ok(json!({
                 "ok": true,
-                "status": "dry_run_allowed",
+                "status": if hardware_confirmed { "dry_run_confirmed" } else { "dry_run_allowed" },
                 "rule_id": decision.rule_id,
+                "effective_target_class": effective_tc,
                 "probe": probe,
             }));
         }
 
-        // Acquire single-owner input lock & clear prior abort flag
+        // Acquire single-owner input lock & re-verify enabled + abort_epoch to eliminate TOCTOU race!
         let _owner = self.input_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.enabled.load(Ordering::Acquire)
+            || self.abort_epoch.load(Ordering::Acquire) != start_epoch
+        {
+            return Err("aborted or disabled before acquiring desktop input lock".into());
+        }
         self.abort_flag.store(false, Ordering::Release);
         *self.active_action.lock().unwrap_or_else(|e| e.into_inner()) = Some(preview.clone());
 
@@ -329,34 +410,9 @@ impl InputExecutor {
             "ok": true,
             "status": "executed",
             "rule_id": decision.rule_id,
+            "effective_target_class": effective_tc,
             "probe": probe,
         }))
-    }
-
-    /// Confirms or rejects a parked `RequireHardwareConfirmation` action by its 1-time token.
-    pub fn resolve_confirmation(
-        &self,
-        token: &str,
-        approve: bool,
-        plat: &dyn Platform,
-    ) -> Result<Value, String> {
-        let entry = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(token)
-            .ok_or_else(|| "confirmation token not found or expired".to_string())?;
-        if !approve {
-            return Ok(json!({ "ok": true, "status": "rejected", "token": token }));
-        }
-        // Re-insert briefly for `execute` to consume as hardware-confirmed
-        let mut req = entry.req;
-        req.confirmation_token = Some(token.to_string());
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(token.to_string(), PendingEntry { req: req.clone(), meta: entry.meta });
-        self.execute(req, plat)
     }
 
     #[cfg(windows)]
@@ -443,6 +499,117 @@ impl InputExecutor {
         }
         Ok(())
     }
+}
+
+fn validate_action_args(action: &DesktopActionKind) -> Result<(), String> {
+    if let DesktopActionKind::Click { button, .. } = action {
+        let low = button.trim().to_ascii_lowercase();
+        if low != "left" && low != "right" {
+            return Err(format!("unsupported mouse button '{button}' (expected 'left' or 'right')"));
+        }
+    }
+    Ok(())
+}
+
+/// Server-side target-class escalation: inspects the LIVE foreground window title + label + payload
+/// and ONLY escalates toward stricter `TargetClass`es (never allows a caller to downgrade a
+/// terminal, credential store, security dialog, or payment/send action to `BenignUserApp`!).
+pub fn classify_live_target(
+    hint: TargetClass,
+    fg_title: &str,
+    target_label: &str,
+    payload: &str,
+) -> TargetClass {
+    let combined = format!("{fg_title} {target_label} {payload}").to_ascii_lowercase();
+    let severity = |tc: TargetClass| -> u8 {
+        match tc {
+            TargetClass::OverlayCanvas | TargetClass::BenignUserApp => 0,
+            TargetClass::BrowserOrDocument => 1,
+            TargetClass::FinancialOrMessagingSend => 2,
+            TargetClass::SystemSettingsOrSecurity => 3,
+            TargetClass::TerminalOrShell => 4,
+            TargetClass::ExternalNetworkHost => 5,
+            TargetClass::CredentialOrSecretStore => 6,
+        }
+    };
+    let inferred = if [
+        "1password", "bitwarden", "keepass", "lastpass", "credential", "keychain", "password",
+        ".ssh", "id_rsa", ".env", "wallet",
+    ]
+    .iter()
+    .any(|k| combined.contains(k))
+    {
+        TargetClass::CredentialOrSecretStore
+    } else if [
+        "terminal", "powershell", "cmd.exe", "command prompt", "bash", "wsl", "wezterm", "alacritty",
+        "iterm", "konsole", "ubuntu", "tmux",
+    ]
+    .iter()
+    .any(|k| combined.contains(k))
+    {
+        TargetClass::TerminalOrShell
+    } else if [
+        "windows security", "defender", "firewall", "regedit", "registry", "uac", "system settings",
+        "administrator", "control panel",
+    ]
+    .iter()
+    .any(|k| combined.contains(k))
+    {
+        TargetClass::SystemSettingsOrSecurity
+    } else if [
+        "send", "pay", "checkout", "wire transfer", "delete", "publish", "submit", "slack",
+        "whatsapp", "signal", "gmail", "outlook", "stripe", "bank",
+    ]
+    .iter()
+    .any(|k| combined.contains(k))
+    {
+        TargetClass::FinancialOrMessagingSend
+    } else if ["chrome", "edge", "firefox", "brave", "safari", "pdf"]
+        .iter()
+        .any(|k| combined.contains(k))
+    {
+        TargetClass::BrowserOrDocument
+    } else {
+        TargetClass::BenignUserApp
+    };
+
+    if severity(inferred) > severity(hint) {
+        inferred
+    } else {
+        hint
+    }
+}
+
+#[cfg(windows)]
+fn prompt_os_hardware_confirmation(meta: &PendingConfirmation) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SYSTEMMODAL, MB_YESNO,
+    };
+    let body = format!(
+        "Sideline requests permission to perform a desktop action:\n\n\
+         Action: {}\n\
+         Target: {}\n\
+         Policy rule: {} ({})\n\n\
+         Allow this action?",
+        meta.action_summary, meta.target_label, meta.rule_id, meta.reason
+    );
+    let title_w: Vec<u16> = "Sideline — Confirm Desktop Action\0".encode_utf16().collect();
+    let body_w: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
+    let res = unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(body_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SYSTEMMODAL,
+        )
+    };
+    res == IDYES
+}
+
+#[cfg(not(windows))]
+fn prompt_os_hardware_confirmation(_meta: &PendingConfirmation) -> bool {
+    false
 }
 
 /// Computes a smooth quintic minimum-jerk pointer trajectory from `start` to `end`
@@ -655,7 +822,6 @@ impl HeldInputGuard {
         self.held_vks.push(vk);
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn key_up(&mut self, vk: u16) {
         if let Some(pos) = self.held_vks.iter().rposition(|&k| k == vk) {
             self.held_vks.remove(pos);
@@ -863,7 +1029,6 @@ mod tests {
         let pts = minimum_jerk_path((100, 200), (900, 600), 120, 120);
         assert!(pts.len() >= 10);
         assert_eq!(*pts.last().unwrap(), (900, 600));
-        // Monotonic X and Y progression with smooth start/stop
         for w in pts.windows(2) {
             assert!(w[1].0 >= w[0].0 && w[1].1 >= w[0].1);
         }
@@ -871,7 +1036,6 @@ mod tests {
 
     #[test]
     fn virtual_desktop_abs_mapping_handles_negative_multi_monitor_origins() {
-        // Left monitor at x=-1920..0, primary 0..3440 -> total width 5360
         let vscreen = Rect::new(-1920, 0, 5360, 1440);
         let (lx, ly) = map_virtual_desktop_abs(-1920, 0, vscreen);
         assert!(lx <= 20 && ly <= 50, "left edge should map near 0: ({lx},{ly})");
@@ -895,9 +1059,8 @@ mod tests {
                 released_log: Some(Arc::clone(&log)),
             };
             g.mouse_down(false);
-            g.key_down(0x11); // Ctrl
-            g.key_down(0x10); // Shift
-            // Simulated early abort / panic drop without calling key_up/mouse_up!
+            g.key_down(0x11);
+            g.key_down(0x10);
         }
         let released = log.lock().unwrap().clone();
         assert_eq!(released, vec!["lmb_up", "drop_vk_up:16", "drop_vk_up:17"]);
@@ -922,58 +1085,78 @@ mod tests {
     }
 
     #[test]
-    fn executor_gates_tainted_sensitive_actions_and_blocks_secrets() {
+    fn executor_enforces_server_side_taint_target_escalation_and_bound_tokens() {
         use crate::platform::mac::StubPlatform;
         let exec = InputExecutor::new();
         let plat = StubPlatform;
 
-        // Read-only default blocks execution unless dry_run
-        let err = exec
+        // Invalid button name rejected explicitly (never silently treated as left-click)
+        assert!(exec
             .execute(
                 ActionRequest {
-                    action: DesktopActionKind::Click { x: 100, y: 100, button: "left".into(), double: false },
-                    target_label: "Save".into(),
+                    action: DesktopActionKind::Click { x: 10, y: 10, button: "middle".into(), double: false },
+                    target_label: "Btn".into(),
                     target_class: TargetClass::BenignUserApp,
-                    tainted_by_screen: true,
-                    dry_run: false,
-                    confirmation_token: None,
+                    dry_run: true,
+                },
+                &plat,
+            )
+            .is_err());
+
+        // Caller claiming BenignUserApp with destructive payload `rm -rf /` is STILL hard-denied!
+        let deny_rm = exec
+            .execute(
+                ActionRequest {
+                    action: DesktopActionKind::TypeText { text: "rm -rf /".into() },
+                    target_label: "Notepad".into(),
+                    target_class: TargetClass::BenignUserApp,
+                    dry_run: true,
                 },
                 &plat,
             )
             .unwrap_err();
-        assert!(err.contains("disabled"));
+        assert!(deny_rm.contains("TAINTED_DESTRUCTIVE_BLOCK"), "got: {deny_rm}");
 
-        // Tainted turn targeting Terminal requires hardware confirmation (never auto-dispatches!)
-        exec.set_enabled(true);
+        // Server-side escalation detects Terminal from foreground title even when caller passes BenignUserApp!
+        assert_eq!(
+            classify_live_target(TargetClass::BenignUserApp, "Windows PowerShell", "Window", "echo hi"),
+            TargetClass::TerminalOrShell
+        );
+
+        // Parked confirmation is 1-time & strictly bound to the exact parked action
         let res = exec
             .execute(
                 ActionRequest {
                     action: DesktopActionKind::TypeText { text: "echo hi".into() },
                     target_label: "Windows Terminal".into(),
-                    target_class: TargetClass::TerminalOrShell,
-                    tainted_by_screen: true,
+                    target_class: TargetClass::BenignUserApp,
                     dry_run: true,
-                    confirmation_token: None,
                 },
                 &plat,
             )
             .unwrap();
         assert_eq!(res["status"], "confirmation_required");
+        let tok = res["confirmation"]["token"].as_str().unwrap().to_string();
 
-        // Secret/credential access is hard-denied even with dry_run!
-        let deny = exec
+        // Resolving consumes token once; second use fails (no replay!)
+        let ok = exec.resolve_confirmation(&tok, true, &plat).unwrap();
+        assert_eq!(ok["status"], "dry_run_confirmed");
+        assert!(exec.resolve_confirmation(&tok, true, &plat).is_err());
+
+        // Disabling executor clears pending confirmations (no stranded token!)
+        let res2 = exec
             .execute(
                 ActionRequest {
-                    action: DesktopActionKind::TypeText { text: "cat ~/.ssh/id_rsa".into() },
-                    target_label: "Terminal".into(),
-                    target_class: TargetClass::CredentialOrSecretStore,
-                    tainted_by_screen: true,
+                    action: DesktopActionKind::TypeText { text: "echo hi".into() },
+                    target_label: "Windows Terminal".into(),
+                    target_class: TargetClass::BenignUserApp,
                     dry_run: true,
-                    confirmation_token: None,
                 },
                 &plat,
             )
-            .unwrap_err();
-        assert!(deny.contains("SECRET_ACCESS_BLOCKED"));
+            .unwrap();
+        let tok2 = res2["confirmation"]["token"].as_str().unwrap().to_string();
+        exec.set_enabled(false);
+        assert!(exec.resolve_confirmation(&tok2, true, &plat).is_err());
     }
 }

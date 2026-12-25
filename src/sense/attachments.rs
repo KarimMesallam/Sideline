@@ -3,7 +3,8 @@
 //! Strict privacy & resource bounds:
 //!   - `0` disk writes (strictly RAM-only `VecDeque`)
 //!   - Hard `32 MB` ceiling (`MAX_ATTACHMENTS_RAM_BYTES`)
-//!   - Wiped immediately on `DELETE /context/attachments`, `POST /sense/wipe`, and `POST /panic_wipe`!
+//!   - Validated image magic bytes (`image/jpeg`, `image/png`, `image/webp`)
+//!   - Time-scoped wipe on `POST /sense/wipe` (`last_seconds`) and full clear on `POST /panic_wipe`!
 
 use crate::sense::memory::now_epoch_ms;
 use base64::Engine as _;
@@ -34,6 +35,7 @@ pub struct ContextAttachmentMeta {
     pub id: String,
     pub name: String,
     pub kind: String,
+    pub mime: String,
     pub bytes: usize,
     pub added_ts_ms: u64,
 }
@@ -43,8 +45,9 @@ pub struct ContextAttachment {
     pub id: String,
     pub name: String,
     pub kind: String, // "text" | "image"
+    pub mime: String,
     pub text: Option<String>,
-    pub jpeg_bytes: Option<Vec<u8>>,
+    pub image_bytes: Option<Vec<u8>>,
     pub added_ts_ms: u64,
 }
 
@@ -52,7 +55,7 @@ impl ContextAttachment {
     pub fn byte_len(&self) -> usize {
         self.name.len()
             + self.text.as_ref().map_or(0, String::len)
-            + self.jpeg_bytes.as_ref().map_or(0, Vec::len)
+            + self.image_bytes.as_ref().map_or(0, Vec::len)
     }
 
     pub fn meta(&self) -> ContextAttachmentMeta {
@@ -60,9 +63,22 @@ impl ContextAttachment {
             id: self.id.clone(),
             name: self.name.clone(),
             kind: self.kind.clone(),
+            mime: self.mime.clone(),
             bytes: self.byte_len(),
             added_ts_ms: self.added_ts_ms,
         }
+    }
+}
+
+fn detect_image_mime(raw: &[u8]) -> Option<&'static str> {
+    if raw.len() >= 3 && raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF {
+        Some("image/jpeg")
+    } else if raw.len() >= 8 && &raw[..8] == b"\x89PNG\r\n\x1a\n" {
+        Some("image/png")
+    } else if raw.len() >= 12 && &raw[..4] == b"RIFF" && &raw[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
     }
 }
 
@@ -80,10 +96,10 @@ impl AttachmentStore {
             return Err("attachment name cannot be empty".into());
         }
         let kind = match req.kind.trim().to_ascii_lowercase().as_str() {
-            "image" | "jpeg" | "png" => "image".to_string(),
+            "image" | "jpeg" | "jpg" | "png" | "webp" => "image".to_string(),
             _ => "text".to_string(),
         };
-        let (text, jpeg_bytes) = if kind == "image" {
+        let (mime, text, image_bytes) = if kind == "image" {
             let b64 = req
                 .data_base64
                 .as_deref()
@@ -96,7 +112,9 @@ impl AttachmentStore {
             if raw.len() > MAX_ATTACHMENTS_RAM_BYTES {
                 return Err("attachment exceeds 32 MB RAM limit".into());
             }
-            (None, Some(raw))
+            let detected = detect_image_mime(&raw)
+                .ok_or_else(|| "unsupported image bytes (expected valid JPEG, PNG, or WebP)".to_string())?;
+            (detected.to_string(), None, Some(raw))
         } else {
             let txt = req
                 .text
@@ -106,7 +124,7 @@ impl AttachmentStore {
             if txt.len() > MAX_ATTACHMENTS_RAM_BYTES {
                 return Err("attachment exceeds 32 MB RAM limit".into());
             }
-            (Some(txt), None)
+            ("text/plain".to_string(), Some(txt), None)
         };
 
         self.next_id += 1;
@@ -114,8 +132,9 @@ impl AttachmentStore {
             id: format!("att-{}", self.next_id),
             name,
             kind,
+            mime,
             text,
-            jpeg_bytes,
+            image_bytes,
             added_ts_ms: now_epoch_ms(),
         };
         let item_sz = item.byte_len();
@@ -150,6 +169,18 @@ impl AttachmentStore {
         n
     }
 
+    /// Time-scoped wipe: removes attachments added in the last `last_seconds` (or all if `None`).
+    pub fn wipe(&mut self, last_seconds: Option<u64>, now_ms: u64) -> usize {
+        let Some(secs) = last_seconds else {
+            return self.clear();
+        };
+        let cutoff = now_ms.saturating_sub(secs.saturating_mul(1000));
+        let before = self.items.len();
+        self.items.retain(|a| a.added_ts_ms < cutoff);
+        self.total_bytes = self.items.iter().map(ContextAttachment::byte_len).sum();
+        before.saturating_sub(self.items.len())
+    }
+
     pub fn remove(&mut self, id: &str) -> bool {
         if let Some(pos) = self.items.iter().position(|a| a.id == id) {
             if let Some(old) = self.items.remove(pos) {
@@ -165,25 +196,31 @@ impl AttachmentStore {
         let mut out = String::new();
         for a in &self.items {
             if let Some(ref t) = a.text {
+                let header_overhead = a.name.len() + 20;
                 let remaining = max_chars.saturating_sub(out.len());
-                if remaining < 40 {
+                if remaining <= header_overhead {
                     break;
                 }
-                let snippet: String = t.chars().take(remaining.saturating_sub(a.name.len() + 16)).collect();
+                let snippet: String = t.chars().take(remaining - header_overhead).collect();
                 out.push_str(&format!("[Attachment: {}]\n{}\n", a.name, snippet));
             }
         }
         out
     }
 
-    /// Returns up to `max_images` attached images as `(label, base64, raw_bytes)`.
-    pub fn image_attachments(&self, max_images: usize) -> Vec<(String, String, Vec<u8>)> {
+    /// Returns up to `max_images` attached images as `(label, mime, base64, raw_bytes)`.
+    pub fn image_attachments(&self, max_images: usize) -> Vec<(String, String, String, Vec<u8>)> {
         self.items
             .iter()
             .filter_map(|a| {
-                a.jpeg_bytes.as_ref().map(|bytes| {
+                a.image_bytes.as_ref().map(|bytes| {
                     let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-                    (format!("[Attached image: {}]", a.name), b64, bytes.clone())
+                    (
+                        format!("[Attached image: {}]", a.name),
+                        a.mime.clone(),
+                        b64,
+                        bytes.clone(),
+                    )
                 })
             })
             .take(max_images)
@@ -196,7 +233,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn attachment_store_enforces_ram_cap_formats_text_and_clears() {
+    fn attachment_store_validates_image_mime_respects_time_wipe_and_clears() {
         let mut store = AttachmentStore::default();
         let m1 = store
             .add(AttachmentRequest {
@@ -206,21 +243,37 @@ mod tests {
                 data_base64: None,
             })
             .unwrap();
-        assert_eq!(m1.kind, "text");
-        let b64 = base64::engine::general_purpose::STANDARD.encode(b"\xff\xd8\xffdemo");
+        assert_eq!(m1.mime, "text/plain");
+
+        // PNG magic bytes detected as image/png (never mislabeled as JPEG!)
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nrest");
         let m2 = store
             .add(AttachmentRequest {
-                name: "diagram.jpg".into(),
-                kind: "image".into(),
+                name: "diagram.png".into(),
+                kind: "png".into(),
                 text: None,
-                data_base64: Some(b64),
+                data_base64: Some(png_b64),
             })
             .unwrap();
-        assert_eq!(m2.kind, "image");
+        assert_eq!(m2.mime, "image/png");
 
-        assert!(store.format_text_prompt(1000).contains("Cargo.toml"));
-        assert_eq!(store.image_attachments(2).len(), 1);
-        assert_eq!(store.clear(), 2);
-        assert!(store.format_text_prompt(1000).is_empty());
+        // Non-image garbage rejected
+        let bad_b64 = base64::engine::general_purpose::STANDARD.encode(b"not an image");
+        assert!(store
+            .add(AttachmentRequest {
+                name: "fake.png".into(),
+                kind: "image".into(),
+                text: None,
+                data_base64: Some(bad_b64),
+            })
+            .is_err());
+
+        // Time-scoped wipe preserves older attachments
+        store.items[0].added_ts_ms = 1_000;
+        store.items[1].added_ts_ms = 95_000;
+        assert_eq!(store.wipe(Some(30), 100_000), 1);
+        assert_eq!(store.items.len(), 1);
+        assert_eq!(store.items[0].name, "Cargo.toml");
+        assert_eq!(store.clear(), 1);
     }
 }

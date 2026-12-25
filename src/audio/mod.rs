@@ -1002,34 +1002,54 @@ fn is_backchannel_filler(norm: &str) -> bool {
 /// Detects natural thinking-aloud pauses ("let me think", "hold on", "wait a second",
 /// or short utterances trailing off into "um"/"uh"/"hmm") so Sideline keeps listening
 /// quietly instead of jumping in prematurely while the user is still formulating a question.
+/// Strictly avoids swallowing real questions ("What are you thinking?", "Let me see the error").
 fn is_thinking_aloud_hold(norm: &str) -> bool {
-    let hold_phrases = [
-        "let me think",
-        "let me see",
-        "hold on",
-        "hang on",
-        "wait a second",
-        "wait a sec",
-        "one second",
-        "one sec",
-        "give me a second",
-        "give me a sec",
-        "just a second",
-        "just a moment",
-        "thinking",
-    ];
     let words: Vec<&str> = norm.split_whitespace().collect();
     if words.is_empty() {
         return false;
-    }
-    if words.len() <= 8 && hold_phrases.iter().any(|p| norm.contains(p)) {
-        return true;
     }
     let trailing_hesitation = matches!(
         words.last().copied(),
         Some("um" | "uh" | "umm" | "uhh" | "hmm" | "hmmm" | "er" | "erm")
     );
-    trailing_hesitation && words.len() <= 10
+    if trailing_hesitation && words.len() <= 10 {
+        return true;
+    }
+    // Never treat questions ("what are you thinking", "what does hold on mean") as thinking-aloud holds!
+    if matches!(
+        words[0],
+        "what" | "why" | "how" | "where" | "when" | "who" | "which" | "can" | "could" | "do" | "does" | "is" | "are" | "show"
+    ) {
+        return false;
+    }
+    // Exact or short prefix-only hold phrases (never arbitrary substring like "let me see the error")
+    matches!(
+        norm,
+        "let me think"
+            | "let me think for a second"
+            | "let me think for a sec"
+            | "let me think about it"
+            | "let me think about that"
+            | "let me see"
+            | "hold on"
+            | "hold on a second"
+            | "hold on a sec"
+            | "hang on"
+            | "hang on a second"
+            | "wait a second"
+            | "wait a sec"
+            | "one second"
+            | "one sec"
+            | "give me a second"
+            | "give me a sec"
+            | "just a second"
+            | "just a moment"
+            | "im thinking"
+            | "i am thinking"
+            | "hmm let me think"
+            | "um let me think"
+            | "uh let me think"
+    )
 }
 
 #[cfg(test)]
@@ -1148,6 +1168,11 @@ mod tests {
         assert_eq!(svc.status().voice_state, VoiceState::Listening);
         assert!(svc.status().follow_up_active);
         assert!(lock_unpoisoned(&queries).is_empty());
+
+        // Real questions containing "thinking" / "let me see" / "hold on" must NOT be swallowed!
+        assert!(!is_thinking_aloud_hold("what are you thinking"));
+        assert!(!is_thinking_aloud_hold("let me see the error"));
+        assert!(!is_thinking_aloud_hold("what does hold on mean"));
 
         // "Hey sideline, stop it." cancels & clears follow-up without calling LLM!
         assert_eq!(svc.handle_transcribed_text("You", "Hey sideline, stop it."), None);

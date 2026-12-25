@@ -319,6 +319,15 @@ impl VisualConfig {
         PathBuf::from(home).join(".config").join("sideline").join("config.json")
     }
 
+    /// Strictly read-only config loader (used by `sideline doctor` — zero disk writes or `.bak` side effects).
+    pub fn load_readonly(path: &Path) -> Self {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<VisualConfig>(&raw).ok())
+            .map(VisualConfig::clamp)
+            .unwrap_or_default()
+    }
+
     pub fn load_from(path: &Path) -> Self {
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
@@ -336,9 +345,15 @@ impl VisualConfig {
             .get("schema_version")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(1) as u32;
-        let mut cfg = serde_json::from_value::<VisualConfig>(parsed_val)
-            .map(VisualConfig::clamp)
-            .unwrap_or_default();
+        let mut cfg = match serde_json::from_value::<VisualConfig>(parsed_val) {
+            Ok(c) => c.clamp(),
+            Err(_) => {
+                // Mistyped field in valid JSON: preserve backup and do NOT overwrite user's file with blank defaults!
+                let bak = path.with_extension("json.corrupt.bak");
+                let _ = fs::write(&bak, &raw);
+                return Self::default();
+            }
+        };
         if disk_ver < CONFIG_SCHEMA_VERSION {
             let bak = path.with_extension(format!("json.v{disk_ver}.bak"));
             if !bak.exists() {
