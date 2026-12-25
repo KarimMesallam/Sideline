@@ -649,10 +649,10 @@ impl BrainService {
         let system_prompt = format!(
             "{}\n\nYou are rendering directly onto the user's desktop via Sideline.\n\
              Respond ONLY with valid compact JSON matching:\n\
-             {{\"bubbles\":[\"1-2 concise sentences (no title needed)\"],\"pointers\":[{{\"rel_point\":[0.5,0.4],\"target_style\":\"beacon\",\"text\":\"exact short label\",\"style\":\"info\"}}],\"retention\":\"timed|until_next|until_dismissed\",\"speak\":\"optional 1-sentence spoken reply\"}}\n\
+             {{\"bubbles\":[],\"pointers\":[],\"retention\":\"timed|until_next|until_dismissed\",\"speak\":\"optional 1-sentence spoken reply\"}}\n\
              Rules:\n\
-             - Keep `bubbles` short (1-3 bubbles max, 1-2 crisp sentences each, plain text, no markdown).\n\
-             - Omit `pointers` (empty array) unless referring to a specific region on screen.\n\
+             - Use `bubbles` ONLY when needed (plain text, no markdown). For short replies, use 1 single concise bubble — NEVER pad with 2 bubbles for a simple answer! For pure \"point to X\" / \"where is X\" requests where pointer callouts already answer the user, leave `bubbles` EMPTY (`[]`)!\n\
+             - Leave `pointers` EMPTY (`[]`) for general conversation, greetings, or non-spatial questions (e.g. \"can you hear me?\", \"what can you do?\"). ONLY populate `pointers` (`[{{\"rel_point\":[u,v],\"target_style\":\"beacon\",\"text\":\"short label\",\"style\":\"info\"}}]`) when the user explicitly asks to point/find/show/highlight something on screen or asks about specific visible UI elements.\n\
              - When pointing to an input field, button, dropdown, chat message, or slider, set `text` to the exact visible label/name of the intended target and place `rel_point` at its exact geometric CENTER. Never claim \"there you go\" unless `pointers` contains coordinates!\n\
              - If the user corrects a previous pointer (e.g. \"you pointed at X, not Y\" or \"that is X\"), point ONLY to the original intended target Y — never point at the wrong item X the user is complaining about!\n\
              - Only describe or point to UI elements clearly visible in the CURRENT screenshot. If scrolled out of view or unreadable, explicitly say it is not visible and omit `pointers`.\n\
@@ -794,6 +794,11 @@ impl BrainService {
                 return Err(e);
             }
         };
+
+        // Deterministic UX declutter:
+        //   1. Drop unsolicited pointers on pure general/conversational queries ("can you hear me?", "what's your purpose?").
+        //   2. Drop redundant filler bubbles ("Here is X.") on pure "point to X" requests where the pointer callout IS the answer.
+        declutter_spatial_reply(&query, &mut reply);
 
         // Remap primary VLM coordinates from Adaptive 1:1 foreground crop back to virtual screen!
         if let Some(cr) = crop_rect {
@@ -1215,7 +1220,73 @@ pub fn should_attach_screen(query: &str, req_attach: bool, cfg_include: bool) ->
     if has_digit && has_math_op && low.len() <= 48 {
         return false;
     }
+    let meta_convo = [
+        "can you hear me",
+        "do you hear me",
+        "who are you",
+        "what are you",
+        "general purpose",
+        "about yourself",
+        "what can you do",
+        "what can you help",
+        "how do you work",
+        "great job",
+        "good job",
+        "answer with bubbles",
+    ];
+    if meta_convo.iter().any(|kw| low.contains(kw)) {
+        return false;
+    }
     true
+}
+
+/// Deterministic UX declutter so Sideline shows pointers and bubbles ONLY when genuinely needed:
+/// - Strips unsolicited pointers on pure conversational/meta questions ("can you hear me?", "what's your purpose?").
+/// - Strips redundant filler bubbles ("Here is the Search icon.") on pure "point to X" requests when pointers are present.
+pub fn declutter_spatial_reply(query: &str, reply: &mut SpatialReply) {
+    let low = query.trim().to_ascii_lowercase();
+    let wants_spatial = [
+        "point", "where", "show", "highlight", "locate", "find", "click", "here", "this page",
+        "on screen", "on my screen", "settings", "field", "button", "slider", "dropdown", "icon",
+        "tab", "menu", "message", "commit", "section", "header", "bar", "taskbar", "error", "chart",
+        "which", "look at", "see", "that", "there", "these", "those",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw));
+
+    // 1. If the user asked a pure conversational/meta question, never spam unsolicited pointers.
+    if !wants_spatial && !reply.pointers.is_empty() && !reply.bubbles.is_empty() {
+        reply.pointers.clear();
+    }
+
+    // 2. If pointers are rendered for a pure "point to / show / locate" request (no "why/how/explain/what does"),
+    //    drop redundant filler bubbles like "Here is X" so ONLY the crisp pointer callout(s) appear!
+    let is_pure_locate = ["point to", "point at", "show me", "where is", "where's", "locate", "highlight", "find the"]
+        .iter()
+        .any(|kw| low.contains(kw));
+    let also_wants_explanation = ["explain", "why", "how does", "what does", "tell me about", "describe", "and "]
+        .iter()
+        .any(|kw| low.contains(kw));
+    if !reply.pointers.is_empty() && is_pure_locate && !also_wants_explanation {
+        let all_filler = reply.bubbles.iter().all(|b| {
+            let bl = b.trim().to_ascii_lowercase();
+            bl.len() <= 110
+                && (bl.starts_with("here")
+                    || bl.starts_with("there")
+                    || bl.starts_with("pointing")
+                    || bl.starts_with("i've pointed")
+                    || bl.starts_with("i pointed")
+                    || bl.starts_with("located")
+                    || bl.starts_with("found")
+                    || bl.starts_with("the ")
+                    || bl.contains("is highlighted")
+                    || bl.contains("is located")
+                    || bl.contains("are highlighted"))
+        });
+        if all_filler {
+            reply.bubbles.clear();
+        }
+    }
 }
 
 /// Resolves deterministic visibility policy (`timed`, `until_next`, `until_dismissed`)
@@ -1575,9 +1646,61 @@ mod tests {
         assert!(!should_attach_screen("what is 2+2?", true, true));
         assert!(!should_attach_screen("and times 2?", true, true));
         assert!(!should_attach_screen("How many apps and windows do I have open right now?", true, true));
+        assert!(!should_attach_screen("can you hear me?", true, true));
+        assert!(!should_attach_screen("No, like what's your general purpose?", true, true));
         assert!(should_attach_screen("Point to the Theme Preset dropdown", true, true));
         assert!(should_attach_screen("What is on my screen right now?", true, true));
         assert!(should_attach_screen("Why is this Rust test failing?", true, true));
         assert!(!should_attach_screen("What is on my screen?", false, true));
+    }
+
+    #[test]
+    fn declutter_drops_unsolicited_pointers_and_redundant_locate_bubbles() {
+        let mut r1 = SpatialReply {
+            bubbles: vec!["Yes, I can hear you!".into()],
+            pointers: vec![llm::SpatialPointerSpec {
+                text: "Mic".into(),
+                title: String::new(),
+                rel_point: Some([0.3, 0.8]),
+                rel_rect: None,
+                window: None,
+                target_style: None,
+                style: None,
+            }],
+            speak: None,
+            retention: None,
+            ttl_ms: None,
+        };
+        declutter_spatial_reply("can you hear me?", &mut r1);
+        assert!(r1.pointers.is_empty() && r1.bubbles.len() == 1);
+
+        let mut r2 = SpatialReply {
+            bubbles: vec!["Here is the Windows Search icon.".into()],
+            pointers: vec![llm::SpatialPointerSpec {
+                text: "Search".into(),
+                title: String::new(),
+                rel_point: Some([0.42, 0.98]),
+                rel_rect: None,
+                window: None,
+                target_style: None,
+                style: None,
+            }],
+            speak: None,
+            retention: None,
+            ttl_ms: None,
+        };
+        declutter_spatial_reply("Point to the Windows Search icon on the taskbar.", &mut r2);
+        assert!(r2.bubbles.is_empty() && r2.pointers.len() == 1);
+
+        let mut r3 = SpatialReply {
+            bubbles: vec!["Theme Preset switches the glass color palette.".into()],
+            pointers: r2.pointers.clone(),
+            speak: None,
+            retention: None,
+            ttl_ms: None,
+        };
+        declutter_spatial_reply("Point to Theme Preset and explain what it does.", &mut r3);
+        assert_eq!(r3.bubbles.len(), 1);
+        assert_eq!(r3.pointers.len(), 1);
     }
 }
