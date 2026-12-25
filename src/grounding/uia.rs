@@ -52,13 +52,19 @@ struct SnapReq {
     x: i32,
     y: i32,
     hint_label: String,
+    prefer_form_control: bool,
     reply: mpsc::SyncSender<Option<SnapResult>>,
 }
 
 static WORKER_TX: OnceLock<Sender<SnapReq>> = OnceLock::new();
 
 /// Lazily spawns the dedicated MTA UIA worker ONLY on the first snap call (0 startup cost!).
-pub fn snap_point_uia(screen_x: i32, screen_y: i32, hint_label: &str) -> Option<SnapResult> {
+pub fn snap_point_uia(
+    screen_x: i32,
+    screen_y: i32,
+    hint_label: &str,
+    prefer_form_control: bool,
+) -> Option<SnapResult> {
     if is_blocked_acrobat_target(screen_x, screen_y) {
         return None;
     }
@@ -76,6 +82,7 @@ pub fn snap_point_uia(screen_x: i32, screen_y: i32, hint_label: &str) -> Option<
             x: screen_x,
             y: screen_y,
             hint_label: hint_label.to_string(),
+            prefer_form_control,
             reply: rtx,
         })
         .is_err()
@@ -127,10 +134,29 @@ fn uia_mta_loop(rx: mpsc::Receiver<SnapReq>) {
         }
 
         for req in rx {
-            let snapped = run_snap_cascade(&uia, &cache_req, req.x, req.y, &req.hint_label);
+            let snapped = run_snap_cascade(
+                &uia,
+                &cache_req,
+                req.x,
+                req.y,
+                &req.hint_label,
+                req.prefer_form_control,
+            );
             let _ = req.reply.send(snapped);
         }
     }
+}
+
+fn is_form_input_control(ct: i32) -> bool {
+    matches!(
+        ct,
+        x if x == UIA_EditControlTypeId.0
+            || x == UIA_ComboBoxControlTypeId.0
+            || x == UIA_SliderControlTypeId.0
+            || x == UIA_SpinnerControlTypeId.0
+            || x == UIA_CheckBoxControlTypeId.0
+            || x == UIA_RadioButtonControlTypeId.0
+    )
 }
 
 fn is_interactive_control(ct: i32) -> bool {
@@ -221,16 +247,26 @@ fn node_passes_area_cap(node: &CachedNode, win_area: i64, dpi_scale: f32) -> boo
     area > 16 && area <= cap.max(64_000)
 }
 
-fn name_match_bonus(node: &CachedNode, hint_tokens: &[String]) -> f32 {
+/// Returns a cost delta for candidate name/auto_id alignment against `hint_tokens`.
+/// - Token overlap -> negative bonus (up to `-35.0`).
+/// - Explicit non-empty unrelated control name/auto_id with zero overlap -> `+90.0` mismatch penalty
+///   (prevents e.g. `"STT Endpoint"` from snapping upward onto `"wake_word"`).
+/// - Unnamed controls (empty `name` and `auto_id`) -> `0.0` (neutral).
+fn name_match_cost_delta(node: &CachedNode, hint_tokens: &[String]) -> f32 {
     if hint_tokens.is_empty() {
         return 0.0;
     }
     let hay = format!("{} {}", normalize_token(&node.name), normalize_token(&node.auto_id));
-    if hay.trim().is_empty() {
+    let trimmed = hay.trim();
+    if trimmed.len() < 3 {
         return 0.0;
     }
-    let hits = hint_tokens.iter().filter(|t| hay.contains(t.as_str())).count();
-    (hits as f32 / hint_tokens.len() as f32) * 35.0
+    let hits = hint_tokens.iter().filter(|t| trimmed.contains(t.as_str())).count();
+    if hits > 0 {
+        -((hits as f32 / hint_tokens.len() as f32) * 35.0)
+    } else {
+        90.0
+    }
 }
 
 unsafe fn promote_or_accept(
@@ -281,6 +317,7 @@ unsafe fn run_snap_cascade(
     x: i32,
     y: i32,
     hint_label: &str,
+    prefer_form_control: bool,
 ) -> Option<SnapResult> {
     let pt = POINT { x, y };
     let dpi_scale = monitor_dpi_scale(pt);
@@ -288,13 +325,64 @@ unsafe fn run_snap_cascade(
     let hint_tokens = extract_target_tokens(hint_label);
 
     // Step 1 + 2: Direct hit + upward composite promotion
-    if let Ok(el) = unsafe { uia.ElementFromPointBuildCache(pt, cache_req) }
-        && let Some(node) = unsafe { promote_or_accept(uia, cache_req, el, win_area, dpi_scale) }
+    let direct_node = unsafe { uia.ElementFromPointBuildCache(pt, cache_req) }
+        .ok()
+        .and_then(|el| unsafe { promote_or_accept(uia, cache_req, el, win_area, dpi_scale) });
+
+    if let Some(ref node) = direct_node
+        && (!prefer_form_control || is_form_input_control(node.ct))
     {
-        return Some(to_snap_result(node, 1.0));
+        return Some(to_snap_result(node.clone(), 1.0));
     }
 
-    // Step 4: Bounded 8-ray ring probe (r1 = 16*s, r2 = 34*s) — NEVER unbounded FindAll!
+    // Step 1.5 (Form label -> input control promotion):
+    // When looking for a form field and the direct hit landed on a `<label>` text leaf (or empty
+    // margin next to it), probe strictly DOWNWARD (stacked form input below its label) and
+    // RIGHTWARD (inline slider/input beside its label). NEVER probe upward here — in stacked
+    // forms, what sits above a label is always the previous field's input!
+    if prefer_form_control {
+        let is_label_leaf = direct_node
+            .as_ref()
+            .is_some_and(|n| n.ct == UIA_TextControlTypeId.0 && n.rect.h <= (48.0 * dpi_scale) as i32);
+        let (down_x, down_base_y, right_base_x, right_cy) = if let Some(ref lbl) = direct_node
+            && is_label_leaf
+        {
+            (
+                (lbl.rect.x + (lbl.rect.w / 2).min((96.0 * dpi_scale) as i32)),
+                lbl.rect.y + lbl.rect.h,
+                lbl.rect.x + lbl.rect.w,
+                lbl.rect.y + lbl.rect.h / 2,
+            )
+        } else {
+            (x, y, x, y)
+        };
+
+        let s = dpi_scale;
+        let form_probes = [
+            // Downward into stacked <input>/<select>/<textarea> directly below label
+            POINT { x: down_x, y: down_base_y + (16.0 * s).round() as i32 },
+            POINT { x: down_x, y: down_base_y + (32.0 * s).round() as i32 },
+            POINT { x: down_x, y: down_base_y + (50.0 * s).round() as i32 },
+            // Rightward into inline slider/input/select on the same row
+            POINT { x: right_base_x + (36.0 * s).round() as i32, y: right_cy },
+            POINT { x: right_base_x + (96.0 * s).round() as i32, y: right_cy },
+            POINT { x: right_base_x + (180.0 * s).round() as i32, y: right_cy },
+        ];
+        for probe_pt in form_probes {
+            let Ok(el) = (unsafe { uia.ElementFromPointBuildCache(probe_pt, cache_req) }) else {
+                continue;
+            };
+            let Some(node) = (unsafe { promote_or_accept(uia, cache_req, el, win_area, dpi_scale) })
+            else {
+                continue;
+            };
+            if is_form_input_control(node.ct) {
+                return Some(to_snap_result(node, 0.94));
+            }
+        }
+    }
+
+    // Step 4: Bounded ring probe (r1 = 16*s, r2 = 34*s) — NEVER unbounded FindAll!
     let r1 = (16.0 * dpi_scale).round() as i32;
     let r2 = (34.0 * dpi_scale).round() as i32;
     let offsets = [
@@ -311,18 +399,39 @@ unsafe fn run_snap_cascade(
         let Some(node) = (unsafe { promote_or_accept(uia, cache_req, el, win_area, dpi_scale) }) else {
             continue;
         };
-        if !is_interactive_control(node.ct) {
+        let ok_type = if prefer_form_control {
+            is_form_input_control(node.ct)
+        } else {
+            is_interactive_control(node.ct)
+        };
+        if !ok_type {
             continue;
         }
         let cx = node.rect.x as f32 + node.rect.w as f32 * 0.5;
         let cy = node.rect.y as f32 + node.rect.h as f32 * 0.5;
         let dist = (cx - x as f32).hypot(cy - y as f32);
-        let cost = dist - name_match_bonus(&node, &hint_tokens);
+        let name_delta = name_match_cost_delta(&node, &hint_tokens);
+        // Penalize jumping upward onto a previous row's control when in form mode (unless name matches!)
+        let upward_penalty = if prefer_form_control && dy < 0 && name_delta >= 0.0 {
+            70.0
+        } else {
+            0.0
+        };
+        let cost = dist + name_delta + upward_penalty;
+        if cost >= 85.0 {
+            continue;
+        }
         if best.as_ref().is_none_or(|(bc, _)| cost < *bc) {
             best = Some((cost, node));
         }
     }
-    best.map(|(_, n)| to_snap_result(n, 0.88))
+    if let Some((_, n)) = best {
+        return Some(to_snap_result(n, 0.88));
+    }
+    // If we had a direct non-form interactive control (e.g. a button), keep it rather than dropping completely
+    direct_node
+        .filter(|n| is_interactive_control(n.ct))
+        .map(|n| to_snap_result(n, 0.85))
 }
 
 fn to_snap_result(node: CachedNode, score: f32) -> SnapResult {

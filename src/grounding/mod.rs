@@ -299,10 +299,13 @@ pub fn match_ocr_target(
     }
 
     // 3. Fallback: if multi-word label has one distinctive long token (e.g. a person's name >= 5 chars)
-    // and no full phrase matched, allow matching that unique proper token with strong similarity.
+    // and no full phrase matched, allow matching that unique proper token (skipping generic app name "sideline").
     if best.is_none()
         && tokens.len() >= 2
-        && let Some(longest) = tokens.iter().max_by_key(|t| t.chars().count())
+        && let Some(longest) = tokens
+            .iter()
+            .filter(|t| t.as_str() != "sideline")
+            .max_by_key(|t| t.chars().count())
         && longest.chars().count() >= 5
     {
         for (i, w) in words.iter().enumerate() {
@@ -360,6 +363,7 @@ mod tests {
             OcrWordBox { text: "Defaults".into(), x: 1940.0, y: 497.0, w: 72.0, h: 20.0 },
             OcrWordBox { text: "حفظ".into(), x: 600.0, y: 500.0, w: 40.0, h: 20.0 },
             OcrWordBox { text: "الإعدادات".into(), x: 646.0, y: 500.0, w: 80.0, h: 20.0 },
+            OcrWordBox { text: "Sideline".into(), x: 40.0, y: 20.0, w: 80.0, h: 24.0 },
         ];
 
         // STT typo "Vendana’s message" -> snaps dead-center on "Vandana"!
@@ -383,5 +387,7 @@ mod tests {
 
         // Missing element must return None (never false-lock!)
         assert!(match_ocr_target(&words, "Launch Nuclear Reactor", None, 3729.0).is_none());
+        // Generic "Sideline" header must NOT falsely match "Quick Ask Sideline" when "Quick Ask" isn't present!
+        assert!(match_ocr_target(&words, "Quick Ask Sideline", None, 3729.0).is_none());
     }
 }

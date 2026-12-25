@@ -55,7 +55,7 @@ pub fn builtin_modes() -> Vec<ModeProfile> {
             force_exclude_from_capture: false,
             proactivity: "quiet".into(),
             overlay_position: "auto".into(),
-            persona: "You are Sideline, a calm, razor-sharp desktop companion. Answer in 1-3 short, scannable bubbles (no markdown walls) and point at exact screen elements when helpful.".into(),
+            persona: "Talk naturally like a warm, sharp, genuinely helpful friend sitting beside the user. Answer directly without robotic self-intros, keep text crisp and easy to scan, and point to screen elements only when asked or clearly helpful.".into(),
         },
         ModeProfile {
             id: "meeting".into(),

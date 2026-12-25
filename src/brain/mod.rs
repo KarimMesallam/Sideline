@@ -48,6 +48,8 @@ pub struct AskRequest {
     pub retention: Option<String>,
     #[serde(default)]
     pub ttl_ms: Option<u64>,
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -164,6 +166,7 @@ impl BrainService {
                             clear_first: Some(true),
                             retention: None,
                             ttl_ms: None,
+                            source: Some("voice".into()),
                         });
                     });
                 }
@@ -647,22 +650,51 @@ impl BrainService {
         }
 
         let system_prompt = format!(
-            "{}\n\nYou are rendering directly onto the user's desktop via Sideline.\n\
-             Respond ONLY with valid compact JSON matching:\n\
-             {{\"bubbles\":[],\"pointers\":[],\"retention\":\"timed|until_next|until_dismissed\",\"speak\":\"optional 1-sentence spoken reply\"}}\n\
+            "Identity (share ONLY when asked — never open normal replies with \"I'm Sideline...\" or robotic slogans):\n\
+             - You are Sideline, an open-source, local-first AI desktop companion built by Karim Mesallam (getsideline.dev).\n\
+             - You run locally on the user's machine with privacy-first design (zero telemetry, local models by default).\n\
+             - Current capabilities: see the user's screen on demand, point to UI elements with click-through spatial callouts, answer questions conversationally, track open windows/apps, and listen/speak when enabled.\n\
+             - Current limitations (be honest if asked): you cannot click, type, scroll, or edit files autonomously yet — desktop actions are coming in a future release.\n\
+             Style:\n\
+             - Be warm, conversational, direct, and genuinely helpful — talk like a sharp teammate, never stiff, sycophantic, or salesy.\n\
+             - Be strictly grounded and never agree with a false premise: check `Runtime facts` before answering. For example, if the user typed a message (Quick Ask or Settings/API) and asks \"can you hear me?\", don't blindly say \"yeah\" — point out lightly that they typed this rather than speaking, and mention whether live microphone listening is currently on or off.\n\
+             - Active mode ({}): {}\n\n\
+             Output format — respond ONLY with valid compact JSON:\n\
+             {{\"bubbles\":[],\"pointers\":[],\"retention\":\"timed|until_next|until_dismissed\",\"speak\":\"\"}}\n\
              Rules:\n\
-             - Use `bubbles` ONLY when needed (plain text, no markdown). For short replies, use 1 single concise bubble — NEVER pad with 2 bubbles for a simple answer! For pure \"point to X\" / \"where is X\" requests where pointer callouts already answer the user, leave `bubbles` EMPTY (`[]`)!\n\
-             - Leave `pointers` EMPTY (`[]`) for general conversation, greetings, or non-spatial questions (e.g. \"can you hear me?\", \"what can you do?\"). ONLY populate `pointers` (`[{{\"rel_point\":[u,v],\"target_style\":\"beacon\",\"text\":\"short label\",\"style\":\"info\"}}]`) when the user explicitly asks to point/find/show/highlight something on screen or asks about specific visible UI elements.\n\
+             - Use `bubbles` ONLY when needed (plain text, no markdown). For normal replies, use 1 single concise bubble — NEVER pad with 2 bubbles for a simple answer! For pure \"point to X\" / \"where is X\" requests where pointer callouts already answer the user, leave `bubbles` EMPTY (`[]`)!\n\
+             - Leave `pointers` EMPTY (`[]`) for general conversation, greetings, or non-spatial questions. ONLY populate `pointers` (`[{{\"rel_point\":[u,v],\"target_style\":\"beacon\",\"text\":\"short label\",\"style\":\"info\"}}]`) when the user explicitly asks to point/find/show/highlight something on screen or asks about specific visible UI elements.\n\
              - When pointing to an input field, button, dropdown, chat message, or slider, set `text` to the exact visible label/name of the intended target and place `rel_point` at its exact geometric CENTER. Never claim \"there you go\" unless `pointers` contains coordinates!\n\
              - If the user corrects a previous pointer (e.g. \"you pointed at X, not Y\" or \"that is X\"), point ONLY to the original intended target Y — never point at the wrong item X the user is complaining about!\n\
              - Only describe or point to UI elements clearly visible in the CURRENT screenshot. If scrolled out of view or unreadable, explicitly say it is not visible and omit `pointers`.\n\
              - Choose `retention` (never assume reading is detected): `timed` for brief answers or quick single-target pointer lookups so they fade cleanly after ~15s, `until_next` for longer explanations or multi-pointer tours, `until_dismissed` for warnings, errors, checklists, or multi-step instructions.\n\
              - Coordinates in `rel_point` [u,v] or `rel_rect` [u1,v1,u2,v2] are normalized 0.0..1.0 of the provided image (omit `window`).",
-            profile.persona
+            profile.name, profile.persona
         );
+
+        let audio_st = self.audio.status();
+        let channel_desc = match req.source.as_deref() {
+            Some("voice") => "spoken via live microphone (voice)",
+            Some("quick_ask") => "typed text (Quick Ask bar — NOT spoken)",
+            _ => "typed text (Settings/API — NOT spoken)",
+        };
+        let mic_desc = if audio_st.enabled && audio_st.mic_active {
+            format!("ON and actively listening (wake word: \"{}\")", audio_st.wake_word)
+        } else if audio_st.enabled {
+            format!("enabled in settings (wake word: \"{}\", mic standby)", audio_st.wake_word)
+        } else {
+            "OFF (microphone listening is currently disabled)".to_string()
+        };
 
         let nonce = &generate_session_token()[..16];
         let mut user_payload = String::new();
+        user_payload.push_str(&format!(
+            "Runtime facts (ground truth — never contradict):\n\
+             - Input channel for this message: {channel_desc}\n\
+             - Live microphone listening: {mic_desc}\n\
+             - Screenshot attached this turn: {}\n\n",
+            if frame_b64.is_some() { "yes" } else { "no" }
+        ));
         if !timeline.is_empty() {
             user_payload.push_str(&wrap_untrusted_observation(nonce, "screen_timeline", &timeline));
             user_payload.push('\n');
@@ -844,8 +876,17 @@ impl BrainService {
             let diag = ((vscreen.w as f32).hypot(vscreen.h as f32)).max(1000.0);
             let can_gpu_ground = !cfg.grounder_base_url.trim().is_empty()
                 && check_egress_allowed(&cfg.grounder_base_url, hosted_cloud_opt_in).is_ok();
+            let q_low = query.to_ascii_lowercase();
+            let query_wants_form = [
+                "input", "field", "slider", "dropdown", "select", "textbox", "text box", "checkbox",
+            ]
+            .iter()
+            .any(|kw| q_low.contains(kw));
+            let mut gpu_calls = 0usize;
 
-            for ptr in reply.pointers.iter_mut().take(3) {
+            // Run fast CPU Tier-2 OCR + Tier-1 UIA across ALL pointers (up to 12),
+            // while capping slow GPU UI-Venus fallback calls at <= 3 per turn!
+            for ptr in reply.pointers.iter_mut().take(12) {
                 let lbl = if !ptr.text.trim().is_empty() {
                     ptr.text.trim().to_string()
                 } else if !ptr.title.trim().is_empty() {
@@ -853,6 +894,23 @@ impl BrainService {
                 } else {
                     query.clone()
                 };
+                #[cfg(windows)]
+                let prefer_form = query_wants_form || {
+                    let ll = lbl.to_ascii_lowercase();
+                    ll.contains("input")
+                        || ll.contains("field")
+                        || ll.contains("slider")
+                        || ll.contains("dropdown")
+                        || ll.contains("url")
+                        || ll.contains("key")
+                        || ll.contains("model")
+                        || ll.contains("shortcut")
+                        || ll.contains("hotkey")
+                        || ll.contains("endpoint")
+                        || ll.contains("word")
+                };
+                #[cfg(not(windows))]
+                let _ = query_wants_form;
                 let old_pt = ptr.rel_point;
                 #[cfg(windows)]
                 let hint_xy = old_pt.map(|p| {
@@ -892,8 +950,10 @@ impl BrainService {
                 // Signal 2: Dedicated GPU Grounder (UI-Venus-1.5-8B :8083) when OCR didn't find a text match
                 if !ocr_snapped
                     && can_gpu_ground
+                    && gpu_calls < 3
                     && let Some(ref b64) = frame_b64
                 {
+                    gpu_calls += 1;
                     let tg_one = Instant::now();
                     match refine_pointer_with_grounder(
                         &cfg.grounder_base_url,
@@ -948,13 +1008,12 @@ impl BrainService {
                     let sx = (vscreen.x as f32 + cur_pt[0] * vscreen.w as f32).round() as i32;
                     let sy = (vscreen.y as f32 + cur_pt[1] * vscreen.h as f32).round() as i32;
                     let t_uia = Instant::now();
-                    if let Some(uia_hit) = crate::grounding::uia::snap_point_uia(sx, sy, &lbl) {
+                    if let Some(uia_hit) = crate::grounding::uia::snap_point_uia(sx, sy, &lbl, prefer_form) {
                         let nu = ((uia_hit.screen_x - vscreen.x as f32) / vscreen.w.max(1) as f32).clamp(0.0, 1.0);
                         let nv = ((uia_hit.screen_y - vscreen.y as f32) / vscreen.h.max(1) as f32).clamp(0.0, 1.0);
                         let shift_px = (uia_hit.screen_x - sx as f32).hypot(uia_hit.screen_y - sy as f32);
-                        // Only apply UIA snap when OCR didn't already lock a narrow text line inside a huge row,
-                        // or when the UIA control is compact (<= 420px wide & <= 140px tall)!
-                        let compact_ctrl = uia_hit.rect.w <= 420 && uia_hit.rect.h <= 140;
+                        // Allow wider form controls (up to 680px wide, e.g. URL/API inputs!) while still blocking huge panes
+                        let compact_ctrl = uia_hit.rect.w <= 680 && uia_hit.rect.h <= 140;
                         if !ocr_snapped || compact_ctrl {
                             ptr.rel_point = Some([nu, nv]);
                             if uia_hit.rect.w <= 720 && uia_hit.rect.h <= 220 {
@@ -1241,11 +1300,19 @@ pub fn should_attach_screen(query: &str, req_attach: bool, cfg_include: bool) ->
         "do you hear me",
         "who are you",
         "what are you",
+        "who built",
+        "who made",
+        "who created",
+        "who developed",
+        "open source",
         "general purpose",
         "about yourself",
         "what can you do",
         "what can you help",
         "how do you work",
+        "how are you",
+        "how's it going",
+        "hows it going",
         "great job",
         "good job",
         "answer with bubbles",
@@ -1641,6 +1708,7 @@ mod tests {
                 clear_first: None,
                 retention: None,
                 ttl_ms: None,
+                source: None,
             })
             .unwrap_err();
         assert!(err.contains("Hosted cloud route blocked"), "unexpected err: {err}");
