@@ -154,14 +154,18 @@ impl BrainService {
         svc.log_event("BOOT", "info", "Sideline brain orchestrator ready");
 
         // Wire AudioService wake-word / utterance callback directly into BrainService!
+        // Serialize voice dispatches via `voice_turn_lock` so rapid follow-ups run in clean FIFO order.
         let svc_q = Arc::clone(&svc);
         let svc_p = Arc::clone(&svc);
+        let voice_turn_lock = Arc::new(Mutex::new(()));
         svc.audio.set_callbacks(
             Arc::new(move |speaker, query| {
                 if speaker == "You" {
                     svc_q.log_event("WAKE", "info", format!("Voice query dispatched ({} chars): {}", query.chars().count(), query));
                     let s = Arc::clone(&svc_q);
+                    let turn_lock = Arc::clone(&voice_turn_lock);
                     std::thread::spawn(move || {
+                        let _guard = turn_lock.lock().unwrap_or_else(|e| e.into_inner());
                         let _ = s.ask(AskRequest {
                             query,
                             attach_screen: true,
@@ -1575,6 +1579,7 @@ pub fn should_attach_screen(query: &str, req_attach: bool, cfg_include: bool) ->
         "hows it going",
         "great job",
         "good job",
+        "amazing",
         "perfect",
         "awesome",
         "nice",
@@ -1735,12 +1740,19 @@ pub fn classify_reply_retention(
         || reply.bubbles.len() >= 3
         || has_multi_step;
 
-    // 3. Respect explicit LLM retention hint (with safety floor so warnings/multi-step don't auto-vanish).
+    let short_casual_bubble = reply.pointers.is_empty()
+        && reply.bubbles.len() <= 1
+        && combined.chars().count() <= 160;
+
+    // 3. Respect explicit LLM retention hint (with safety floor so warnings/multi-step don't auto-vanish,
+    //    AND guard so short casual replies like "Amazing." never accidentally pin themselves forever!).
     if let Some(raw) = reply.retention.as_deref().map(str::trim).filter(|s| !s.is_empty())
         && let Ok(llm_r) = parse_retention(raw)
     {
         let final_r = if requires_ack && llm_r == Retention::Timed {
             Retention::UntilDismissed
+        } else if !requires_ack && short_casual_bubble && llm_r == Retention::UntilDismissed {
+            Retention::Timed
         } else {
             llm_r
         };

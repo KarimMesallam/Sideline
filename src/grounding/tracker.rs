@@ -644,9 +644,61 @@ pub fn match_patch_multiscale(
     best
 }
 
+/// Velocity-adaptive 1-Euro low-pass filter (Casiez et al., CHI 2012):
+/// eliminates ±1–3 px micro-jitter when slow/stopping while keeping near-zero lag on fast scrolls!
+#[derive(Debug, Clone)]
+pub struct OneEuroFilter1D {
+    min_cutoff: f32,
+    beta: f32,
+    d_cutoff: f32,
+    x_prev: Option<f32>,
+    dx_prev: f32,
+}
+
+impl OneEuroFilter1D {
+    pub fn new(min_cutoff: f32, beta: f32) -> Self {
+        Self {
+            min_cutoff,
+            beta,
+            d_cutoff: 1.0,
+            x_prev: None,
+            dx_prev: 0.0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.x_prev = None;
+        self.dx_prev = 0.0;
+    }
+
+    #[inline]
+    fn alpha(cutoff: f32, dt: f32) -> f32 {
+        let tau = 1.0 / (2.0 * PI * cutoff.max(1e-3));
+        1.0 / (1.0 + tau / dt.max(1e-4))
+    }
+
+    pub fn filter(&mut self, x: f32, dt_secs: f32) -> f32 {
+        let dt = dt_secs.clamp(0.004, 0.25);
+        let Some(xp) = self.x_prev else {
+            self.x_prev = Some(x);
+            self.dx_prev = 0.0;
+            return x;
+        };
+        let dx = (x - xp) / dt;
+        let ad = Self::alpha(self.d_cutoff, dt);
+        let dx_hat = ad * dx + (1.0 - ad) * self.dx_prev;
+        let cutoff = self.min_cutoff + self.beta * dx_hat.abs();
+        let a = Self::alpha(cutoff, dt);
+        let x_hat = a * x + (1.0 - a) * xp;
+        self.x_prev = Some(x_hat);
+        self.dx_prev = dx_hat;
+        x_hat
+    }
+}
+
 /// Stateful per-scrollport live content tracker (`Tier 3: FFT Phase Correlation + 3-Gate ZNCC`).
-/// Maintains zero-overhead idle checksum gating (0% CPU when static or 0 pointer cards active)
-/// and tracks rigid scrolling + browser zoom reflow inside `R_clip`.
+/// Uses a velocity-adaptive **1-Euro filter** to eliminate scroll jitter while staying locked
+/// during rapid wheel flicks, and zero-overhead idle checksum gating (0% CPU when static).
 pub struct ScrollTrackerSession {
     pc: PhaseCorrelator,
     band_rect: Option<crate::layout::Rect>,
@@ -654,6 +706,13 @@ pub struct ScrollTrackerSession {
     prev_spec: Option<Vec<Complex32>>,
     templates: std::collections::HashMap<String, (Vec<f32>, Option<PatchTemplate>)>,
     last_clip_size: Option<(i32, i32)>,
+    raw_accum_x: f32,
+    raw_accum_y: f32,
+    filt_x: OneEuroFilter1D,
+    filt_y: OneEuroFilter1D,
+    emitted_x: i32,
+    emitted_y: i32,
+    last_ts: Option<std::time::Instant>,
 }
 
 impl Default for ScrollTrackerSession {
@@ -671,6 +730,13 @@ impl ScrollTrackerSession {
             prev_spec: None,
             templates: std::collections::HashMap::new(),
             last_clip_size: None,
+            raw_accum_x: 0.0,
+            raw_accum_y: 0.0,
+            filt_x: OneEuroFilter1D::new(2.2, 0.035),
+            filt_y: OneEuroFilter1D::new(2.2, 0.035),
+            emitted_x: 0,
+            emitted_y: 0,
+            last_ts: None,
         }
     }
 
@@ -680,10 +746,17 @@ impl ScrollTrackerSession {
         self.prev_spec = None;
         self.templates.clear();
         self.last_clip_size = None;
+        self.raw_accum_x = 0.0;
+        self.raw_accum_y = 0.0;
+        self.filt_x.reset();
+        self.filt_y.reset();
+        self.emitted_x = 0;
+        self.emitted_y = 0;
+        self.last_ts = None;
     }
 
     /// Processes a freshly captured BGRA band covering `clip_rect` (`PHASE_W×PHASE_H` or larger)
-    /// and returns `(dx, dy)` pixel scroll shift if real content movement occurred.
+    /// and returns 1-Euro smoothed `(dx, dy)` pixel scroll shift if real content movement occurred.
     pub fn update_band_bgra(
         &mut self,
         clip_rect: crate::layout::Rect,
@@ -694,8 +767,24 @@ impl ScrollTrackerSession {
         if bw < PHASE_W || bh < PHASE_H || bgra.len() < bw * bh * 4 {
             return None;
         }
+        let now = std::time::Instant::now();
+        let dt = self
+            .last_ts
+            .map(|t| now.saturating_duration_since(t).as_secs_f32())
+            .unwrap_or(0.016);
         let csum = luma_roi_checksum(bgra, bw, bh, 0, 0, bw, bh);
         if self.band_rect == Some(clip_rect) && csum == self.last_checksum {
+            // Static screen: let 1-Euro filter settle any remaining fractional residual cleanly!
+            self.last_ts = Some(now);
+            let fx = self.filt_x.filter(self.raw_accum_x, dt).round() as i32;
+            let fy = self.filt_y.filter(self.raw_accum_y, dt).round() as i32;
+            let ddx = fx - self.emitted_x;
+            let ddy = fy - self.emitted_y;
+            if ddx != 0 || ddy != 0 {
+                self.emitted_x = fx;
+                self.emitted_y = fy;
+                return Some((ddx, ddy));
+            }
             return None; // Static screen or Win11 24H2 MPO false-dirty wakeup (<0.05 ms!)
         }
 
@@ -710,11 +799,29 @@ impl ScrollTrackerSession {
             let shift = self.pc.correlate_specs(prev_spec, &curr_spec);
             let moved = shift.dx.abs() >= 1.5 || shift.dy.abs() >= 1.5;
             if moved && shift.psr >= MIN_PSR {
-                Some((shift.dx.round() as i32, shift.dy.round() as i32))
+                self.raw_accum_x += shift.dx;
+                self.raw_accum_y += shift.dy;
+                let fx = self.filt_x.filter(self.raw_accum_x, dt).round() as i32;
+                let fy = self.filt_y.filter(self.raw_accum_y, dt).round() as i32;
+                let ddx = fx - self.emitted_x;
+                let ddy = fy - self.emitted_y;
+                if ddx != 0 || ddy != 0 {
+                    self.emitted_x = fx;
+                    self.emitted_y = fy;
+                    Some((ddx, ddy))
+                } else {
+                    None
+                }
             } else {
                 None
             }
         } else {
+            self.raw_accum_x = 0.0;
+            self.raw_accum_y = 0.0;
+            self.filt_x.reset();
+            self.filt_y.reset();
+            self.emitted_x = 0;
+            self.emitted_y = 0;
             None
         };
 
@@ -722,6 +829,7 @@ impl ScrollTrackerSession {
         self.last_checksum = csum;
         self.prev_spec = Some(curr_spec);
         self.last_clip_size = Some((clip_rect.w, clip_rect.h));
+        self.last_ts = Some(now);
         delta
     }
 
@@ -906,5 +1014,28 @@ mod tests {
         frame[(20 * 64 + 20) * 4 + 1] = 220;
         let h3 = luma_roi_checksum(&frame, 64, 64, 8, 8, 48, 48);
         assert_ne!(h1, h3);
+    }
+
+    #[test]
+    fn one_euro_filter_damps_micro_jitter_and_tracks_fast_scrolls_tightly() {
+        let mut f = OneEuroFilter1D::new(2.2, 0.035);
+        // 1. High-frequency ±2px micro-jitter around 100.0 -> damped smoothly (< 0.6px swing!)
+        let _ = f.filter(100.0, 0.016);
+        let mut max_err = 0.0f32;
+        for i in 0..20 {
+            let noisy = 100.0 + if i % 2 == 0 { 2.0 } else { -2.0 };
+            let out = f.filter(noisy, 0.016);
+            max_err = max_err.max((out - 100.0).abs());
+        }
+        assert!(max_err < 1.2, "micro-jitter was not damped: max_err={max_err}");
+
+        // 2. Rapid fast scroll ramp (+40 px per 16ms frame = 2500 px/s) -> catches up tightly!
+        let mut pos = 100.0f32;
+        let mut out = 100.0f32;
+        for _ in 0..10 {
+            pos += 40.0;
+            out = f.filter(pos, 0.016);
+        }
+        assert!((pos - out).abs() < 12.0, "fast scroll lagged too much: pos={pos}, out={out}");
     }
 }

@@ -788,7 +788,8 @@ impl OverlayState {
     }
 
     /// Applies a live content-scroll delta `(dx, dy)` (from Tier-3 FFT/ZNCC tracker) to a tracked
-    /// pointer annotation, triggering immediate 0%-lag repositioning and 4-way edge pinning.
+    /// pointer annotation, translating its locked card placement smoothly (no side-flipping jitter!)
+    /// with immediate 0%-lag repositioning and 4-way edge pinning.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn apply_scroll_delta(&mut self, ann_id: &str, dx: i32, dy: i32) -> bool {
         if dx == 0 && dy == 0 {
@@ -799,7 +800,14 @@ impl OverlayState {
         };
         ann.rel_target.x = ann.rel_target.x.saturating_add(dx);
         ann.rel_target.y = ann.rel_target.y.saturating_add(dy);
-        ann.locked_focal = None;
+        if let Some((_, ref mut pl)) = ann.locked_focal {
+            pl.card_rect.x = pl.card_rect.x.saturating_add(dx);
+            pl.card_rect.y = pl.card_rect.y.saturating_add(dy);
+            pl.arrow_from[0] = pl.arrow_from[0].saturating_add(dx);
+            pl.arrow_from[1] = pl.arrow_from[1].saturating_add(dy);
+            pl.arrow_to[0] = pl.arrow_to[0].saturating_add(dx);
+            pl.arrow_to[1] = pl.arrow_to[1].saturating_add(dy);
+        }
         ann.rigid_snap = true;
         true
     }
@@ -1386,14 +1394,42 @@ impl OverlayState {
                 continue;
             }
 
-            let target_wa = if let Some(h) = self.annotations[idx].hwnd {
+            let (target_wa, preview_pin) = if let Some(h) = self.annotations[idx].hwnd {
                 let wi = win_cache.entry(h).or_insert_with(|| plat.window_info(h));
-                plat.monitor_work_area(wi.rect)
+                let wr = wi.rect;
+                let pin = if let Some(cr_rel) = self.annotations[idx].clip_rect_rel {
+                    let raw_t = Rect::new(
+                        wr.x.saturating_add(self.annotations[idx].rel_target.x),
+                        wr.y.saturating_add(self.annotations[idx].rel_target.y),
+                        self.annotations[idx].rel_target.w.max(1),
+                        self.annotations[idx].rel_target.h.max(1),
+                    );
+                    let clip_abs = Rect::new(
+                        wr.x.saturating_add(cr_rel.x),
+                        wr.y.saturating_add(cr_rel.y),
+                        cr_rel.w,
+                        cr_rel.h,
+                    );
+                    clip_target_to_scrollport(raw_t, clip_abs).1
+                } else {
+                    ScrollEdgePin::None
+                };
+                (plat.monitor_work_area(wr), pin)
             } else {
-                plat.monitor_work_area(self.annotations[idx].rel_target)
+                let pin = if let Some(clip) = self.annotations[idx].clip_rect_rel {
+                    clip_target_to_scrollport(self.annotations[idx].rel_target, clip).1
+                } else {
+                    ScrollEdgePin::None
+                };
+                (plat.monitor_work_area(self.annotations[idx].rel_target), pin)
             };
+            // Measure card using the effective rendered title (including "↑ Scrolled out of view" badge!)
+            // so out-of-view cards grow cleanly and NEVER clip their body text!
+            let eff_measure_title = preview_pin
+                .badge_text()
+                .unwrap_or(self.annotations[idx].title.as_str());
             let (eff_sz, card_size) = self.fit_card_to_screen(
-                &self.annotations[idx].title,
+                eff_measure_title,
                 &self.annotations[idx].text,
                 &self.annotations[idx].kind,
                 self.annotations[idx].fixed_width,
@@ -1421,27 +1457,23 @@ impl OverlayState {
                         false
                     };
                     let pl = if locked_clear
-                        && let Some((old_sz, ref old_pl)) = ann.locked_focal
+                        && let Some((_, ref old_pl)) = ann.locked_focal
                     {
-                        if old_sz == card_size {
-                            old_pl.clone()
-                        } else {
-                            let grown = clamp_rect(
-                                Rect::new(old_pl.card_rect.x, old_pl.card_rect.y, card_size.0, card_size.1),
-                                work_area,
-                                14,
-                            );
-                            let (pf, pt) = compute_leader_points(grown, target_rect);
-                            let updated = Placement {
-                                card_rect: grown,
-                                side: old_pl.side.clone(),
-                                arrow_from: pf,
-                                arrow_to: pt,
-                                uses_leader: true,
-                            };
-                            ann.locked_focal = Some((card_size, updated.clone()));
-                            updated
-                        }
+                        let clamped = clamp_rect(
+                            Rect::new(old_pl.card_rect.x, old_pl.card_rect.y, card_size.0, card_size.1),
+                            work_area,
+                            14,
+                        );
+                        let (pf, pt) = compute_leader_points(clamped, target_rect);
+                        let updated = Placement {
+                            card_rect: clamped,
+                            side: old_pl.side.clone(),
+                            arrow_from: pf,
+                            arrow_to: pt,
+                            uses_leader: true,
+                        };
+                        ann.locked_focal = Some((card_size, updated.clone()));
+                        updated
                     } else {
                         let busy = plat.sample_visual_busy_grid(work_area);
                         if busy.is_none() && desktop_wins.is_none() {
@@ -2778,16 +2810,21 @@ mod tests {
         st.recompute_scene(&plat);
         assert_eq!(st.solved[0].scroll_pin, "");
         assert_eq!(st.solved[0].pin_badge, None);
+        let h_visible = st.solved[0].placement.as_ref().unwrap().card_rect.h;
 
         // Scroll content UP by 220 px -> target moves from y=300 to y=80 (above clip.y=160)
         assert!(st.apply_scroll_delta("tracked-field", 0, -220));
         st.recompute_scene(&plat);
         assert_eq!(st.solved[0].scroll_pin, "top");
         assert_eq!(st.solved[0].pin_badge, Some("↑ Scrolled out of view"));
+        // Card MUST grow vertically to fit the "↑ Scrolled out of view" kicker cleanly (zero clipping!)
+        let pl_r = st.solved[0].placement.as_ref().unwrap().card_rect;
+        assert!(pl_r.h > h_visible, "out-of-view card must grow for badge ({} vs {})", pl_r.h, h_visible);
+        assert!(pl_r.y >= 10, "out-of-view card must stay fully inside work area: {:?}", pl_r);
         // Rigid snap: anim_card matches placement.card_rect with ZERO spring lag!
-        let pl_r = st.solved[0].placement.as_ref().unwrap().card_rect.to_arr();
+        let pl_arr = pl_r.to_arr();
         let anim = st.solved[0].anim_card.unwrap();
-        assert!((anim[0] - pl_r[0] as f64).abs() < 0.01 && (anim[1] - pl_r[1] as f64).abs() < 0.01);
+        assert!((anim[0] - pl_arr[0] as f64).abs() < 0.01 && (anim[1] - pl_arr[1] as f64).abs() < 0.01);
 
         // Scroll back DOWN by 220 px -> cleanly re-enters scrollport!
         assert!(st.apply_scroll_delta("tracked-field", 0, 220));

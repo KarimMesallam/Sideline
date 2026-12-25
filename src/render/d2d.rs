@@ -1959,6 +1959,7 @@ fn spawn_content_scroll_tracker(
             use crate::sense::dxgi::capture_region_bgra_native;
             let mut session = ScrollTrackerSession::new();
             let mut seeded_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut hot_scroll_ticks: u32 = 0;
 
             loop {
                 // Snapshot tracked pointers that have an active scrollport `clip_rect_rel`
@@ -2070,9 +2071,13 @@ fn spawn_content_scroll_tracker(
                 }
 
                 if any_moved {
+                    hot_scroll_ticks = 20; // stay at smooth 60 Hz (16 ms) for ~320 ms while scrolling!
                     (on_dirty)();
+                } else {
+                    hot_scroll_ticks = hot_scroll_ticks.saturating_sub(1);
                 }
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                let sleep_ms = if hot_scroll_ticks > 0 { 16 } else { 45 };
+                std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
             }
         });
 }
