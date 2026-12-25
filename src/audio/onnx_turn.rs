@@ -55,6 +55,22 @@ pub fn resolve_models_dir() -> Option<PathBuf> {
     None
 }
 
+/// Returns the canonical Tier-1/Tier-2 models directory path (even if not yet created).
+pub fn default_models_dir() -> PathBuf {
+    if let Some(existing) = resolve_models_dir() {
+        return existing;
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA")
+        && !local.trim().is_empty()
+    {
+        return PathBuf::from(local).join("sideline").join("models");
+    }
+    crate::config::VisualConfig::default_path()
+        .parent()
+        .map(|p| p.join("models"))
+        .unwrap_or_else(|| PathBuf::from("models"))
+}
+
 /// Initializes the shared `onnxruntime` dynamic library once (zero binary bloat!).
 pub fn ort_environment() -> Option<&'static Environment> {
     ORT_ENV

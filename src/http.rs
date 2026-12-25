@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 const SETTINGS_HTML: &str = include_str!("settings.html");
+const WELCOME_HTML: &str = include_str!("welcome.html");
 const TOKEN_PLACEHOLDER: &str = "__SIDELINE_SESSION_TOKEN__";
 
 pub fn token_file_path(port: u16) -> PathBuf {
@@ -143,7 +144,7 @@ fn validate_loopback_request(
     if method == "OPTIONS" {
         return Ok(());
     }
-    if method == "GET" && (path == "/" || path == "/settings") {
+    if method == "GET" && (path == "/" || path == "/settings" || path == "/welcome") {
         return Ok(());
     }
     let Some(tok) = token_hdr.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -341,6 +342,10 @@ fn handle_conn(
 
     if method == "GET" && (path == "/" || path == "/settings") {
         let html = SETTINGS_HTML.replace(TOKEN_PLACEHOLDER, expected_token);
+        return write_resp(&mut stream, 200, "text/html; charset=utf-8", html.as_bytes());
+    }
+    if method == "GET" && path == "/welcome" {
+        let html = WELCOME_HTML.replace(TOKEN_PLACEHOLDER, expected_token);
         return write_resp(&mut stream, 200, "text/html; charset=utf-8", html.as_bytes());
     }
 

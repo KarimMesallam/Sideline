@@ -61,8 +61,11 @@ fn main() {
         "windows" => print_json(LoopbackClient::new(port).request("GET", "/windows", None)),
         "scene" => print_json(LoopbackClient::new(port).request("GET", "/debug/scene", None)),
         "health" => print_json(LoopbackClient::new(port).request("GET", "/health", None)),
+        "doctor" => cmd_doctor(port),
+        "uninstall" => cmd_uninstall(port, tail),
         "shutdown" => print_json(LoopbackClient::new(port).request("POST", "/shutdown", Some(&json!({})))),
         "settings" => cmd_open_settings(port),
+        "welcome" => cmd_open_url(&format!("http://127.0.0.1:{port}/welcome")),
         #[cfg(windows)]
         "synth-wav" => (|| -> Result<(), String> {
             if tail.len() < 2 {
@@ -91,7 +94,7 @@ fn main() {
 
 fn print_help() {
     println!(
-        "sideline {}\n\nUsage:\n  sideline serve [--port 18901] [--open]      Run click-through overlay daemon + tray + /settings UI\n  sideline mcp [--port 18901]                 Run stdio JSON-RPC 2.0 MCP server for LLMs\n  sideline say --text <msg> [--thread ID] [--title T] [--position auto|top-right|...] [--style info|action|warn|danger]\n  sideline point --text <msg> [--title T] [--window active|name] [--focal x,y] [--rel u,v] [--rel-rect u1,v1,u2,v2] [--target-style auto|beacon|ring|underline|none]\n  sideline status --state idle|listening|thinking|speaking|paused [--mode ambient] [--text msg] [--level 0.6]\n  sideline stream --id <id> --append <chunk>\n  sideline clear [--id <id> | --thread <name>]\n  sideline ack [--id <id> | --thread <name> | --pinned]\n  sideline windows | fonts | scene | health | settings | shutdown",
+        "sideline {}\n\nUsage:\n  sideline serve [--port 18901] [--open]      Run click-through overlay daemon + tray + /settings UI\n  sideline mcp [--port 18901]                 Run stdio JSON-RPC 2.0 MCP server for LLMs\n  sideline say --text <msg> [--thread ID] [--title T] [--position auto|top-right|...] [--style info|action|warn|danger]\n  sideline point --text <msg> [--title T] [--window active|name] [--focal x,y] [--rel u,v] [--rel-rect u1,v1,u2,v2] [--target-style auto|beacon|ring|underline|none]\n  sideline status --state idle|listening|thinking|speaking|paused [--mode ambient] [--text msg] [--level 0.6]\n  sideline stream --id <id> --append <chunk>\n  sideline clear [--id <id> | --thread <name>]\n  sideline ack [--id <id> | --thread <name> | --pinned]\n  sideline doctor [--port 18901]              Print redacted zero-PII diagnostic JSON report\n  sideline uninstall [--purge-models] [--yes] Cleanly remove config, tokens, secrets & optional models\n  sideline windows | fonts | scene | health | welcome | settings | shutdown",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -287,18 +290,184 @@ fn cmd_ack(port: u16, args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_open_settings(port: u16) -> Result<(), String> {
-    let url = format!("http://127.0.0.1:{port}/settings");
+    cmd_open_url(&format!("http://127.0.0.1:{port}/settings"))
+}
+
+fn cmd_open_url(url: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("cmd").args(["/C", "start", "", &url]).spawn();
+        let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(&url).spawn();
+        let _ = std::process::Command::new("open").arg(url).spawn();
     }
     #[cfg(target_os = "linux")]
     {
-        println!("Open Sideline settings in browser: {url}");
+        println!("Open Sideline in browser: {url}");
+    }
+    Ok(())
+}
+
+/// Builds a strictly redacted, zero-PII diagnostic report (`sideline doctor`).
+/// NEVER includes raw transcripts, OCR text, screenshots, window titles, queries, or secrets.
+fn build_doctor_report(port: u16, cfg_path: &std::path::Path) -> Value {
+    let cfg_exists = cfg_path.exists();
+    let cfg = VisualConfig::load_from(cfg_path);
+    let exe_meta = std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::metadata(&p).ok().map(|m| (p, m.len())));
+    let model_dir = crate::audio::onnx_turn::default_models_dir();
+    let check_asset = |p: std::path::PathBuf| -> Value {
+        match std::fs::metadata(&p) {
+            Ok(m) => json!({ "present": true, "bytes": m.len() }),
+            Err(_) => json!({ "present": false, "bytes": 0 }),
+        }
+    };
+    let exe_dir = exe_meta
+        .as_ref()
+        .and_then(|(p, _)| p.parent().map(std::path::PathBuf::from))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+
+    let client = LoopbackClient::new(port);
+    let health = client.request("GET", "/health", None).ok();
+    let audio = client.request("GET", "/audio/status", None).ok();
+    let brain = client.request("GET", "/brain/status", None).ok();
+
+    let daemon_online = health.is_some();
+    let sense_redacted = health.as_ref().and_then(|h| h.get("sense")).map(|s| {
+        json!({
+            "mode": s.get("mode"),
+            "paused": s.get("paused"),
+            "privacy_blocked": s.get("privacy_blocked"),
+            "drm_blackout": s.get("drm_blackout"),
+            "activity": s.get("activity"),
+            "sessions": s.get("sessions"),
+            "keyframes": s.get("keyframes"),
+            "ram_bytes": s.get("ram_bytes"),
+            "max_ram_bytes": s.get("max_ram_bytes"),
+        })
+    });
+    let audio_redacted = audio.as_ref().and_then(|a| a.get("audio")).map(|a| {
+        json!({
+            "enabled": a.get("enabled"),
+            "mic_active": a.get("mic_active"),
+            "mic_muted": a.get("mic_muted"),
+            "loopback_enabled": a.get("loopback_enabled"),
+            "voice_state": a.get("voice_state"),
+            "aec3_active": a.get("aec3_active"),
+            "silero_vad_active": a.get("silero_vad_active"),
+            "smart_turn_active": a.get("smart_turn_active"),
+        })
+    });
+    let brain_redacted = brain.as_ref().map(|b| {
+        json!({
+            "endpoint_class": b.get("endpoint_class"),
+            "hosted_cloud_opt_in": b.get("hosted_cloud_opt_in"),
+            "has_api_key": b.get("has_api_key"),
+            "secret_backend": b.get("secret_backend"),
+            "model": b.get("config").and_then(|c| c.get("model")),
+            "grounder_model": b.get("config").and_then(|c| c.get("grounder_model")),
+            "history_turns": b.get("history_turns"),
+        })
+    });
+
+    json!({
+        "ok": true,
+        "redacted": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "exe_bytes": exe_meta.as_ref().map(|(_, sz)| *sz).unwrap_or(0),
+        "config": {
+            "exists": cfg_exists,
+            "schema_version": cfg.schema_version,
+            "onboarding_completed": cfg.onboarding_completed,
+            "sense_mode": cfg.sense_mode,
+            "exclude_from_capture": cfg.exclude_from_capture,
+            "quick_ask_hotkey": cfg.quick_ask_hotkey,
+            "privacy_exclusions_count": cfg.privacy_exclusions.len(),
+            "consent": cfg.consent,
+        },
+        "onnx_assets": {
+            "onnxruntime_dll": check_asset(exe_dir.join("onnxruntime.dll")),
+            "silero_vad_onnx": check_asset(model_dir.join("silero_vad.onnx")),
+            "smart_turn_onnx": check_asset(model_dir.join("smart-turn-v3.2-cpu.onnx")),
+        },
+        "daemon_online": daemon_online,
+        "daemon_annotations": health.as_ref().and_then(|h| h.get("annotations")),
+        "sense": sense_redacted,
+        "audio": audio_redacted,
+        "brain": brain_redacted,
+    })
+}
+
+fn cmd_doctor(port: u16) -> Result<(), String> {
+    let report = build_doctor_report(port, &VisualConfig::default_path());
+    println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+    Ok(())
+}
+
+fn execute_clean_uninstall(
+    cfg_dir: &std::path::Path,
+    token_path: &std::path::Path,
+    models_dir: &std::path::Path,
+    purge_models: bool,
+    apply: bool,
+) -> Value {
+    let mut targets: Vec<std::path::PathBuf> = Vec::new();
+    if token_path.exists() {
+        targets.push(token_path.to_path_buf());
+    }
+    if cfg_dir.exists() {
+        targets.push(cfg_dir.to_path_buf());
+    }
+    if purge_models && models_dir.exists() {
+        targets.push(models_dir.to_path_buf());
+    }
+    let mut removed = Vec::new();
+    let mut errors = Vec::new();
+    if apply {
+        for p in &targets {
+            let res = if p.is_dir() {
+                std::fs::remove_dir_all(p)
+            } else {
+                std::fs::remove_file(p)
+            };
+            match res {
+                Ok(()) => removed.push(p.display().to_string()),
+                Err(e) => errors.push(format!("{}: {e}", p.display())),
+            }
+        }
+    }
+    json!({
+        "ok": errors.is_empty(),
+        "dry_run": !apply,
+        "purge_models": purge_models,
+        "planned_paths": targets.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        "removed_paths": removed,
+        "errors": errors,
+    })
+}
+
+fn cmd_uninstall(port: u16, args: &[String]) -> Result<(), String> {
+    let purge_models = args.iter().any(|a| a == "--purge-models");
+    let apply = args.iter().any(|a| a == "--yes");
+    if apply {
+        let _ = LoopbackClient::new(port).request("POST", "/shutdown", Some(&json!({})));
+        let _ = crate::secrets::delete_secret(crate::secrets::BRAIN_API_KEY_TARGET);
+    }
+    let cfg_path = VisualConfig::default_path();
+    let cfg_dir = cfg_path
+        .parent()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let tok_path = crate::http::token_file_path(port);
+    let models_dir = crate::audio::onnx_turn::default_models_dir();
+    let res = execute_clean_uninstall(&cfg_dir, &tok_path, &models_dir, purge_models, apply);
+    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+    if !apply {
+        eprintln!("Dry run only. Re-run with `--yes` (and optionally `--purge-models`) to remove.");
     }
     Ok(())
 }
@@ -376,7 +545,8 @@ fn cmd_serve(port: u16, args: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_command;
+    use super::{build_doctor_report, execute_clean_uninstall, resolve_command};
+    use crate::config::VisualConfig;
 
     #[test]
     fn no_args_launches_serve_on_windows_and_help_on_non_windows() {
@@ -385,5 +555,52 @@ mod tests {
         assert_eq!(resolve_command(&empty, false), "help");
         assert_eq!(resolve_command(&["--help".into()], true), "--help");
         assert_eq!(resolve_command(&["health".into()], true), "health");
+    }
+
+    #[test]
+    fn doctor_report_contains_zero_pii_or_secrets() {
+        let dir = std::env::temp_dir().join(format!("so-doc-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+        let cfg = VisualConfig {
+            privacy_exclusions: vec!["super-secret-bank-portal".into()],
+            ..Default::default()
+        };
+        cfg.save_to(&cfg_path).unwrap();
+
+        // Use an unbound high port so daemon_online is false & offline diagnostics work
+        let rep = build_doctor_report(65199, &cfg_path);
+        let raw = serde_json::to_string(&rep).unwrap();
+        assert_eq!(rep["ok"], true);
+        assert_eq!(rep["redacted"], true);
+        assert_eq!(rep["config"]["privacy_exclusions_count"], 1);
+        assert!(!raw.contains("super-secret-bank-portal"), "doctor leaked exclusion string!");
+        assert!(!raw.contains("api_key"), "doctor leaked api_key field!");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uninstall_plan_and_clean_execution_leaves_zero_orphans() {
+        let root = std::env::temp_dir().join(format!("so-uninst-{}", std::process::id()));
+        let cfg_dir = root.join("cfg");
+        let models_dir = root.join("models");
+        let tok = root.join("session-18901.token");
+        let _ = std::fs::create_dir_all(&cfg_dir);
+        let _ = std::fs::create_dir_all(&models_dir);
+        std::fs::write(cfg_dir.join("config.json"), "{}").unwrap();
+        std::fs::write(models_dir.join("silero_vad.onnx"), b"fake").unwrap();
+        std::fs::write(&tok, "deadbeef").unwrap();
+
+        // Dry run must NOT delete anything
+        let dry = execute_clean_uninstall(&cfg_dir, &tok, &models_dir, true, false);
+        assert_eq!(dry["dry_run"], true);
+        assert!(cfg_dir.exists() && models_dir.exists() && tok.exists());
+
+        // Apply with --purge-models removes all targets with 0 orphans
+        let done = execute_clean_uninstall(&cfg_dir, &tok, &models_dir, true, true);
+        assert_eq!(done["ok"], true);
+        assert_eq!(done["dry_run"], false);
+        assert!(!cfg_dir.exists() && !models_dir.exists() && !tok.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

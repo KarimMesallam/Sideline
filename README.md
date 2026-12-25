@@ -1,52 +1,57 @@
 # Sideline
 
 > **Open-source, local-first spatial AI desktop companion — built in pure Rust.**
-> **Website:** [getsideline.dev](https://getsideline.dev) · **License:** MIT
+> **Author:** Karim Mesallam · **Website:** [getsideline.dev](https://getsideline.dev) · **License:** MIT
 
-Sideline renders click-through, GPU-accelerated spatial overlays (Direct2D + DirectWrite) directly onto your desktop with **0 MiB extra GPU VRAM**, backed by an event-driven DXGI Always-On screen sensor, bounded RAM-only episodic memory, dual-channel WASAPI voice & system-loopback audio, composable auto-switching Mode Profiles, a Silent Quick-Ask Bar (`Ctrl+Shift+Space`), and a zero-dependency MCP server.
+Sideline (`v0.2.0-beta.1`) renders click-through, GPU-accelerated spatial overlays (Windows 11 DirectComposition + Direct2D/DirectWrite) directly onto your desktop with **0 MiB extra GPU VRAM**, paired with zero-GPU continuous DXGI perception, bounded RAM-only episodic memory, pure-Rust embedded voice DSP (`sonora-aec3`, Silero VAD, Pipecat Smart Turn v3.2, native WinRT EN+AR TTS), composable Mode Profiles, a Silent Quick-Ask Bar, and a zero-dependency MCP server.
 
 ---
 
-## Highlights
+## Highlights (v0.2 Windows Beta)
 
-- **Single ~1.8 MB Native Rust Binary (`sideline.exe` / `sideline`):** Zero Python, zero Electron, zero DLL sprawl.
-- **Native Direct2D + DirectWrite Spatial Overlay:**
-  - Exact DirectWrite text measurement (pixel-perfect line wrapping & equal padding for **every installed system font** via `GET /fonts`).
-  - Title-less conversational multi-bubble stacks (`say`), curved Bezier pointers/underlines/beacons (`point`), `0px` window drag tracking, automatic edge-flipping, Z-order occlusion hiding, overlap self-correction, and `WDA_EXCLUDEFROMCAPTURE` (hidden from screenshots & screen sharing by default).
-  - 4 theme presets (`Obsidian`, `Frost`, `Minimal`, `High-Contrast`), live top-center waveform status pill (`POST /status`), Windows system tray, `Ctrl+Alt+X` instant clear, `Ctrl+Shift+Space` Silent Quick-Ask Bar, and `WM_DISPLAYCHANGE` hot-plug resilience.
-- **Event-Driven Always-On Ambient Sensor (with 1-Click On-Demand Opt-Out):**
-  - Windows DXGI Desktop Duplication (`GetFrameDirtyRects` — 0% GPU/CPU when static) + built-in Windows 11 `Windows.Media.Ocr` (0 VRAM) + `dHash` deduplication.
-  - Explicit app-session RAM-only ring buffer (hard `128 MB` cap, 0 disk writes by default), automatic privacy pause on password managers & Incognito windows, and 1-click Panic Wipe.
-- **Composable Auto-Switching Mode Profiles (`modes.json`):**
-  - **Ambient Assistant *(Default)*** · **Meeting Copilot** *(local Mic + WASAPI system loopback, zero call bots, forced silent + forced hidden from screen share)* · **Desktop Co-Pilot** · **Learning / Tutor** · **Focus / Watch** · **Agent / MCP Canvas** · **Custom User Profiles**.
-- **Bring Your Own Brain (Local or Cloud):**
-  - 1-click local auto-discovery (`Strata`, `Ollama`, `LM Studio`, `llama.cpp`) OR BYOK (`OpenRouter`, `OpenAI`, `Anthropic`, `Gemini`, `Groq`) via native Windows Schannel / rustls HTTPS.
-- **Zero-Dependency MCP Server (`sideline mcp`):**
-  - Drop-in spatial canvas for Antigravity, Claude Code, OpenCode, Cursor, and Windsurf (`say`, `point`, `stream_update`, `clear`, `list_targets`, `configure`).
+- **~3.7 MB Native Rust Single Binary (`sideline.exe`):** Zero Python, zero Electron, dynamic UCRT linking, `223/223` permissive SPDX packages audited in CI.
+- **Zero-Jitter DirectComposition Spatial Overlay (`125 Hz`, `0` Idle CPU):**
+  - Exact DirectWrite text measurement across **every installed system font** (`GET /fonts`), 4 themes (`Obsidian`, `Frost`, `Minimal`, `High-Contrast`), title-less compact bubbles, smooth 125 Hz scroll-gliding callouts, hover-reveal dismiss-all (`×`), and 4-way scrollport edge pinning (`↑/↓/←/→ Scrolled out of view`).
+  - Hybrid 3-tier grounding: Tier-1 lazy MTA UIA center-snap (`AutoDisableAccessibility` safe), Tier-2 2× bilingual WinRT OCR, and optional dedicated GUI grounder (`UI-Venus-1.5-8B`).
+- **Zero-GPU Continuous Perception & On-Demand Multi-Frame Lookback (Option 4):**
+  - Event-driven DXGI Desktop Duplication (`0%` idle GPU) with Tier-0 desktop activity classification (`idle`, `text_edit`, `scroll`, `tab_switch`, `video_playback`, `drm_blackout`) and a 3-gate DRM blackout guard.
+  - Hard-capped RAM-only episodic ring (`128 MB`, `0` disk writes by default), pure-Rust bilingual English + Arabic BM25 + character-trigram search (`GET /context/search`), and 3-way temporal routing (`text_only` / `recall_text` / `live_screen` / `multi_frame_lookback`).
+- **Embedded Pure-Rust & ONNX Bilingual Audio Stack:**
+  - Pure-Rust `sonora-aec3` acoustic echo cancellation + `ort` (`load-dynamic` shared `onnxruntime.dll`) running **Silero VAD** + **Pipecat Smart Turn v3.2** + 0-MB native WinRT `Windows.Media.SpeechSynthesis` (EN + `ar-EG`, `~10 ms` barge-in flush) + thinking-aloud pause hold + WASAPI silent-handle self-heal.
+- **Trust, Consent & Outside-the-Model Rust Policy Gate (`sideline-policy`):**
+  - Consent-first boot (`on_demand` + paused, mic/loopback OFF), strict loopback `Origin`/`Host`/`Sec-Fetch-Site` + per-boot 256-bit `X-Sideline-Token`, Windows Credential Manager secret storage (zero plaintext keys), Panic Pause & Wipe (`Ctrl+Alt+P`), and `0.0%` compromised-model ASR across adversarial replay suites.
+  - *Note on capture visibility:* `exclude_from_capture` defaults to `false` during developer QA builds so screenshots capture overlays cleanly, and is flagged to flip to `true` as screen-share hygiene for public GA (Meeting Copilot always enforces `true`).
+- **Product Readiness & Support Tooling:**
+  - Keyboard-accessible `/welcome` 3-step onboarding wizard, automatic loopback provider failover + offline RAM-timeline keyword search fallback, versioned config migrations with `.bak` backups, redacted zero-PII `sideline doctor`, and clean `sideline uninstall [--purge-models]`.
 
 ---
 
 ## Quick Start
 
 ```powershell
-# Launch daemon + tray + Studio UI at http://127.0.0.1:18901/settings
+# Launch daemon + tray + Studio UI
 sideline serve --port 18901 --open
 
-# Ask Sideline silently from anywhere
-#   Hotkey: Ctrl+Shift+Space  (Quick-Ask bar)
-#   Hotkey: Ctrl+Alt+X        (Clear screen)
-#   CLI:    sideline ask --query "What is causing this error?"
+# Open 3-step accessible onboarding or full Studio settings
+sideline welcome
+sideline settings
 
-# Use as an MCP server in Claude Code / Cursor / OpenCode / Antigravity
+# Redacted zero-PII diagnostics & clean uninstall
+sideline doctor
+sideline uninstall --purge-models          # dry-run preview (add --yes to execute)
+
+# Use as an MCP server in Antigravity / Claude Code / Cursor / OpenCode
 sideline mcp --port 18901
 ```
 
-## Build & Verify
+## Build, Verify & Package
 
 ```bash
-cargo test
-cargo clippy --all-targets -- -D warnings
-cargo build --release
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+python3 scripts/check_licenses.py
+cargo build --release --target x86_64-pc-windows-msvc
+python3 scripts/package_v02_beta.py
 ```
 
-See [docs/PLAN.md](docs/PLAN.md) for the full architecture and roadmap.
+See [docs/PLAN.md](docs/PLAN.md) and [docs/RESEARCH_LOG.md](docs/RESEARCH_LOG.md) for the full architecture, empirical benchmarks, and roadmap.

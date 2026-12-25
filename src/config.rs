@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub const CONFIG_SCHEMA_VERSION: u32 = 2;
 pub const DEFAULT_QUICK_ASK_HOTKEY: &str = "Ctrl+Shift+Space";
 pub const CLEAR_SCREEN_HOTKEY: &str = "Ctrl+Alt+X";
 pub const PANIC_WIPE_HOTKEY: &str = "Ctrl+Alt+P";
@@ -139,6 +140,8 @@ pub struct ConsentConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VisualConfig {
+    pub schema_version: u32,
+    pub onboarding_completed: bool,
     pub font_family: String,
     pub font_size: f32,
     pub theme: String,
@@ -160,6 +163,8 @@ pub struct VisualConfig {
 impl Default for VisualConfig {
     fn default() -> Self {
         Self {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            onboarding_completed: false,
             font_family: "Segoe UI".into(),
             font_size: 24.0,
             theme: "obsidian".into(),
@@ -185,6 +190,7 @@ impl Default for VisualConfig {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ConfigPatch {
+    pub onboarding_completed: Option<bool>,
     pub font_family: Option<String>,
     pub font_size: Option<f32>,
     pub theme: Option<String>,
@@ -242,6 +248,9 @@ impl VisualConfig {
     }
 
     pub fn apply_patch(&mut self, patch: &ConfigPatch) {
+        if let Some(v) = patch.onboarding_completed {
+            self.onboarding_completed = v;
+        }
         if let Some(ref v) = patch.font_family {
             self.font_family = v.clone();
         }
@@ -311,12 +320,34 @@ impl VisualConfig {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        match fs::read_to_string(path) {
-            Ok(raw) => serde_json::from_str::<VisualConfig>(&raw)
-                .map(VisualConfig::clamp)
-                .unwrap_or_default(),
-            Err(_) => Self::default(),
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let parsed_val = match serde_json::from_str::<serde_json::Value>(&raw) {
+            Ok(v) => v,
+            Err(_) => {
+                // Preserve corrupt file for support/recovery before falling back to safe defaults
+                let bak = path.with_extension("json.corrupt.bak");
+                let _ = fs::write(&bak, &raw);
+                return Self::default();
+            }
+        };
+        let disk_ver = parsed_val
+            .get("schema_version")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(1) as u32;
+        let mut cfg = serde_json::from_value::<VisualConfig>(parsed_val)
+            .map(VisualConfig::clamp)
+            .unwrap_or_default();
+        if disk_ver < CONFIG_SCHEMA_VERSION {
+            let bak = path.with_extension(format!("json.v{disk_ver}.bak"));
+            if !bak.exists() {
+                let _ = fs::write(&bak, &raw);
+            }
+            cfg.schema_version = CONFIG_SCHEMA_VERSION;
+            let _ = cfg.save_to(path);
         }
+        cfg
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
@@ -376,6 +407,28 @@ mod tests {
         let path = dir.join("config.json");
         fs::write(&path, "{not valid json").unwrap();
         assert_eq!(VisualConfig::load_from(&path), VisualConfig::default());
+        assert!(path.with_extension("json.corrupt.bak").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_migration_backs_up_v1_config_and_upgrades_to_v2() {
+        let dir = std::env::temp_dir().join(format!("so-cfg-mig-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("config.json");
+        let legacy = r#"{"font_size": 20.0, "theme": "frost"}"#;
+        fs::write(&path, legacy).unwrap();
+
+        let loaded = VisualConfig::load_from(&path);
+        assert_eq!(loaded.schema_version, CONFIG_SCHEMA_VERSION);
+        assert_eq!(loaded.font_size, 20.0);
+        assert_eq!(loaded.theme, "frost");
+        let bak = path.with_extension("json.v1.bak");
+        assert!(bak.exists(), "expected v1 backup file");
+        assert_eq!(fs::read_to_string(&bak).unwrap(), legacy);
+        // Migrated file on disk now carries schema_version == 2
+        let disk_raw = fs::read_to_string(&path).unwrap();
+        assert!(disk_raw.contains("\"schema_version\": 2"));
         let _ = fs::remove_dir_all(&dir);
     }
 

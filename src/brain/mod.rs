@@ -1063,43 +1063,129 @@ impl BrainService {
         let llm_total_ms = t_llm.elapsed().as_millis() as u64;
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
 
+        let mut used_failover_model: Option<String> = None;
         let (mut reply, raw_text, parsed_json, used_stream) = match llm_res {
             Ok(v) => v,
-            Err(e) => {
-                let low = e.to_ascii_lowercase();
-                let is_to = low.contains("timed out") || low.contains("timeout");
-                self.log_event(
-                    "BRAIN",
-                    "error",
-                    format!("turn=#{turn_id} failed after {llm_total_ms}ms: {e}"),
-                );
-                if is_to {
-                    self.audio.mark_timeout("Request timed out");
+            Err(primary_err) => {
+                // Phase 4B Step 1: Try automatic loopback-only failover to another healthy local provider
+                // (never crosses into hosted cloud; skips dedicated grounder port :8083).
+                let failover_res = if endpoint_class == EndpointClass::LocalLoopback {
+                    discover_local_providers()
+                        .into_iter()
+                        .find(|p| {
+                            p.base_url != cfg.base_url
+                                && p.base_url != cfg.grounder_base_url
+                                && !p.base_url.contains(":8083")
+                                && !p.models.is_empty()
+                        })
+                        .and_then(|prov| {
+                            let mut fb_cfg = cfg.clone();
+                            fb_cfg.base_url = prov.base_url.clone();
+                            fb_cfg.model = prov.models[0].clone();
+                            self.log_event(
+                                "BRAIN",
+                                "warn",
+                                format!(
+                                    "turn=#{turn_id} primary failed ({primary_err}); failing over to local {} ({})",
+                                    fb_cfg.model, fb_cfg.base_url
+                                ),
+                            );
+                            match query_brain_streaming(
+                                &fb_cfg,
+                                &system_prompt,
+                                &history,
+                                &final_payload,
+                                &llm_images,
+                                |_| {},
+                                |_, _| {},
+                            ) {
+                                Ok(ok) => {
+                                    used_failover_model = Some(fb_cfg.model);
+                                    Some(ok)
+                                }
+                                Err(_) => None,
+                            }
+                        })
                 } else {
-                    self.audio.mark_failed("Request failed");
+                    None
+                };
+
+                if let Some(ok_fb) = failover_res {
+                    ok_fb
+                } else {
+                    // Phase 4B Step 2: Offline RAM-Timeline Keyword Search Fallback!
+                    // Records outcome=Timeout/Error cleanly in telemetry (never contaminates LLM p50/p95),
+                    // while still giving the user useful offline RAM-memory results on screen.
+                    let low = primary_err.to_ascii_lowercase();
+                    let is_to = low.contains("timed out") || low.contains("timeout");
+                    self.log_event(
+                        "BRAIN",
+                        "warn",
+                        format!(
+                            "turn=#{turn_id} all LLM providers unavailable after {llm_total_ms}ms ({primary_err}); using offline RAM fallback"
+                        ),
+                    );
+                    let fb_reply = build_offline_ram_fallback(
+                        &query,
+                        &self.sense,
+                        &win_inventory,
+                        &primary_err,
+                    );
+                    let t_ren = Instant::now();
+                    let _ = self.render_spatial_reply(
+                        &fb_reply,
+                        &profile,
+                        clear_first,
+                        force_full_clear,
+                        Retention::Timed,
+                        Some(18_000),
+                        reply_seq,
+                        live_bubble_id.as_deref(),
+                        false,
+                        live_bubble_zone.as_deref(),
+                        fg_hwnd,
+                        fg_rect,
+                    );
+                    let render_ms = t_ren.elapsed().as_millis() as u64;
+                    let e2e_ms = t_start.elapsed().as_millis() as u64;
+                    if is_to {
+                        self.audio.mark_timeout("Offline fallback");
+                    } else {
+                        self.audio.mark_idle();
+                    }
+                    self.inner.lock().unwrap_or_else(|e| e.into_inner()).telemetry.record(TurnTrace {
+                        turn_id,
+                        ts_epoch_ms: crate::sense::memory::now_epoch_ms(),
+                        model: cfg.model.clone(),
+                        endpoint_class,
+                        streaming: false,
+                        attached_screen: frame_b64.is_some(),
+                        frame_bytes,
+                        outcome: if is_to { TurnOutcome::Timeout } else { TurnOutcome::Error },
+                        capture_ms,
+                        context_ms,
+                        ttft_ms: ttft_ms.get(),
+                        llm_total_ms,
+                        render_ms,
+                        e2e_ms,
+                        pointers_requested: 0,
+                        pointers_rendered: 0,
+                        parsed_json: false,
+                    });
+                    return Ok(json!({
+                        "ok": true,
+                        "offline_fallback": true,
+                        "error": primary_err,
+                        "turn_id": turn_id,
+                        "mode": profile.id,
+                        "route": "offline_ram_fallback",
+                        "e2e_ms": e2e_ms,
+                        "reply": fb_reply,
+                    }));
                 }
-                self.inner.lock().unwrap_or_else(|e| e.into_inner()).telemetry.record(TurnTrace {
-                    turn_id,
-                    ts_epoch_ms: crate::sense::memory::now_epoch_ms(),
-                    model: cfg.model.clone(),
-                    endpoint_class,
-                    streaming: false,
-                    attached_screen: frame_b64.is_some(),
-                    frame_bytes,
-                    outcome: if is_to { TurnOutcome::Timeout } else { TurnOutcome::Error },
-                    capture_ms,
-                    context_ms,
-                    ttft_ms: ttft_ms.get(),
-                    llm_total_ms,
-                    render_ms: 0,
-                    e2e_ms: t_start.elapsed().as_millis() as u64,
-                    pointers_requested: 0,
-                    pointers_rendered: 0,
-                    parsed_json: false,
-                });
-                return Err(e);
             }
         };
+        let active_model_used = used_failover_model.as_deref().unwrap_or(&cfg.model);
 
         // Deterministic UX declutter:
         //   1. Drop unsolicited pointers on pure general/conversational queries ("can you hear me?", "what's your purpose?").
@@ -1464,7 +1550,7 @@ impl BrainService {
             g.telemetry.record(TurnTrace {
                 turn_id,
                 ts_epoch_ms: ts_now,
-                model: cfg.model.clone(),
+                model: active_model_used.to_string(),
                 endpoint_class,
                 streaming: used_stream,
                 attached_screen: frame_b64.is_some(),
@@ -1485,7 +1571,7 @@ impl BrainService {
                 ts_epoch_ms: ts_now,
                 source: req.source.clone().unwrap_or_else(|| "api".into()),
                 query: query.clone(),
-                model: cfg.model.clone(),
+                model: active_model_used.to_string(),
                 grounder_model: cfg.grounder_model.clone(),
                 route: route.as_str().into(),
                 activity: desktop_activity.as_str().into(),
@@ -1545,6 +1631,8 @@ impl BrainService {
             "ok": true,
             "turn_id": turn_id,
             "mode": profile.id,
+            "model": active_model_used,
+            "failover_used": used_failover_model.is_some(),
             "route": route.as_str(),
             "recall_hits": recall_hits,
             "lookback_frames": lookback_frames_count,
@@ -1766,6 +1854,45 @@ pub fn should_attach_window_list(query: &str, want_image: bool) -> bool {
     ]
     .iter()
     .any(|kw| low.contains(kw))
+}
+
+/// Builds a deterministic, honest offline reply from RAM-only episodic memory & open-window
+/// inventory whenever all configured LLM providers are unreachable (Phase 4B offline resilience).
+pub fn build_offline_ram_fallback(
+    query: &str,
+    sense: &SenseService,
+    win_inventory: &crate::platform::WindowInventory,
+    reason: &str,
+) -> SpatialReply {
+    let (hits_txt, hit_count) = sense.search_episodes_prompt(query, 4);
+    let low = query.to_ascii_lowercase();
+    let wants_windows = (low.contains("how many") || low.contains("list") || low.contains("what apps"))
+        && (low.contains("window") || low.contains("app"));
+    let body = if wants_windows {
+        format!(
+            "Offline mode (local LLM unreachable) — I still see {} open windows across {} apps right now.",
+            win_inventory.total_windows,
+            win_inventory.apps.len()
+        )
+    } else if hit_count > 0 {
+        let preview: String = hits_txt.lines().take(3).collect::<Vec<_>>().join("\n");
+        format!(
+            "Offline mode (local LLM unreachable) — found {hit_count} match(es) in RAM memory:\n{preview}"
+        )
+    } else {
+        let short_err: String = reason.chars().take(90).collect();
+        format!(
+            "Offline mode — local LLM is unreachable ({short_err}) and no matching text was found in RAM memory. Check your local model server or /welcome."
+        )
+    };
+    SpatialReply {
+        outcome: Some("abstain".into()),
+        bubbles: vec![body],
+        pointers: Vec::new(),
+        speak: None,
+        retention: Some("timed".into()),
+        ttl_ms: Some(18_000),
+    }
 }
 
 /// Phase 2D 3-Way Temporal Router (R5 Part A Option 4 — Zero-GPU continuous perception +
@@ -2626,5 +2753,29 @@ mod tests {
             route_temporal_query("What chart was shown in that video a minute ago?", false, true),
             TemporalRoute::RecallText
         );
+    }
+
+    #[test]
+    fn offline_ram_fallback_returns_episodic_hits_and_window_counts_without_llm() {
+        let sense = SenseService::new(SenseMode::AlwaysOn);
+        sense.mem.lock().unwrap().record_frame(
+            1,
+            "Terminal - cargo build",
+            960,
+            540,
+            0x0F0F_0F0F_0F0F_0F0F,
+            vec![1u8; 1024],
+            10.0,
+            Some("error[E0382]: borrow of moved value in main.rs".into()),
+            crate::sense::memory::now_epoch_ms(),
+            false,
+        );
+        let empty_inv = crate::platform::WindowInventory::from_windows(Vec::new(), Vec::new());
+        let r1 = build_offline_ram_fallback("borrow of moved value", &sense, &empty_inv, "connection refused");
+        assert_eq!(r1.outcome.as_deref(), Some("abstain"));
+        assert!(r1.bubbles[0].contains("Offline mode") && r1.bubbles[0].contains("E0382"));
+
+        let r2 = build_offline_ram_fallback("unrelated topic", &sense, &empty_inv, "connection refused");
+        assert!(r2.bubbles[0].contains("Offline mode") && r2.bubbles[0].contains("connection refused"));
     }
 }

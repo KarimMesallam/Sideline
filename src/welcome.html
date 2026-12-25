@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Welcome to Sideline</title>
+<style>
+  :root{--bg:#090d14;--card:#111926;--line:#223249;--fg:#eef4fb;--muted:#9ab0c9;--accent:#38bdf8;--ok:#34d399;--warn:#fbbf24;--focus:#7dd3fc}
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;background:radial-gradient(circle at top,#132238 0%,var(--bg) 55%);color:var(--fg);font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;display:flex;align-items:center;justify-content:center;padding:20px}
+  .skip{position:absolute;left:-9999px;top:8px;background:#0284c7;color:#fff;padding:8px 12px;border-radius:8px;text-decoration:none}
+  .skip:focus{left:12px;z-index:100}
+  main{width:100%;max-width:740px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:24px 26px;box-shadow:0 20px 50px rgba(0,0,0,.45)}
+  header{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:18px}
+  h1{margin:0;font-size:22px;letter-spacing:-.01em}
+  h2{margin:0 0 8px;font-size:18px}
+  p{margin:0 0 12px;color:var(--muted)}
+  .badge{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:99px;font-size:12px;font-weight:600;background:#162538;border:1px solid var(--line);color:var(--accent)}
+  .steps{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:20px}
+  .step-btn{background:#0d1522;color:var(--muted);border:1px solid var(--line);border-radius:10px;padding:9px 10px;font:600 13px/1.2 inherit;cursor:pointer;text-align:left}
+  .step-btn[aria-current="step"]{background:#122842;border-color:var(--accent);color:var(--fg)}
+  .panel{display:none}
+  .panel.active{display:block}
+  .box{background:#0c131f;border:1px solid #1e2d42;border-radius:11px;padding:13px 14px;margin-bottom:12px}
+  .prov{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:9px 10px;border-radius:9px;background:#101b2b;border:1px solid #1f3149;margin-top:8px;flex-wrap:wrap}
+  label.chk{display:flex;align-items:flex-start;gap:10px;cursor:pointer;margin-bottom:10px;padding:9px 10px;border-radius:9px;background:#101b2b;border:1px solid #1f3149}
+  label.chk input{margin-top:3px;width:18px;height:18px;accent-color:var(--accent);flex-shrink:0}
+  .chk-title{font-weight:700;color:var(--fg);display:block}
+  .chk-desc{font-size:13px;color:var(--muted);display:block;margin-top:2px}
+  .row{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:8px}
+  @media(max-width:600px){.row,.steps{grid-template-columns:1fr}}
+  input[type="text"],input[type="password"]{width:100%;padding:9px 11px;border-radius:8px;border:1px solid var(--line);background:#09101a;color:var(--fg);font:14px inherit}
+  .actions{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:18px;flex-wrap:wrap}
+  button.btn,a.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:9px 16px;border-radius:9px;font:600 14px inherit;cursor:pointer;text-decoration:none;border:1px solid var(--line);background:#162336;color:var(--fg)}
+  button.primary,a.primary{background:#0284c7;border-color:#38bdf8;color:#fff}
+  button:focus-visible,a:focus-visible,input:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+  .status{min-height:22px;font-size:13px;color:var(--ok);margin-top:8px}
+  .status.warn{color:var(--warn)}
+  kbd{background:#18263a;border:1px solid #2b3f5c;border-radius:5px;padding:1px 6px;font:12px ui-monospace,monospace;color:#e2e8f0}
+</style>
+</head>
+<body>
+<a class="skip" href="#wizard">Skip to onboarding steps</a>
+<main id="wizard" aria-labelledby="welcome_title">
+  <header>
+    <div>
+      <h1 id="welcome_title">Welcome to Sideline</h1>
+      <p style="margin:3px 0 0">Open-source, local-first spatial AI desktop companion — zero cloud lock-in.</p>
+    </div>
+    <span class="badge" id="ver_badge">v0.2 Beta · 100% Local Default</span>
+  </header>
+
+  <nav class="steps" aria-label="Onboarding steps">
+    <button type="button" class="step-btn" id="nav_1" aria-current="step" onclick="goStep(1)">1. Connect Brain</button>
+    <button type="button" class="step-btn" id="nav_2" onclick="goStep(2)">2. Privacy &amp; Voice</button>
+    <button type="button" class="step-btn" id="nav_3" onclick="goStep(3)">3. Ready</button>
+  </nav>
+
+  <!-- Step 1 -->
+  <section id="step_1" class="panel active" aria-labelledby="s1_h">
+    <h2 id="s1_h">Step 1 — Auto-Discover Local Brain</h2>
+    <p>Sideline works with any local OpenAI-compatible VLM (llama.cpp, Strata, Ollama, LM Studio) — or opt-in cloud BYOK.</p>
+    <div class="box">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <strong>Detected Local Servers</strong>
+        <button type="button" class="btn" onclick="scanProviders()">Scan Local Ports</button>
+      </div>
+      <div id="prov_list" style="margin-top:8px" aria-live="polite">Scanning local ports...</div>
+    </div>
+    <div class="box">
+      <div class="row">
+        <div>
+          <label for="base_url" style="font-size:12.5px;color:var(--muted)">Primary Endpoint URL</label>
+          <input id="base_url" type="text" placeholder="http://127.0.0.1:8082/v1" />
+        </div>
+        <div>
+          <label for="model_id" style="font-size:12.5px;color:var(--muted)">Model ID</label>
+          <input id="model_id" type="text" placeholder="qwen3-vl-8b" />
+        </div>
+      </div>
+      <label class="chk" style="margin:10px 0 0">
+        <input id="cloud_opt_in" type="checkbox" />
+        <span><span class="chk-title">Allow opt-in hosted cloud APIs (off by default)</span>
+        <span class="chk-desc">Required only if you enter a non-loopback endpoint like OpenRouter, OpenAI, or Gemini. API keys are stored in Windows Credential Manager, never plaintext JSON.</span></span>
+      </label>
+    </div>
+    <div id="s1_status" class="status" role="status" aria-live="polite"></div>
+    <div class="actions">
+      <a class="btn" href="/settings">Skip to Full Settings</a>
+      <button type="button" class="btn primary" onclick="saveBrainAndNext()">Save &amp; Continue →</button>
+    </div>
+  </section>
+
+  <!-- Step 2 -->
+  <section id="step_2" class="panel" aria-labelledby="s2_h">
+    <h2 id="s2_h">Step 2 — Explicit Privacy, Sensing &amp; Voice Consent</h2>
+    <p>Fresh installs start completely paused and read-only. Enable only what you want — change or Panic-Wipe (<kbd>Ctrl+Alt+P</kbd>) anytime.</p>
+
+    <label class="chk">
+      <input id="chk_always_on" type="checkbox" />
+      <span><span class="chk-title">Always-On RAM Screen Memory (0 disk writes, 128 MB hard cap)</span>
+      <span class="chk-desc">Zero-GPU DXGI change detection + bilingual RAM search so you can ask about previous tabs or videos. Auto-pauses on password managers &amp; Incognito windows.</span></span>
+    </label>
+
+    <label class="chk">
+      <input id="chk_mic" type="checkbox" />
+      <span><span class="chk-title">Live Microphone + Wake Word ("Sideline")</span>
+      <span class="chk-desc">Local AEC3 + Silero VAD + Smart Turn v3.2. Voice stays on your machine; audio buffers stay in RAM only.</span></span>
+    </label>
+
+    <label class="chk">
+      <input id="chk_loopback" type="checkbox" />
+      <span><span class="chk-title">System Loopback Audio (Meeting Copilot / Video Audio)</span>
+      <span class="chk-desc">Notice: Recording or transcribing others on calls may require consent under your local laws. Off by default.</span></span>
+    </label>
+
+    <div class="box" style="font-size:13px;color:var(--muted)">
+      <strong>Essential Shortcuts:</strong>
+      <kbd id="hk_quick">Ctrl+Shift+Space</kbd> Silent Quick Ask ·
+      <kbd>Ctrl+Alt+X</kbd> Clear Overlays ·
+      <kbd>Ctrl+Alt+P</kbd> Panic Pause &amp; Wipe RAM
+    </div>
+
+    <div id="s2_status" class="status" role="status" aria-live="polite"></div>
+    <div class="actions">
+      <button type="button" class="btn" onclick="goStep(1)">← Back</button>
+      <button type="button" class="btn primary" onclick="saveConsentAndFinish()">Apply &amp; Finish →</button>
+    </div>
+  </section>
+
+  <!-- Step 3 -->
+  <section id="step_3" class="panel" aria-labelledby="s3_h">
+    <h2 id="s3_h">Step 3 — Sideline Is Ready</h2>
+    <p>Your configuration has been saved locally. Press your Quick Ask shortcut or say <strong>"Hey Sideline"</strong> from any app.</p>
+    <div class="box" id="ready_summary" aria-live="polite">Checking live daemon status...</div>
+    <div class="actions">
+      <button type="button" class="btn" onclick="goStep(2)">← Back</button>
+      <a class="btn primary" href="/settings">Open Settings &amp; Live Lab</a>
+    </div>
+  </section>
+</main>
+
+<script>
+const TOKEN = "__SIDELINE_SESSION_TOKEN__";
+const $ = id => document.getElementById(id);
+
+async function api(method, path, body) {
+  const r = await fetch(path, {
+    method,
+    headers: { 'Content-Type': 'application/json', 'X-Sideline-Token': TOKEN },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+  return data;
+}
+
+function goStep(n) {
+  for (const i of [1, 2, 3]) {
+    $('step_' + i).classList.toggle('active', i === n);
+    if (i === n) $('nav_' + i).setAttribute('aria-current', 'step');
+    else $('nav_' + i).removeAttribute('aria-current');
+  }
+  const heading = $('s' + n + '_h');
+  if (heading) { heading.setAttribute('tabindex', '-1'); heading.focus(); }
+  if (n === 3) loadSummary();
+}
+
+async function scanProviders() {
+  $('prov_list').textContent = 'Scanning local ports...';
+  try {
+    const res = await api('GET', '/brain/discover');
+    const provs = res.providers || [];
+    if (!provs.length) {
+      $('prov_list').innerHTML = '<span style="color:var(--warn)">No local LLM server detected yet. Start llama-server, Strata, Ollama, or LM Studio, then click Scan Local Ports.</span>';
+      return;
+    }
+    $('prov_list').innerHTML = provs.map((p, idx) => {
+      const m = (p.models && p.models[0]) || '';
+      return `<div class="prov">
+        <div><strong>${p.name}</strong><div style="font-size:12.5px;color:var(--muted)">${p.base_url} · <code>${m}</code></div></div>
+        <button type="button" class="btn" onclick="pickProvider(${idx})">Use This</button>
+      </div>`;
+    }).join('');
+    window._provs = provs;
+  } catch (e) {
+    $('prov_list').textContent = 'Scan error: ' + e.message;
+  }
+}
+
+function pickProvider(idx) {
+  const p = (window._provs || [])[idx];
+  if (!p) return;
+  $('base_url').value = p.base_url;
+  $('model_id').value = (p.models && p.models[0]) || '';
+  $('s1_status').textContent = 'Selected ' + p.name + ' (' + $('model_id').value + ')';
+}
+
+async function saveBrainAndNext() {
+  $('s1_status').className = 'status';
+  try {
+    await api('POST', '/config', { hosted_cloud_opt_in: $('cloud_opt_in').checked, persist: true });
+    await api('POST', '/brain/config', {
+      base_url: $('base_url').value.trim(),
+      model: $('model_id').value.trim(),
+      persist: true,
+    });
+    $('s1_status').textContent = 'Saved brain configuration.';
+    goStep(2);
+  } catch (e) {
+    $('s1_status').className = 'status warn';
+    $('s1_status').textContent = e.message;
+  }
+}
+
+async function saveConsentAndFinish() {
+  $('s2_status').className = 'status';
+  try {
+    const alwaysOn = $('chk_always_on').checked;
+    const mic = $('chk_mic').checked;
+    const loopback = $('chk_loopback').checked;
+    await api('POST', '/config', {
+      onboarding_completed: true,
+      always_on_consented: alwaysOn,
+      mic_consented: mic,
+      loopback_consented: loopback,
+      sense_mode: alwaysOn ? 'always_on' : 'on_demand',
+      persist: true,
+    });
+    await api('POST', '/sense/mode', {
+      mode: alwaysOn ? 'always_on' : 'on_demand',
+      paused: !alwaysOn,
+      consent: alwaysOn,
+    });
+    await api('POST', '/audio/config', {
+      enabled: mic,
+      mic_consent: mic,
+      loopback_enabled: loopback,
+      loopback_consent: loopback,
+    });
+    goStep(3);
+  } catch (e) {
+    $('s2_status').className = 'status warn';
+    $('s2_status').textContent = e.message;
+  }
+}
+
+async function loadSummary() {
+  try {
+    const [h, b, a] = await Promise.all([
+      api('GET', '/health'),
+      api('GET', '/brain/status'),
+      api('GET', '/audio/status'),
+    ]);
+    const au = a.audio || {};
+    const sn = h.sense || {};
+    $('ready_summary').innerHTML = `
+      <div><strong>Version:</strong> ${h.version} · <strong>Schema:</strong> v${h.config?.schema_version || 2}</div>
+      <div><strong>Brain:</strong> <code>${b.config?.model || '—'}</code> (${b.endpoint_class})</div>
+      <div><strong>Screen Memory:</strong> ${sn.mode} (${sn.paused ? 'paused' : 'active'}, RAM-only)</div>
+      <div><strong>Voice DSP:</strong> Mic ${au.enabled ? 'ON' : 'OFF'} · AEC3 ${au.aec3_active ? 'OK' : 'off'} · Silero VAD ${au.silero_vad_active ? 'OK' : 'off'} · Smart Turn ${au.smart_turn_active ? 'OK' : 'off'}</div>
+      <div><strong>Quick Ask Shortcut:</strong> <kbd>${h.config?.quick_ask_hotkey || 'Ctrl+Shift+Space'}</kbd></div>
+    `;
+  } catch (e) {
+    $('ready_summary').textContent = 'Status check failed: ' + e.message;
+  }
+}
+
+(async function init() {
+  try {
+    const [h, b, a] = await Promise.all([
+      api('GET', '/health'),
+      api('GET', '/brain/status'),
+      api('GET', '/audio/status'),
+    ]);
+    $('ver_badge').textContent = 'v' + (h.version || '0.2') + ' · Local-First';
+    $('base_url').value = b.config?.base_url || '';
+    $('model_id').value = b.config?.model || '';
+    $('cloud_opt_in').checked = !!(h.config?.consent?.hosted_cloud_opt_in);
+    $('chk_always_on').checked = !!(h.config?.consent?.always_on_consented && h.sense?.mode === 'always_on');
+    $('chk_mic').checked = !!(a.audio?.enabled);
+    $('chk_loopback').checked = !!(a.audio?.loopback_enabled);
+    $('hk_quick').textContent = h.config?.quick_ask_hotkey || 'Ctrl+Shift+Space';
+  } catch (_) {}
+  scanProviders();
+})();
+</script>
+</body>
+</html>

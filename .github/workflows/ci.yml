@@ -35,3 +35,6 @@ jobs:
 
       - name: Permissive License Allowlist Audit
         run: python3 scripts/check_licenses.py
+
+      - name: Redacted CLI Doctor Smoke Check
+        run: cargo run -- doctor --port 65199
