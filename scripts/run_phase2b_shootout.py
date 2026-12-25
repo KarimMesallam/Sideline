@@ -177,7 +177,8 @@ def run_candidate(cand: dict[str, Any], port: int, frozen_frame: Path, px_frame:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run isolated RTX 4090 Phase 2B candidate shootout")
     ap.add_argument("--port", type=int, default=8082)
-    ap.add_argument("--pause-strata", action="store_true", help="Pause strata-server.service during shootout and auto-restart in finally")
+    ap.add_argument("--pause-strata", action="store_true", help="Pause strata-server.service during shootout")
+    ap.add_argument("--keep-strata-stopped", action="store_true", help="Do not restart strata-server.service on exit (keep GPU free for winning stack)")
     ap.add_argument("--frozen-frame", required=True)
     ap.add_argument("--px-frame", required=True)
     ap.add_argument("--out-dir", required=True)
@@ -208,7 +209,7 @@ def main() -> int:
                 print(f"ERROR on {cand['id']}: {e}", flush=True)
                 results.append({"id": cand["id"], "label": cand["label"], "error": str(e)})
     finally:
-        if strata_was_active:
+        if strata_was_active and not args.keep_strata_stopped:
             print("\n>>> Restoring strata-server.service...", flush=True)
             subprocess.run(["systemctl", "--user", "start", "strata-server.service"], check=False)
 
