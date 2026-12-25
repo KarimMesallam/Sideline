@@ -8,7 +8,7 @@ use crate::config::ConfigPatch;
 use crate::mcp::DaemonTransport;
 use crate::platform::Platform;
 use crate::sense::{SenseModeRequest, SenseService, SenseWipeRequest};
-use crate::state::{OverlayState, PatchRequest, PointRequest, SayRequest, StatusRequest};
+use crate::state::{AckRequest, OverlayState, PatchRequest, PointRequest, SayRequest, StatusRequest};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -345,6 +345,19 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
         }
         ("DELETE", "/annotations") => {
             let v = state.lock().unwrap().clear();
+            on_dirty();
+            (200, v)
+        }
+        ("POST", "/ack") => {
+            let req = if body.is_empty() {
+                AckRequest::default()
+            } else {
+                match serde_json::from_slice::<AckRequest>(body) {
+                    Ok(r) => r,
+                    Err(e) => return (400, json!({ "error": format!("invalid json: {e}") })),
+                }
+            };
+            let v = state.lock().unwrap().acknowledge(&req);
             on_dirty();
             (200, v)
         }

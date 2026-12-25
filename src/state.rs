@@ -13,7 +13,65 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Deserialize)]
+pub const DEFAULT_TIMED_TTL_MS: u64 = 15_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Retention {
+    /// Auto-fades after `ttl_ms` (measured after streaming finishes) and clears on next request.
+    Timed,
+    /// Stays visible with no timer until the next request replaces it or explicit clear/dismiss.
+    #[default]
+    UntilNext,
+    /// Stays visible across subsequent requests with no timer; removed only by explicit dismissal/ack.
+    UntilDismissed,
+}
+
+impl Retention {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Timed => "timed",
+            Self::UntilNext => "until_next",
+            Self::UntilDismissed => "until_dismissed",
+        }
+    }
+}
+
+pub fn parse_retention(raw: &str) -> Result<Retention, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "timed" | "auto" | "ephemeral" => Ok(Retention::Timed),
+        "until_next" | "next" | "replace" => Ok(Retention::UntilNext),
+        "until_dismissed" | "pinned" | "sticky" | "ack" => Ok(Retention::UntilDismissed),
+        other => Err(format!(
+            "invalid retention '{other}' (expected 'timed', 'until_next', or 'until_dismissed')"
+        )),
+    }
+}
+
+pub fn resolve_explicit_retention(
+    retention: Option<&str>,
+    ttl_ms: Option<u64>,
+) -> Result<(Retention, Option<u64>), String> {
+    match retention.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let r = parse_retention(raw)?;
+            let eff_ttl = match r {
+                Retention::Timed => Some(ttl_ms.filter(|&ms| ms > 0).unwrap_or(DEFAULT_TIMED_TTL_MS)),
+                Retention::UntilNext | Retention::UntilDismissed => None,
+            };
+            Ok((r, eff_ttl))
+        }
+        None => {
+            if let Some(ms) = ttl_ms.filter(|&ms| ms > 0) {
+                Ok((Retention::Timed, Some(ms)))
+            } else {
+                Ok((Retention::UntilNext, None))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct PointRequest {
     pub id: Option<String>,
     pub kind: Option<String>,
@@ -33,9 +91,10 @@ pub struct PointRequest {
     pub stream_cps: Option<f32>,
     pub pulse: Option<bool>,
     pub ttl_ms: Option<u64>,
+    pub retention: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct SayRequest {
     pub thread: Option<String>,
     pub title: Option<String>,
@@ -47,15 +106,25 @@ pub struct SayRequest {
     pub width: Option<i32>,
     pub stream_cps: Option<f32>,
     pub ttl_ms: Option<u64>,
+    pub retention: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct PatchRequest {
     pub append: Option<String>,
     pub text: Option<String>,
     pub title: Option<String>,
     pub style: Option<String>,
     pub ttl_ms: Option<u64>,
+    pub retention: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AckRequest {
+    pub id: Option<String>,
+    pub thread: Option<String>,
+    #[serde(default)]
+    pub pinned_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +146,7 @@ pub struct Annotation {
     pub appear_at: Instant,
     pub stream_started_at: Instant,
     pub revealed_base: usize,
+    pub retention: Retention,
     pub expires_at: Option<Instant>,
     pub anim_card: Option<[f64; 4]>,
     pub locked_focal: Option<((i32, i32), Placement)>,
@@ -96,6 +166,7 @@ pub struct SolvedItem {
     pub style: String,
     pub pulse: bool,
     pub appear_at: Instant,
+    pub retention: Retention,
     pub expires_at: Option<Instant>,
     pub window_rect: Rect,
     pub target_rect: Rect,
@@ -121,6 +192,8 @@ pub struct DebugSceneItem {
     pub revealed_chars: usize,
     pub effective_font_size: f32,
     pub style: String,
+    pub retention: Retention,
+    pub expires_in_ms: Option<u64>,
     pub window_rect: [i32; 4],
     pub target_rect: [i32; 4],
     pub visible: bool,
@@ -496,6 +569,9 @@ impl OverlayState {
             }
         }
 
+        let (retention, eff_ttl_ms) =
+            resolve_explicit_retention(req.retention.as_deref(), req.ttl_ms)?;
+
         let mut created_ids = Vec::with_capacity(msgs.len());
         for (i, msg) in msgs.into_iter().enumerate() {
             let id = format!("say-{}-{}", thread, self.next_id);
@@ -506,10 +582,7 @@ impl OverlayState {
             } else {
                 0
             };
-            let expires_at = req
-                .ttl_ms
-                .filter(|&ms| ms > 0)
-                .map(|ms| appear + Duration::from_millis(stream_ms + ms));
+            let expires_at = eff_ttl_ms.map(|ms| appear + Duration::from_millis(stream_ms + ms));
             let title = if is_new_thread && i == 0 {
                 title_first.clone()
             } else {
@@ -534,6 +607,7 @@ impl OverlayState {
                 appear_at: appear,
                 stream_started_at: appear,
                 revealed_base: 0,
+                retention,
                 expires_at,
                 anim_card: None,
                 locked_focal: None,
@@ -547,6 +621,8 @@ impl OverlayState {
             "thread": thread,
             "ids": created_ids,
             "width": stack_width,
+            "retention": retention.as_str(),
+            "ttl_ms": eff_ttl_ms,
         }))
     }
 
@@ -656,10 +732,16 @@ impl OverlayState {
                 "auto".into()
             }
         });
-        let expires_at = req
-            .ttl_ms
-            .filter(|&ms| ms > 0)
-            .map(|ms| now + Duration::from_millis(ms));
+        let (retention, eff_ttl_ms) =
+            resolve_explicit_retention(req.retention.as_deref(), req.ttl_ms)?;
+        let text = req.text.unwrap_or_default();
+        let cps = req.stream_cps.unwrap_or(self.cfg.stream_cps);
+        let stream_ms = if cps > 0.0 {
+            ((text.chars().count() as f32 / cps) * 1000.0) as u64
+        } else {
+            0
+        };
+        let expires_at = eff_ttl_ms.map(|ms| now + Duration::from_millis(stream_ms + ms));
 
         let ann = Annotation {
             id: id.clone(),
@@ -670,7 +752,7 @@ impl OverlayState {
             rel_target,
             rel_obstacles,
             title: req.title.unwrap_or_default(),
-            text: req.text.unwrap_or_default(),
+            text,
             style: req.style.unwrap_or_else(|| "info".into()),
             prefer,
             fixed_width: None,
@@ -679,6 +761,7 @@ impl OverlayState {
             appear_at: now,
             stream_started_at: now,
             revealed_base: 0,
+            retention,
             expires_at,
             anim_card: None,
             locked_focal: None,
@@ -696,6 +779,8 @@ impl OverlayState {
             "mode": if resolved_hwnd.is_some() { "window" } else { "focal" },
             "hwnd": resolved_hwnd,
             "window_rect": win_rect_out,
+            "retention": retention.as_str(),
+            "ttl_ms": eff_ttl_ms,
         }))
     }
 
@@ -706,6 +791,10 @@ impl OverlayState {
             .iter()
             .position(|a| a.id == id)
             .ok_or_else(|| format!("annotation not found: {id}"))?;
+        let parsed_ret = match req.retention.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(parse_retention(raw)?),
+            None => None,
+        };
         let cur_rev = self.revealed_len(&self.annotations[idx], now);
         let ann = &mut self.annotations[idx];
         if let Some(chunk) = req.append
@@ -725,20 +814,84 @@ impl OverlayState {
         if let Some(s) = req.style {
             ann.style = s;
         }
-        if let Some(ms) = req.ttl_ms {
-            ann.expires_at = if ms > 0 {
-                Some(now + std::time::Duration::from_millis(ms))
-            } else {
-                None
+        if let Some(r) = parsed_ret {
+            ann.retention = r;
+            ann.expires_at = match r {
+                Retention::Timed => {
+                    let ms = req.ttl_ms.filter(|&m| m > 0).unwrap_or(DEFAULT_TIMED_TTL_MS);
+                    Some(now + Duration::from_millis(ms))
+                }
+                Retention::UntilNext | Retention::UntilDismissed => None,
             };
+        } else if let Some(ms) = req.ttl_ms {
+            if ms > 0 {
+                ann.retention = Retention::Timed;
+                ann.expires_at = Some(now + Duration::from_millis(ms));
+            } else {
+                ann.expires_at = None;
+                if ann.retention == Retention::Timed {
+                    ann.retention = Retention::UntilNext;
+                }
+            }
         }
-        Ok(json!({ "ok": true, "id": id, "text_len": ann.text.chars().count() }))
+        Ok(json!({
+            "ok": true,
+            "id": id,
+            "text_len": ann.text.chars().count(),
+            "retention": ann.retention.as_str(),
+        }))
+    }
+
+    fn prune_unused_threads(&mut self) {
+        self.threads
+            .retain(|tk, _| self.annotations.iter().any(|a| a.thread.as_deref() == Some(tk.as_str())));
     }
 
     pub fn remove(&mut self, id: &str) -> Value {
         let before = self.annotations.len();
         self.annotations.retain(|a| a.id != id);
+        self.prune_unused_threads();
         json!({ "ok": true, "removed": self.annotations.len() < before })
+    }
+
+    /// Replaces transient (`timed` and `until_next`) items when a new request arrives,
+    /// while preserving `until_dismissed` items until explicit dismissal or acknowledgment.
+    pub fn clear_for_next_request(&mut self) -> Value {
+        let before = self.annotations.len();
+        self.annotations
+            .retain(|a| a.retention == Retention::UntilDismissed);
+        self.prune_unused_threads();
+        let removed = before - self.annotations.len();
+        json!({
+            "ok": true,
+            "removed": removed,
+            "kept_until_dismissed": self.annotations.len(),
+        })
+    }
+
+    /// Explicitly dismisses/acknowledges an item by `id`, a `thread`, all `until_dismissed`
+    /// items (`pinned_only: true`), or all active items (default).
+    pub fn acknowledge(&mut self, req: &AckRequest) -> Value {
+        let before = self.annotations.len();
+        if let Some(id) = req.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            self.annotations.retain(|a| a.id != id);
+        } else if let Some(th) = req.thread.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            self.annotations.retain(|a| a.thread.as_deref() != Some(th));
+        } else if req.pinned_only {
+            self.annotations
+                .retain(|a| a.retention != Retention::UntilDismissed);
+        } else {
+            self.annotations.clear();
+            self.threads.clear();
+            self.solved.clear();
+        }
+        self.prune_unused_threads();
+        let dismissed = before - self.annotations.len();
+        json!({
+            "ok": true,
+            "dismissed": dismissed,
+            "remaining": self.annotations.len(),
+        })
     }
 
     pub fn clear(&mut self) -> Value {
@@ -962,6 +1115,7 @@ impl OverlayState {
                     style: ann.style.clone(),
                     pulse: false,
                     appear_at: ann.appear_at,
+                    retention: ann.retention,
                     expires_at: ann.expires_at,
                     window_rect: wa_default,
                     target_rect: rect,
@@ -1090,6 +1244,7 @@ impl OverlayState {
                     style: ann.style.clone(),
                     pulse: ann.pulse,
                     appear_at: ann.appear_at,
+                    retention: ann.retention,
                     expires_at: ann.expires_at,
                     window_rect: work_area,
                     target_rect,
@@ -1135,6 +1290,7 @@ impl OverlayState {
                     style: ann.style.clone(),
                     pulse: ann.pulse,
                     appear_at: ann.appear_at,
+                    retention: ann.retention,
                     expires_at: ann.expires_at,
                     window_rect: wr,
                     target_rect,
@@ -1165,6 +1321,7 @@ impl OverlayState {
                     style: ann.style.clone(),
                     pulse: ann.pulse,
                     appear_at: ann.appear_at,
+                    retention: ann.retention,
                     expires_at: ann.expires_at,
                     window_rect: wr,
                     target_rect,
@@ -1257,6 +1414,7 @@ impl OverlayState {
                 style: ann.style.clone(),
                 pulse: ann.pulse,
                 appear_at: ann.appear_at,
+                retention: ann.retention,
                 expires_at: ann.expires_at,
                 window_rect: wr,
                 target_rect,
@@ -1328,12 +1486,14 @@ impl OverlayState {
 
         if !dead_ids.is_empty() {
             self.annotations.retain(|a| !dead_ids.contains(&a.id));
+            self.prune_unused_threads();
         }
         self.solved = solved;
     }
 
     pub fn debug_scene(&mut self, plat: &dyn Platform) -> Value {
         self.recompute_scene(plat);
+        let now = Instant::now();
         let items: Vec<DebugSceneItem> = self
             .solved
             .iter()
@@ -1349,6 +1509,10 @@ impl OverlayState {
                 revealed_chars: s.revealed_chars,
                 effective_font_size: s.effective_font_size,
                 style: s.style.clone(),
+                retention: s.retention,
+                expires_in_ms: s
+                    .expires_at
+                    .map(|exp| exp.saturating_duration_since(now).as_millis() as u64),
                 window_rect: s.window_rect.to_arr(),
                 target_rect: s.target_rect.to_arr(),
                 visible: s.visible,
@@ -1486,6 +1650,7 @@ mod tests {
                     stream_cps: Some(0.0),
                     pulse: Some(true),
                     ttl_ms: None,
+                    retention: None,
                 },
                 &plat,
             )
@@ -1532,6 +1697,7 @@ mod tests {
                     stream_cps: Some(0.0),
                     pulse: Some(true),
                     ttl_ms: None,
+                    retention: None,
                 },
                 &plat,
             )
@@ -1545,6 +1711,7 @@ mod tests {
                 title: None,
                 style: None,
                 ttl_ms: None,
+                retention: None,
             },
         )
         .unwrap();
@@ -1596,6 +1763,7 @@ mod tests {
                 stream_cps: Some(0.0),
                 pulse: Some(true),
                 ttl_ms: None,
+                retention: None,
             },
             &plat,
         )
@@ -1632,6 +1800,7 @@ mod tests {
                     width: Some(320),
                     stream_cps: Some(40.0),
                     ttl_ms: None,
+                    retention: None,
                 },
                 &plat,
             )
@@ -1688,6 +1857,7 @@ mod tests {
                 width: None,
                 stream_cps: Some(0.0),
                 ttl_ms: None,
+                retention: None,
             },
             &plat,
         )
@@ -1753,6 +1923,7 @@ mod tests {
                 width: None,
                 stream_cps: Some(0.0),
                 ttl_ms: None,
+                retention: None,
             },
             &SmallScreenPlat,
         )
@@ -1795,6 +1966,7 @@ mod tests {
                     stream_cps: Some(0.0),
                     pulse: Some(false),
                     ttl_ms: None,
+                    retention: None,
                 },
                 &plat,
             )
@@ -1847,6 +2019,7 @@ mod tests {
                 stream_cps: Some(0.0),
                 pulse: Some(true),
                 ttl_ms: None,
+                retention: None,
             },
             &plat,
         )
@@ -1898,5 +2071,85 @@ mod tests {
         assert!(!cfg.exclude_from_capture);
         let sc = st.debug_scene(&plat);
         assert_eq!(sc["status"]["state"], "idle");
+    }
+
+    #[test]
+    fn retention_lifecycle_timed_until_next_and_until_dismissed() {
+        let plat = MockPlatform::new(Rect::new(100, 100, 800, 600));
+        let mut st = fresh_state();
+
+        // 1. Timed bubble expires after TTL; until_next & until_dismissed have no timer
+        st.say(
+            SayRequest {
+                thread: Some("t-timed".into()),
+                text: Some("Quick ephemeral confirmation.".into()),
+                stream_cps: Some(0.0),
+                ttl_ms: Some(15),
+                retention: Some("timed".into()),
+                ..Default::default()
+            },
+            &plat,
+        )
+        .unwrap();
+        st.say(
+            SayRequest {
+                thread: Some("t-next".into()),
+                text: Some("Substantive answer kept until next request.".into()),
+                stream_cps: Some(0.0),
+                retention: Some("until_next".into()),
+                ..Default::default()
+            },
+            &plat,
+        )
+        .unwrap();
+        st.say(
+            SayRequest {
+                thread: Some("t-pin".into()),
+                text: Some("Critical checklist kept until explicit dismissal.".into()),
+                stream_cps: Some(0.0),
+                retention: Some("until_dismissed".into()),
+                ..Default::default()
+            },
+            &plat,
+        )
+        .unwrap();
+
+        let sc0 = st.debug_scene(&plat);
+        assert_eq!(sc0["count"], 3);
+        let by_th: HashMap<&str, &Value> = sc0["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| (it["thread"].as_str().unwrap(), it))
+            .collect();
+        assert_eq!(by_th["t-timed"]["retention"], "timed");
+        assert!(by_th["t-timed"]["expires_in_ms"].is_u64());
+        assert_eq!(by_th["t-next"]["retention"], "until_next");
+        assert!(by_th["t-next"]["expires_in_ms"].is_null());
+        assert_eq!(by_th["t-pin"]["retention"], "until_dismissed");
+        assert!(by_th["t-pin"]["expires_in_ms"].is_null());
+
+        // 2. After TTL elapses, ONLY the timed item disappears (and its thread anchor is pruned)
+        std::thread::sleep(Duration::from_millis(30));
+        let sc1 = st.debug_scene(&plat);
+        assert_eq!(sc1["count"], 2);
+        assert!(!st.threads.contains_key("t-timed"));
+
+        // 3. Next request clears `until_next` while preserving `until_dismissed`
+        let clr = st.clear_for_next_request();
+        assert_eq!(clr["removed"], 1);
+        assert_eq!(clr["kept_until_dismissed"], 1);
+        let sc2 = st.debug_scene(&plat);
+        assert_eq!(sc2["count"], 1);
+        assert_eq!(sc2["items"][0]["thread"], "t-pin");
+
+        // 4. Explicit acknowledgment removes `until_dismissed`
+        let ack = st.acknowledge(&AckRequest {
+            pinned_only: true,
+            ..Default::default()
+        });
+        assert_eq!(ack["dismissed"], 1);
+        assert_eq!(ack["remaining"], 0);
+        assert!(st.threads.is_empty());
     }
 }

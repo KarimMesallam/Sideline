@@ -18,7 +18,7 @@ use crate::platform::Platform;
 use crate::render::quick_ask::spawn_quick_ask_bar;
 use crate::sense::memory::SenseMode;
 use crate::sense::SenseService;
-use crate::state::{HotkeyStatus, OverlayState, SolvedItem, StatusPill};
+use crate::state::{HotkeyStatus, OverlayState, Retention, SolvedItem, StatusPill};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -480,6 +480,7 @@ impl D2DRenderer {
                         &cfg.theme,
                         cfg.card_opacity as f32 / 255.0,
                         s.effective_font_size,
+                        s.retention == Retention::UntilDismissed,
                         title_fmt,
                         body_fmt,
                         fade,
@@ -752,6 +753,7 @@ impl D2DRenderer {
         theme: &str,
         card_alpha: f32,
         eff_font: f32,
+        pinned: bool,
         title_fmt: &IDWriteTextFormat,
         body_fmt: &IDWriteTextFormat,
         fade: f32,
@@ -804,6 +806,17 @@ impl D2DRenderer {
         };
         if let Ok(rim) = unsafe { self.target.CreateSolidColorBrush(&rgba(255, 255, 255, th.rim_alpha * fade), None) } {
             unsafe { self.target.DrawRoundedRectangle(&rim_rr, &rim, 1.0, None) };
+        }
+
+        // Subtle top-right pin dot when reply stays until explicit dismissal/acknowledgment
+        if pinned {
+            let pt = Vector2 { X: rc.right - 14.0, Y: rc.top + 14.0 };
+            if let Ok(halo) = unsafe { self.target.CreateSolidColorBrush(&rgba(rgb.0, rgb.1, rgb.2, 0.24 * fade), None) } {
+                unsafe { self.target.FillEllipse(&D2D1_ELLIPSE { point: pt, radiusX: 6.0, radiusY: 6.0 }, &halo) };
+            }
+            if let Ok(dot) = unsafe { self.target.CreateSolidColorBrush(&rgba(rgb.0, rgb.1, rgb.2, 0.92 * fade), None) } {
+                unsafe { self.target.FillEllipse(&D2D1_ELLIPSE { point: pt, radiusX: 3.0, radiusY: 3.0 }, &dot) };
+            }
         }
 
         // Clean symmetrical equal padding on all 4 sides (no left quote bar!)

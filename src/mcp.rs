@@ -33,7 +33,8 @@ pub fn tools_manifest() -> Value {
                         "pause_ms": { "type": "integer", "default": 520, "description": "Natural beat pause (ms) after one bubble finishes streaming before the next appears." },
                         "width": { "type": "integer", "description": "Optional fixed bubble width in px (otherwise matched automatically across the thread)." },
                         "stream_cps": { "type": "number", "description": "Optional reading-speed override in chars/sec (0 = instant)." },
-                        "ttl_ms": { "type": "integer", "description": "Optional auto-fade timeout in ms after the bubble finishes streaming." }
+                        "ttl_ms": { "type": "integer", "description": "Optional auto-fade timeout in ms after the bubble finishes streaming (implies retention='timed')." },
+                        "retention": { "type": "string", "enum": ["timed", "until_next", "until_dismissed"], "description": "Reply visibility policy: 'timed' auto-fades after ttl_ms, 'until_next' stays until next request, 'until_dismissed' stays across requests until explicit dismissal/ack." }
                     }
                 }
             },
@@ -59,6 +60,7 @@ pub fn tools_manifest() -> Value {
                         "id": { "type": "string" },
                         "stream_cps": { "type": "number" },
                         "ttl_ms": { "type": "integer" },
+                        "retention": { "type": "string", "enum": ["timed", "until_next", "until_dismissed"] },
                         "pulse": { "type": "boolean", "default": true }
                     },
                     "required": ["text"]
@@ -75,7 +77,8 @@ pub fn tools_manifest() -> Value {
                         "text": { "type": "string" },
                         "title": { "type": "string" },
                         "style": { "type": "string", "enum": ["info", "action", "warn", "danger"] },
-                        "ttl_ms": { "type": "integer" }
+                        "ttl_ms": { "type": "integer" },
+                        "retention": { "type": "string", "enum": ["timed", "until_next", "until_dismissed"] }
                     },
                     "required": ["id"]
                 }

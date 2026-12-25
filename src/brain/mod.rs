@@ -11,7 +11,10 @@ use crate::audio::AudioService;
 use crate::platform::Platform;
 use crate::sense::memory::SenseMode;
 use crate::sense::SenseService;
-use crate::state::{OverlayState, PointRequest, SayRequest, StatusRequest};
+use crate::state::{
+    parse_retention, OverlayState, PointRequest, Retention, SayRequest, StatusRequest,
+    DEFAULT_TIMED_TTL_MS,
+};
 use llm::{discover_local_providers, query_brain, BrainConfig, ChatTurn, SpatialReply};
 use modes::{ModeProfile, ModeRegistry};
 use serde::Deserialize;
@@ -27,6 +30,10 @@ pub struct AskRequest {
     pub attach_screen: bool,
     #[serde(default)]
     pub clear_first: Option<bool>,
+    #[serde(default)]
+    pub retention: Option<String>,
+    #[serde(default)]
+    pub ttl_ms: Option<u64>,
 }
 
 fn default_true() -> bool {
@@ -53,6 +60,7 @@ pub struct BrainInner {
     pub last_proactive: Instant,
     pub proactive_backoff_secs: u64,
     pub busy: bool,
+    pub reply_seq: u64,
 }
 
 pub struct BrainService {
@@ -94,6 +102,7 @@ impl BrainService {
                 last_proactive: Instant::now() - Duration::from_secs(600),
                 proactive_backoff_secs: 45,
                 busy: false,
+                reply_seq: 0,
             }),
             overlay,
             plat,
@@ -114,6 +123,8 @@ impl BrainService {
                             query,
                             attach_screen: true,
                             clear_first: Some(true),
+                            retention: None,
+                            ttl_ms: None,
                         });
                     });
                 }
@@ -339,10 +350,11 @@ impl BrainService {
         let system_prompt = format!(
             "{}\n\nYou are rendering directly onto the user's desktop via Sideline.\n\
              Respond ONLY with valid compact JSON matching:\n\
-             {{\"bubbles\":[\"1-2 concise sentences (no title needed)\"],\"pointers\":[{{\"rel_point\":[0.5,0.4],\"target_style\":\"beacon\",\"text\":\"short pointer note\",\"style\":\"info\"}}],\"speak\":\"optional 1-sentence spoken reply\"}}\n\
+             {{\"bubbles\":[\"1-2 concise sentences (no title needed)\"],\"pointers\":[{{\"rel_point\":[0.5,0.4],\"target_style\":\"beacon\",\"text\":\"short pointer note\",\"style\":\"info\"}}],\"retention\":\"timed|until_next|until_dismissed\",\"speak\":\"optional 1-sentence spoken reply\"}}\n\
              Rules:\n\
              - Keep `bubbles` short (1-3 bubbles max, 1-2 crisp sentences each, plain text, no markdown).\n\
              - Omit `pointers` (empty array) unless referring to a specific region on screen.\n\
+             - Choose `retention` based on reply importance (never assume reading is detected): `timed` for brief confirmations/ephemeral facts, `until_next` for explanations or a single pointer that stays until the next request, `until_dismissed` for warnings, errors, checklists, or multi-step instructions that must stay until explicitly dismissed.\n\
              - Coordinates in `rel_point` [u,v] or `rel_rect` [u1,v1,u2,v2] are normalized 0.0..1.0 of the screen.",
             profile.persona
         );
@@ -375,8 +387,29 @@ impl BrainService {
             }
         };
 
+        // Determine deterministic reply visibility policy (never assumes reading can be detected)
+        let (retention, ttl_ms) = classify_reply_retention(
+            &reply,
+            &profile,
+            &query,
+            req.retention.as_deref(),
+            req.ttl_ms,
+        );
+
         // Render spatial bubbles + pointers directly in-process (< 1 ms!)
-        self.render_spatial_reply(&reply, &profile, req.clear_first.unwrap_or(true));
+        let reply_seq = {
+            let mut g = self.inner.lock().unwrap();
+            g.reply_seq += 1;
+            g.reply_seq
+        };
+        self.render_spatial_reply(
+            &reply,
+            &profile,
+            req.clear_first.unwrap_or(true),
+            retention,
+            ttl_ms,
+            reply_seq,
+        );
 
         // Save concise turn to rolling conversation memory
         {
@@ -408,19 +441,36 @@ impl BrainService {
             "ok": true,
             "mode": profile.id,
             "attached_screen": frame_b64.is_some(),
+            "retention": retention.as_str(),
+            "ttl_ms": ttl_ms,
             "reply": reply,
         }))
     }
 
-    fn render_spatial_reply(&self, reply: &SpatialReply, profile: &ModeProfile, clear_first: bool) {
+    fn render_spatial_reply(
+        &self,
+        reply: &SpatialReply,
+        profile: &ModeProfile,
+        clear_first: bool,
+        retention: Retention,
+        ttl_ms: Option<u64>,
+        reply_seq: u64,
+    ) {
         let mut st = self.overlay.lock().unwrap();
         if clear_first {
-            st.clear();
+            // Preserve `until_dismissed` items across subsequent requests; replace only transient ones.
+            st.clear_for_next_request();
         }
+        let thread_name = if retention == Retention::UntilDismissed {
+            format!("sideline-pinned-{reply_seq}")
+        } else {
+            "sideline".into()
+        };
+        let ret_str = Some(retention.as_str().to_string());
         if !reply.bubbles.is_empty() {
             let _ = st.say(
                 SayRequest {
-                    thread: Some("sideline".into()),
+                    thread: Some(thread_name),
                     title: None, // Title-less clean bubbles by default!
                     text: None,
                     messages: Some(reply.bubbles.clone()),
@@ -429,7 +479,8 @@ impl BrainService {
                     pause_ms: Some(420),
                     width: None,
                     stream_cps: None,
-                    ttl_ms: Some(18_000),
+                    ttl_ms,
+                    retention: ret_str.clone(),
                 },
                 self.plat.as_ref(),
             );
@@ -437,7 +488,7 @@ impl BrainService {
         for (i, ptr) in reply.pointers.iter().enumerate() {
             let _ = st.upsert(
                 PointRequest {
-                    id: Some(format!("brain-ptr-{i}")),
+                    id: Some(format!("brain-ptr-{reply_seq}-{i}")),
                     kind: Some("callout".into()),
                     hwnd: None,
                     window: ptr.window.clone(),
@@ -454,7 +505,8 @@ impl BrainService {
                     prefer: None,
                     stream_cps: None,
                     pulse: Some(true),
-                    ttl_ms: Some(18_000),
+                    ttl_ms,
+                    retention: ret_str.clone(),
                 },
                 self.plat.as_ref(),
             );
@@ -462,6 +514,103 @@ impl BrainService {
         drop(st);
         (self.on_dirty)();
     }
+}
+
+/// Resolves deterministic visibility policy (`timed`, `until_next`, `until_dismissed`)
+/// from explicit overrides, content/mode signals, and optional model hint — without
+/// assuming reading can be detected.
+pub fn classify_reply_retention(
+    reply: &SpatialReply,
+    profile: &ModeProfile,
+    query: &str,
+    req_retention: Option<&str>,
+    req_ttl_ms: Option<u64>,
+) -> (Retention, Option<u64>) {
+    // 1. Explicit caller override always wins.
+    if let Some(raw) = req_retention.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(r) = parse_retention(raw)
+    {
+        let ttl = match r {
+            Retention::Timed => Some(
+                req_ttl_ms
+                    .or(reply.ttl_ms)
+                    .filter(|&m| m > 0)
+                    .unwrap_or(DEFAULT_TIMED_TTL_MS),
+            ),
+            Retention::UntilNext | Retention::UntilDismissed => None,
+        };
+        return (r, ttl);
+    }
+
+    // 2. Deterministic importance / action-required signals.
+    let q_low = query.to_ascii_lowercase();
+    let user_asked_pin = [
+        "pin this",
+        "keep this",
+        "keep on screen",
+        "stay on screen",
+        "don't hide",
+        "do not hide",
+        "until i dismiss",
+        "remind me",
+    ]
+    .iter()
+    .any(|kw| q_low.contains(kw));
+
+    let has_alert_pointer = reply.pointers.iter().any(|p| {
+        matches!(
+            p.style.as_deref().map(|s| s.to_ascii_lowercase()).as_deref(),
+            Some("warn" | "danger")
+        )
+    });
+
+    let combined = reply.bubbles.join("\n").to_ascii_lowercase();
+    let has_multi_step = (combined.contains("1.") && combined.contains("2."))
+        || (combined.contains("step 1") && combined.contains("step 2"));
+
+    let requires_ack = user_asked_pin
+        || has_alert_pointer
+        || profile.id == "watch"
+        || reply.pointers.len() >= 2
+        || reply.bubbles.len() >= 3
+        || has_multi_step;
+
+    // 3. Respect explicit LLM retention hint (with safety floor so warnings/multi-step don't auto-vanish).
+    if let Some(raw) = reply.retention.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(llm_r) = parse_retention(raw)
+    {
+        let final_r = if requires_ack && llm_r == Retention::Timed {
+            Retention::UntilDismissed
+        } else {
+            llm_r
+        };
+        let ttl = match final_r {
+            Retention::Timed => Some(
+                req_ttl_ms
+                    .filter(|&m| m > 0)
+                    .unwrap_or_else(|| reply.ttl_ms.unwrap_or(DEFAULT_TIMED_TTL_MS).clamp(5_000, 60_000)),
+            ),
+            Retention::UntilNext | Retention::UntilDismissed => None,
+        };
+        return (final_r, ttl);
+    }
+
+    // 4. Deterministic default classification.
+    if requires_ack {
+        return (Retention::UntilDismissed, None);
+    }
+    let short_single_bubble = reply.pointers.is_empty()
+        && reply.bubbles.len() == 1
+        && reply.bubbles[0].chars().count() <= 140;
+    let stateful_mode = matches!(profile.id.as_str(), "meeting" | "copilot" | "tutor");
+    if short_single_bubble && !stateful_mode {
+        let ttl = req_ttl_ms
+            .filter(|&m| m > 0)
+            .unwrap_or(DEFAULT_TIMED_TTL_MS);
+        return (Retention::Timed, Some(ttl));
+    }
+
+    (Retention::UntilNext, None)
 }
 
 #[cfg(test)]
@@ -503,5 +652,137 @@ mod tests {
         // Privacy blocked (1Password) -> blocked!
         sense.mem.lock().unwrap().privacy_blocked = true;
         assert!(!brain.can_emit_proactive_whisper(Instant::now()));
+    }
+
+    #[test]
+    fn classify_reply_retention_covers_timed_until_next_and_until_dismissed() {
+        let reg = ModeRegistry::default();
+        let ambient = reg.profiles.iter().find(|p| p.id == "ambient").unwrap().clone();
+        let meeting = reg.profiles.iter().find(|p| p.id == "meeting").unwrap().clone();
+        let watch = reg.profiles.iter().find(|p| p.id == "watch").unwrap().clone();
+
+        // 1. Brief 1-bubble confirmation in ambient mode -> timed
+        let brief = SpatialReply {
+            bubbles: vec!["Yes, port 8081 is healthy.".into()],
+            pointers: vec![],
+            speak: None,
+            retention: None,
+            ttl_ms: None,
+        };
+        let (r1, ttl1) = classify_reply_retention(&brief, &ambient, "is 8081 up?", None, None);
+        assert_eq!(r1, Retention::Timed);
+        assert_eq!(ttl1, Some(DEFAULT_TIMED_TTL_MS));
+
+        // 2. Same brief talking point in Meeting Copilot -> until_next (stays until next topic)
+        let (r2, ttl2) = classify_reply_retention(&brief, &meeting, "what's the Q3 figure?", None, None);
+        assert_eq!(r2, Retention::UntilNext);
+        assert_eq!(ttl2, None);
+
+        // 3. Longer explanation or 2 bubbles in ambient mode -> until_next
+        let explain = SpatialReply {
+            bubbles: vec![
+                "The borrow checker rejected it because `st` is still locked.".into(),
+                "Drop the mutex guard before calling `on_dirty()`.".into(),
+            ],
+            pointers: vec![],
+            speak: None,
+            retention: None,
+            ttl_ms: None,
+        };
+        let (r3, ttl3) = classify_reply_retention(&explain, &ambient, "why does this fail?", None, None);
+        assert_eq!(r3, Retention::UntilNext);
+        assert_eq!(ttl3, None);
+
+        // 4. Multi-step / numbered instructions -> until_dismissed (even if LLM guessed timed)
+        let steps = SpatialReply {
+            bubbles: vec!["1. Stop the daemon.\n2. Copy the binary.\n3. Restart.".into()],
+            pointers: vec![],
+            speak: None,
+            retention: Some("timed".into()),
+            ttl_ms: Some(5000),
+        };
+        let (r4, ttl4) = classify_reply_retention(&steps, &ambient, "how do I deploy?", None, None);
+        assert_eq!(r4, Retention::UntilDismissed);
+        assert_eq!(ttl4, None);
+
+        // 5. Watch mode alert or warn/danger pointer -> until_dismissed
+        let (r5, _) = classify_reply_retention(&brief, &watch, "watch build", None, None);
+        assert_eq!(r5, Retention::UntilDismissed);
+
+        // 6. User asks to pin/keep on screen -> until_dismissed
+        let (r6, _) = classify_reply_retention(&brief, &ambient, "pin this on screen", None, None);
+        assert_eq!(r6, Retention::UntilDismissed);
+
+        // 7. Explicit caller override wins
+        let (r7, ttl7) = classify_reply_retention(&steps, &ambient, "steps", Some("timed"), Some(2500));
+        assert_eq!(r7, Retention::Timed);
+        assert_eq!(ttl7, Some(2500));
+    }
+
+    #[test]
+    fn render_spatial_reply_preserves_pinned_items_across_subsequent_requests() {
+        let p = std::env::temp_dir().join(format!("so-brain-ret-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let ov = Arc::new(Mutex::new(OverlayState::new(p)));
+        let plat = Arc::new(DummyPlat);
+        let sense = SenseService::new(SenseMode::OnDemand);
+        let audio = AudioService::new();
+        let brain = BrainService::new(
+            Arc::clone(&ov),
+            Arc::clone(&plat) as Arc<dyn Platform>,
+            sense,
+            audio,
+            Arc::new(|| {}),
+        );
+        let ambient = brain.inner.lock().unwrap().modes.active();
+
+        // Turn 1: pinned reply (until_dismissed)
+        let r1 = SpatialReply {
+            bubbles: vec!["1. Back up config.\n2. Run migration.".into()],
+            pointers: vec![llm::SpatialPointerSpec {
+                text: "Danger zone".into(),
+                title: String::new(),
+                rel_point: Some([0.4, 0.4]),
+                rel_rect: None,
+                window: None,
+                target_style: Some("beacon".into()),
+                style: Some("danger".into()),
+            }],
+            speak: None,
+            retention: None,
+            ttl_ms: None,
+        };
+        brain.render_spatial_reply(&r1, &ambient, true, Retention::UntilDismissed, None, 1);
+
+        // Turn 2: until_next reply -> must NOT clear Turn 1's pinned bubble or pointer!
+        let r2 = SpatialReply {
+            bubbles: vec!["Here is a regular explanation.".into()],
+            pointers: vec![],
+            speak: None,
+            retention: None,
+            ttl_ms: None,
+        };
+        brain.render_spatial_reply(&r2, &ambient, true, Retention::UntilNext, None, 2);
+        assert_eq!(ov.lock().unwrap().annotations.len(), 3);
+
+        // Turn 3: timed reply -> replaces Turn 2's until_next, STILL preserves Turn 1's pinned items!
+        let r3 = SpatialReply {
+            bubbles: vec!["Done.".into()],
+            pointers: vec![],
+            speak: None,
+            retention: None,
+            ttl_ms: None,
+        };
+        brain.render_spatial_reply(&r3, &ambient, true, Retention::Timed, Some(15_000), 3);
+        let st = ov.lock().unwrap();
+        assert_eq!(st.annotations.len(), 3);
+        assert_eq!(
+            st.annotations.iter().filter(|a| a.retention == Retention::UntilDismissed).count(),
+            2
+        );
+        assert_eq!(
+            st.annotations.iter().filter(|a| a.retention == Retention::Timed).count(),
+            1
+        );
     }
 }

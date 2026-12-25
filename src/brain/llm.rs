@@ -104,6 +104,10 @@ pub struct SpatialReply {
     pub pointers: Vec<SpatialPointerSpec>,
     #[serde(default)]
     pub speak: Option<String>,
+    #[serde(default)]
+    pub retention: Option<String>,
+    #[serde(default)]
+    pub ttl_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -221,6 +225,8 @@ pub fn parse_spatial_reply(raw: &str) -> SpatialReply {
         speak: bubbles.first().cloned(),
         bubbles,
         pointers: Vec::new(),
+        retention: None,
+        ttl_ms: None,
     }
 }
 

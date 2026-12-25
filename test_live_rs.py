@@ -148,6 +148,56 @@ def _capture(path: Path) -> None:
         s.grabWindow(0).save(str(path), "PNG")
 
 
+def _send_key_combo(vks: list[int]) -> None:
+    KEYEVENTF_KEYUP = 0x0002
+    for vk in vks:
+        user32.keybd_event(vk, 0, 0, 0)
+        time.sleep(0.015)
+    for vk in reversed(vks):
+        user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+        time.sleep(0.015)
+
+
+def _get_edit_text(hwnd: int) -> str:
+    WM_GETTEXT = 0x000D
+    user32.SendMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+    user32.SendMessageW.restype = ctypes.c_ssize_t
+    buf = ctypes.create_unicode_buffer(256)
+    user32.SendMessageW(wt.HWND(hwnd), WM_GETTEXT, 256, ctypes.addressof(buf))
+    return buf.value
+
+
+def _wait_quick_ask_hwnd(timeout_s: float = 2.5) -> int:
+    end = time.monotonic() + timeout_s
+    while time.monotonic() < end:
+        h = user32.FindWindowW("SidelineQuickAskBar", None)
+        if h:
+            return int(h)
+        time.sleep(0.03)
+    return 0
+
+
+def _check_dark_frame(hwnd: int, shot_path: Path) -> tuple[tuple[int, int, int], ...]:
+    rc = RECT()
+    user32.GetWindowRect(wt.HWND(hwnd), ctypes.byref(rc))
+    x, y, w, h = rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top
+    s = QGuiApplication.primaryScreen()
+    assert s is not None
+    pm = s.grabWindow(0, x, y, w, h)
+    pm.save(str(shot_path), "PNG")
+    img = pm.toImage()
+    # Sample outer padding frame around the dark EDIT box (x=18..w-18, y=15..h-15)
+    pts = [(6, 6), (w - 7, 6), (6, h - 7), (w - 7, h - 7), (6, h // 2), (w - 7, h // 2)]
+    samples = []
+    for px, py in pts:
+        c = img.pixelColor(px, py)
+        samples.append((c.red(), c.green(), c.blue()))
+        assert c.red() < 60 and c.green() < 65 and c.blue() < 75, (
+            f"Expected dark obsidian Quick Ask frame at ({px},{py}), got RGB=({c.red()},{c.green()},{c.blue()})"
+        )
+    return tuple(samples)
+
+
 def main() -> int:
     exe = Path(sys.argv[1])
     out_dir = Path(sys.argv[2])
@@ -211,6 +261,50 @@ def main() -> int:
         # Restore default without persisting so user's saved config.json isn't touched
         client.configure(quick_ask_hotkey="Ctrl+Shift+Space")
         print(f"PASS check0b_quick_ask_hotkey_conflict: detected conflict warning & re-registered cleanly")
+
+        # Check 0c: Live Quick Ask dark frame (1st AND 2nd open) + Ctrl+Backspace word deletion!
+        VK_CONTROL, VK_SHIFT, VK_MENU, VK_BACK, VK_ESCAPE, VK_F10 = 0x11, 0x10, 0x12, 0x08, 0x1B, 0x79
+        EM_SETSEL = 0x00B1
+        qa_hk = client.configure(quick_ask_hotkey="Alt+Shift+F10")["quick_ask_hotkey_status"]
+        assert qa_hk["registered"] is True, f"Failed to register Alt+Shift+F10: {qa_hk}"
+        _send_key_combo([VK_MENU, VK_SHIFT, VK_F10])
+        qa_hwnd = _wait_quick_ask_hwnd()
+        assert qa_hwnd != 0, "Quick Ask bar did not open via Alt+Shift+F10"
+        _pump(app, 250)
+        samples1 = _check_dark_frame(qa_hwnd, out_dir / "qa_open1.png")
+
+        edit_hwnd = int(user32.FindWindowExW(wt.HWND(qa_hwnd), None, "EDIT", None))
+        assert edit_hwnd != 0, "Could not locate Quick Ask child EDIT control"
+        for ch in "HELLO WORLD TEST":
+            _send_key_combo([0x20 if ch == " " else ord(ch)])
+        _pump(app, 100)
+        assert _get_edit_text(edit_hwnd) == "hello world test", f"Unexpected typed text: {_get_edit_text(edit_hwnd)!r}"
+
+        # Press Ctrl+Backspace twice -> must delete words, NEVER insert 0x7F white-box glyphs!
+        _send_key_combo([VK_CONTROL, VK_BACK])
+        _pump(app, 120)
+        txt1 = _get_edit_text(edit_hwnd)
+        assert "\x7f" not in txt1 and txt1 == "hello world ", f"Ctrl+Backspace #1 failed: {txt1!r}"
+
+        _send_key_combo([VK_CONTROL, VK_BACK])
+        _pump(app, 120)
+        txt2 = _get_edit_text(edit_hwnd)
+        assert "\x7f" not in txt2 and txt2 == "hello ", f"Ctrl+Backspace #2 failed: {txt2!r}"
+
+        # Dismiss via Esc and RE-OPEN a 2nd time to verify zero white frame regression!
+        _send_key_combo([VK_ESCAPE])
+        _pump(app, 250)
+        assert _wait_quick_ask_hwnd(0.3) == 0, "Quick Ask did not close on Esc"
+
+        _send_key_combo([VK_MENU, VK_SHIFT, VK_F10])
+        qa_hwnd2 = _wait_quick_ask_hwnd()
+        assert qa_hwnd2 != 0, "Quick Ask bar did not reopen 2nd time"
+        _pump(app, 250)
+        samples2 = _check_dark_frame(qa_hwnd2, out_dir / "qa_open2.png")
+        _send_key_combo([VK_ESCAPE])
+        _pump(app, 200)
+        client.configure(quick_ask_hotkey="Ctrl+Shift+Space")
+        print(f"PASS check0c_quick_ask_frame_and_ctrl_backspace: open1={samples1[0]} open2={samples2[0]} ctrl_bs=['{txt1}','{txt2}']")
 
         # Build controlled TargetApp
         win = QWidget(None, Qt.WindowStaysOnTopHint)
@@ -448,7 +542,49 @@ def main() -> int:
         assert len(ask_res["reply"].get("bubbles", [])) >= 1
         _pump(app, 700)
         _capture(out_dir / "sideline_live_ask.png")
-        print(f"PASS check12_brain_modes_and_live_ask: provider={providers[0]['name']} ({providers[0]['models'][0]}) latency={ask_ms:.0f}ms bubbles={len(ask_res['reply']['bubbles'])}")
+        print(f"PASS check12_brain_modes_and_live_ask: provider={providers[0]['name']} ({providers[0]['models'][0]}) latency={ask_ms:.0f}ms retention={ask_res.get('retention')} bubbles={len(ask_res['reply']['bubbles'])}")
+
+        # Check 13: Smart Reply Visibility (timed vs until_next vs until_dismissed + explicit POST /ack)
+        client.clear()
+        client.say(thread="qa-timed", text="Ephemeral confirmation.", retention="timed", ttl_ms=450, stream_cps=0, position="top-left")
+        client.say(thread="qa-next", text="Kept until next request.", retention="until_next", stream_cps=0, position="mid-left")
+        client.say(thread="qa-pin", text="Pinned until explicit dismissal.", retention="until_dismissed", stream_cps=0, position="bottom-right")
+        _pump(app, 180)
+        sc_ret0 = {it["thread"]: it for it in client.scene()["items"]}
+        assert sc_ret0["qa-timed"]["retention"] == "timed" and sc_ret0["qa-timed"]["expires_in_ms"] is not None
+        assert sc_ret0["qa-next"]["retention"] == "until_next" and sc_ret0["qa-next"]["expires_in_ms"] is None
+        assert sc_ret0["qa-pin"]["retention"] == "until_dismissed" and sc_ret0["qa-pin"]["expires_in_ms"] is None
+        _capture(out_dir / "sideline_retention_tiers.png")
+
+        # Wait past timed TTL -> ONLY qa-timed vanishes; qa-next & qa-pin remain!
+        _pump(app, 650)
+        threads_after_ttl = {it["thread"] for it in client.scene()["items"]}
+        assert threads_after_ttl == {"qa-next", "qa-pin"}, f"Expected qa-timed expired, got {threads_after_ttl}"
+
+        # Next /ask request (explicitly timed 700ms, no screen for instant <1s turn) replaces qa-next while preserving qa-pin!
+        ask2 = client.req(
+            "POST",
+            "/ask",
+            {"query": "Reply with just: OK", "attach_screen": False, "retention": "timed", "ttl_ms": 700},
+            timeout=25,
+        )
+        assert ask2.get("ok") is True and ask2.get("retention") == "timed" and ask2.get("ttl_ms") == 700
+        _pump(app, 150)
+        threads_after_ask = {it["thread"] for it in client.scene()["items"]}
+        assert "qa-next" not in threads_after_ask, f"until_next should have cleared on next request: {threads_after_ask}"
+        assert "qa-pin" in threads_after_ask, f"until_dismissed must survive next request: {threads_after_ask}"
+        assert "sideline" in threads_after_ask, f"new ask reply missing: {threads_after_ask}"
+
+        # Wait for /ask timed reply to finish streaming + expire -> ONLY qa-pin survives!
+        _pump(app, 2200)
+        threads_after_ask_ttl = {it["thread"] for it in client.scene()["items"]}
+        assert threads_after_ask_ttl == {"qa-pin"}, f"Expected only qa-pin after timed ask expired, got {threads_after_ask_ttl}"
+
+        # Explicit acknowledgment dismisses qa-pin cleanly!
+        ack_res = client.req("POST", "/ack", {"thread": "qa-pin"})
+        assert ack_res.get("ok") is True and ack_res["dismissed"] == 1 and ack_res["remaining"] == 0
+        assert client.scene()["count"] == 0
+        print("PASS check13_smart_reply_visibility: timed expired, until_next replaced on next ask, until_dismissed survived & cleared via /ack")
 
         tl = subprocess.check_output(["tasklist", "/FI", f"PID eq {daemon.pid}", "/FO", "CSV", "/NH"], text=True).strip()
         print(f"METRICS daemon_ram: {tl}")

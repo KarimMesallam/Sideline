@@ -97,6 +97,7 @@
         <button onclick="demoUnderline()">Underline Text</button>
         <button onclick="demoStream()">Live LLM Stream</button>
         <button onclick="demoCluster()">4-Cluster Self-Correct</button>
+        <button onclick="ackPinned()">Ack Pinned</button>
         <button class="danger" onclick="clearAll()">Clear All</button>
       </div>
       <div class="status" id="lab_status"></div>
@@ -475,6 +476,12 @@ async function demoUnderline() {
   $("lab_status").textContent = "Underlined normalized screen region [0.35, 0.42 -> 0.56, 0.46].";
 }
 
+async function ackPinned() {
+  const r = await fetch("/ack", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ pinned_only: true }) });
+  const j = await r.json();
+  $("lab_status").textContent = "Acknowledged " + (j.dismissed || 0) + " pinned item(s).";
+}
+
 async function clearAll() {
   await fetch("/annotations", { method:"DELETE" });
   await fetch("/status", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ state:"idle" }) });
@@ -609,7 +616,7 @@ async function askNow() {
   $("brain_status").textContent = "Thinking & capturing screen...";
   const r = await fetch("/ask", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ query: q, attach_screen: true }) });
   const j = await r.json();
-  $("brain_status").textContent = j.ok ? ("Answered on screen (" + (j.reply?.bubbles?.length || 0) + " bubbles, " + (j.reply?.pointers?.length || 0) + " pointers).") : ("Error: " + j.error);
+  $("brain_status").textContent = j.ok ? ("Answered on screen (" + (j.reply?.bubbles?.length || 0) + " bubbles, " + (j.reply?.pointers?.length || 0) + " pointers, visibility: " + (j.retention || "until_next") + ").") : ("Error: " + j.error);
 }
 
 async function boot() {

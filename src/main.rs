@@ -8,11 +8,9 @@ mod http;
 mod layout;
 mod mcp;
 mod platform;
+mod render;
 mod sense;
 mod state;
-
-#[cfg(windows)]
-mod render;
 
 use crate::config::VisualConfig;
 use crate::http::LoopbackClient;
@@ -35,6 +33,7 @@ fn main() {
         "status" => cmd_status(port, &args[1..]),
         "stream" => cmd_stream(port, &args[1..]),
         "clear" => cmd_clear(port, &args[1..]),
+        "ack" => cmd_ack(port, &args[1..]),
         "fonts" => print_json(LoopbackClient::new(port).request("GET", "/fonts", None)),
         "sense" => cmd_sense(port, &args[1..]),
         "context" => print_json(LoopbackClient::new(port).request("GET", "/context/recent", None)),
@@ -59,7 +58,7 @@ fn main() {
 
 fn print_help() {
     println!(
-        "sideline {}\n\nUsage:\n  sideline serve [--port 18901] [--open]      Run click-through overlay daemon + tray + /settings UI\n  sideline mcp [--port 18901]                 Run stdio JSON-RPC 2.0 MCP server for LLMs\n  sideline say --text <msg> [--thread ID] [--title T] [--position auto|top-right|...] [--style info|action|warn|danger]\n  sideline point --text <msg> [--title T] [--window active|name] [--focal x,y] [--rel u,v] [--rel-rect u1,v1,u2,v2] [--target-style auto|beacon|ring|underline|none]\n  sideline status --state idle|listening|thinking|speaking|paused [--mode ambient] [--text msg] [--level 0.6]\n  sideline stream --id <id> --append <chunk>\n  sideline clear [--id <id> | --thread <name>]\n  sideline windows | fonts | scene | health | settings | shutdown",
+        "sideline {}\n\nUsage:\n  sideline serve [--port 18901] [--open]      Run click-through overlay daemon + tray + /settings UI\n  sideline mcp [--port 18901]                 Run stdio JSON-RPC 2.0 MCP server for LLMs\n  sideline say --text <msg> [--thread ID] [--title T] [--position auto|top-right|...] [--style info|action|warn|danger]\n  sideline point --text <msg> [--title T] [--window active|name] [--focal x,y] [--rel u,v] [--rel-rect u1,v1,u2,v2] [--target-style auto|beacon|ring|underline|none]\n  sideline status --state idle|listening|thinking|speaking|paused [--mode ambient] [--text msg] [--level 0.6]\n  sideline stream --id <id> --append <chunk>\n  sideline clear [--id <id> | --thread <name>]\n  sideline ack [--id <id> | --thread <name> | --pinned]\n  sideline windows | fonts | scene | health | settings | shutdown",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -112,6 +111,9 @@ fn cmd_say(port: u16, args: &[String]) -> Result<(), String> {
     if let Some(ttl) = parse_flag(args, "--ttl").and_then(|s| s.parse::<u64>().ok()) {
         obj["ttl_ms"] = json!(ttl);
     }
+    if let Some(ret) = parse_flag(args, "--retention") {
+        obj["retention"] = json!(ret);
+    }
     print_json(LoopbackClient::new(port).request("POST", "/say", Some(&obj)))
 }
 
@@ -161,6 +163,9 @@ fn cmd_point(port: u16, args: &[String]) -> Result<(), String> {
     if let Some(ttl) = parse_flag(args, "--ttl").and_then(|s| s.parse::<u64>().ok()) {
         obj["ttl_ms"] = json!(ttl);
     }
+    if let Some(ret) = parse_flag(args, "--retention") {
+        obj["retention"] = json!(ret);
+    }
     print_json(LoopbackClient::new(port).request("POST", "/point", Some(&obj)))
 }
 
@@ -172,11 +177,14 @@ fn cmd_ask(port: u16, args: &[String]) -> Result<(), String> {
         return Err("usage: sideline ask --query \"what is on my screen?\"".into());
     }
     let attach = !args.iter().any(|a| a == "--no-screen");
-    print_json(LoopbackClient::new(port).request(
-        "POST",
-        "/ask",
-        Some(&json!({ "query": query, "attach_screen": attach })),
-    ))
+    let mut obj = json!({ "query": query, "attach_screen": attach });
+    if let Some(ret) = parse_flag(args, "--retention") {
+        obj["retention"] = json!(ret);
+    }
+    if let Some(ttl) = parse_flag(args, "--ttl").and_then(|s| s.parse::<u64>().ok()) {
+        obj["ttl_ms"] = json!(ttl);
+    }
+    print_json(LoopbackClient::new(port).request("POST", "/ask", Some(&obj)))
 }
 
 fn cmd_sense(port: u16, args: &[String]) -> Result<(), String> {
@@ -234,6 +242,15 @@ fn cmd_clear(port: u16, args: &[String]) -> Result<(), String> {
         "/annotations".into()
     };
     print_json(LoopbackClient::new(port).request("DELETE", &path, None))
+}
+
+fn cmd_ack(port: u16, args: &[String]) -> Result<(), String> {
+    let obj = json!({
+        "id": parse_flag(args, "--id"),
+        "thread": parse_flag(args, "--thread"),
+        "pinned_only": args.iter().any(|a| a == "--pinned"),
+    });
+    print_json(LoopbackClient::new(port).request("POST", "/ack", Some(&obj)))
 }
 
 fn cmd_open_settings(port: u16) -> Result<(), String> {
