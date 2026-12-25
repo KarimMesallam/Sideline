@@ -10,7 +10,7 @@ use windows::core::Interface;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::DataWriter;
-use windows::Win32::Foundation::{HMODULE, RECT};
+use windows::Win32::Foundation::{HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
@@ -29,7 +29,11 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, GetWindowDisplayAffinity, SM_CXSCREEN, SM_CYSCREEN,
+};
+
+pub type DirtyBbox = (i32, i32, i32, i32);
 
 pub struct CapturedFrame {
     pub width: u32,
@@ -37,6 +41,13 @@ pub struct CapturedFrame {
     pub dhash: u64,
     pub jpeg_bytes: Vec<u8>,
     pub dirty_area_pct: f32,
+    pub dirty_bbox_area_px: u64,
+    pub dirty_bbox: Option<DirtyBbox>,
+    /// Gate 2: foreground window itself has `WDA_MONITOR`/`WDA_EXCLUDEFROMCAPTURE`.
+    pub fg_affinity_protected: bool,
+    /// Gate 1 (`ProtectedContentMaskedOut`) AND Gate 3 (localized dirty box rendered pure black).
+    /// Requiring both prevents false positives from Sideline's own or Skydive's `WDA_EXCLUDEFROMCAPTURE` overlay!
+    pub protected_region_black: bool,
     pub ocr_text: Option<String>,
 }
 
@@ -287,26 +298,28 @@ impl DxgiSensor {
         min_dirty_pct: f32,
         run_ocr: bool,
         force: bool,
+        fg_hwnd: i64,
     ) -> Result<Option<CapturedFrame>, String> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut res = None;
         let hr = unsafe { self.dupl.AcquireNextFrame(timeout_ms, &mut info, &mut res) };
+        let fg_affinity_protected = window_has_display_affinity(fg_hwnd);
         if let Err(e) = hr {
             if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
                 if force {
-                    return self.capture_gdi_fallback(run_ocr).map(Some);
+                    return self.capture_gdi_fallback(run_ocr, fg_affinity_protected).map(Some);
                 }
                 return Ok(None);
             }
             if e.code() == DXGI_ERROR_ACCESS_LOST {
                 let _ = self.recreate();
                 if force {
-                    return self.capture_gdi_fallback(run_ocr).map(Some);
+                    return self.capture_gdi_fallback(run_ocr, fg_affinity_protected).map(Some);
                 }
                 return Ok(None);
             }
             if force {
-                return self.capture_gdi_fallback(run_ocr).map(Some);
+                return self.capture_gdi_fallback(run_ocr, fg_affinity_protected).map(Some);
             }
             return Err(format!("AcquireNextFrame: {e}"));
         }
@@ -319,8 +332,15 @@ impl DxgiSensor {
             return Ok(None);
         }
 
-        // Always release frame before returning
-        let result = self.process_acquired_frame(res, info.TotalMetadataBufferSize, min_dirty_pct, run_ocr, force);
+        let result = self.process_acquired_frame(
+            res,
+            info.TotalMetadataBufferSize,
+            min_dirty_pct,
+            run_ocr,
+            force,
+            info.ProtectedContentMaskedOut.as_bool(),
+            fg_affinity_protected,
+        );
         unsafe {
             let _ = self.dupl.ReleaseFrame();
         }
@@ -329,7 +349,7 @@ impl DxgiSensor {
 
     /// Instant GDI fallback used ONLY when an on-demand `force` capture fires while the
     /// desktop is completely static (DXGI WaitTimeout) or transitioning across UAC/lock.
-    fn capture_gdi_fallback(&self, run_ocr: bool) -> Result<CapturedFrame, String> {
+    fn capture_gdi_fallback(&self, run_ocr: bool, drm_blackout: bool) -> Result<CapturedFrame, String> {
         unsafe {
             let sw = GetSystemMetrics(SM_CXSCREEN).max(1) as u32;
             let sh = GetSystemMetrics(SM_CYSCREEN).max(1) as u32;
@@ -394,7 +414,7 @@ impl DxgiSensor {
                 Encoder::new(&mut jpeg_bytes, 80)
                     .encode(&rgb, out_w as u16, out_h as u16, ColorType::Rgb)
                     .map_err(|e| format!("jpeg encode: {e}"))?;
-                let ocr_text = if run_ocr {
+                let ocr_text = if run_ocr && !drm_blackout {
                     self.run_winrt_ocr(bgra, out_w as i32, out_h as i32)
                 } else {
                     None
@@ -405,6 +425,10 @@ impl DxgiSensor {
                     dhash,
                     jpeg_bytes,
                     dirty_area_pct: 100.0,
+                    dirty_bbox_area_px: (out_w as u64).saturating_mul(out_h as u64),
+                    dirty_bbox: None,
+                    fg_affinity_protected: drm_blackout,
+                    protected_region_black: false,
                     ocr_text,
                 })
             } else {
@@ -419,6 +443,7 @@ impl DxgiSensor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn process_acquired_frame(
         &mut self,
         res: Option<windows::Win32::Graphics::Dxgi::IDXGIResource>,
@@ -426,6 +451,8 @@ impl DxgiSensor {
         min_dirty_pct: f32,
         run_ocr: bool,
         force: bool,
+        dxgi_protected_masked: bool,
+        fg_affinity_protected: bool,
     ) -> Result<Option<CapturedFrame>, String> {
         let res = res.ok_or_else(|| "missing DXGI resource".to_string())?;
         let tex: ID3D11Texture2D = res.cast().map_err(|e| format!("cast tex: {e}"))?;
@@ -437,14 +464,14 @@ impl DxgiSensor {
             return Ok(None);
         }
 
-        // Measure dirty rect coverage before doing any CPU readback!
+        // Measure dirty rect coverage + union bbox before doing any CPU readback!
         // When metadata_bytes == 0 on a presented frame (e.g. initial full frame), treat as 100% fresh.
-        let dirty_pct = if metadata_bytes == 0 {
-            100.0
+        let (dirty_pct, dirty_bbox_area_px, dirty_bbox) = if metadata_bytes == 0 {
+            (100.0, (w as u64).saturating_mul(h as u64), None)
         } else {
-            self.query_dirty_pct(w, h)
+            self.query_dirty_stats(w, h)
         };
-        if !force && dirty_pct < min_dirty_pct {
+        if !force && !fg_affinity_protected && dirty_pct < min_dirty_pct {
             return Ok(None);
         }
 
@@ -496,6 +523,13 @@ impl DxgiSensor {
         // 1. Compute 64-bit dHash directly from BGRA surface (< 0.05 ms)
         let dhash = sample_dhash_bgra(bgra_slice, w as usize, h as usize, pitch);
 
+        // Conjunction of Gate 1 (`ProtectedContentMaskedOut`) AND Gate 3 (localized dirty box pure black):
+        // catches Widevine/PlayReady/Netflix blackouts while ignoring benign `WDA_EXCLUDEFROMCAPTURE` overlays!
+        let protected_region_black = dxgi_protected_masked
+            && dirty_bbox.is_some()
+            && dirty_bbox_area_px >= 40_000
+            && is_region_pure_black(bgra_slice, w as usize, h as usize, pitch, dirty_bbox);
+
         // 2. Keep Always-On background RAM frames compact (<= 960px), while on-demand /ask
         //    captures (`force == true`) use <= 1920px so normal-zoom browser text is sharp on ultrawide/4K!
         let max_w = if force { 1920u32 } else { 960u32 };
@@ -504,13 +538,13 @@ impl DxgiSensor {
         } else {
             (w, h)
         };
+        let collect_ocr = run_ocr && !fg_affinity_protected && !protected_region_black && self.ocr.is_some();
         let mut rgb = Vec::with_capacity((out_w * out_h * 3) as usize);
-        let mut ocr_bgra = if run_ocr && self.ocr.is_some() {
+        let mut ocr_bgra = if collect_ocr {
             Vec::with_capacity((out_w * out_h * 4) as usize)
         } else {
             Vec::new()
         };
-        let collect_ocr = run_ocr && self.ocr.is_some();
 
         for y in 0..out_h as usize {
             let sy = (y * h as usize) / out_h as usize;
@@ -555,11 +589,15 @@ impl DxgiSensor {
             dhash,
             jpeg_bytes,
             dirty_area_pct: dirty_pct,
+            dirty_bbox_area_px,
+            dirty_bbox,
+            fg_affinity_protected,
+            protected_region_black,
             ocr_text,
         }))
     }
 
-    fn query_dirty_pct(&mut self, w: u32, h: u32) -> f32 {
+    fn query_dirty_stats(&mut self, w: u32, h: u32) -> (f32, u64, Option<DirtyBbox>) {
         let mut req_bytes = 0u32;
         unsafe {
             let _ = self
@@ -567,7 +605,7 @@ impl DxgiSensor {
                 .GetFrameDirtyRects(0, std::ptr::null_mut(), &mut req_bytes);
         }
         if req_bytes == 0 {
-            return 0.0;
+            return (0.0, 0, None);
         }
         let count = (req_bytes as usize) / std::mem::size_of::<RECT>();
         self.dirty_buf.resize(count, RECT::default());
@@ -577,16 +615,34 @@ impl DxgiSensor {
                 .is_ok()
         };
         if !ok {
-            return 100.0;
+            return (100.0, (w as u64).saturating_mul(h as u64), None);
         }
         let mut area = 0u64;
+        let mut min_l = i32::MAX;
+        let mut min_t = i32::MAX;
+        let mut max_r = i32::MIN;
+        let mut max_b = i32::MIN;
         for r in &self.dirty_buf {
             let rw = (r.right - r.left).max(0) as u64;
             let rh = (r.bottom - r.top).max(0) as u64;
-            area += rw * rh;
+            if rw > 0 && rh > 0 {
+                area += rw * rh;
+                min_l = min_l.min(r.left);
+                min_t = min_t.min(r.top);
+                max_r = max_r.max(r.right);
+                max_b = max_b.max(r.bottom);
+            }
         }
         let total = (w as u64 * h as u64).max(1);
-        ((area as f64 / total as f64) * 100.0).min(100.0) as f32
+        let pct = ((area as f64 / total as f64) * 100.0).min(100.0) as f32;
+        let (bbox_area, bbox) = if min_l < max_r && min_t < max_b {
+            let bw = (max_r - min_l) as u64;
+            let bh = (max_b - min_t) as u64;
+            (bw.saturating_mul(bh), Some((min_l, min_t, max_r, max_b)))
+        } else {
+            (0, None)
+        };
+        (pct, bbox_area, bbox)
     }
 
     fn run_winrt_ocr(&self, bgra: &[u8], w: i32, h: i32) -> Option<String> {
@@ -631,6 +687,70 @@ fn create_duplication() -> Result<(ID3D11Device, ID3D11DeviceContext, IDXGIOutpu
     let dupl = unsafe { output1.DuplicateOutput(&device) }
         .map_err(|e| format!("DuplicateOutput: {e}"))?;
     Ok((device, context, dupl))
+}
+
+fn window_has_display_affinity(hwnd: i64) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let mut affinity = 0u32;
+    unsafe { GetWindowDisplayAffinity(HWND(hwnd as _), &mut affinity).is_ok() && affinity != 0 }
+}
+
+/// Gate 3 DRM check: samples a 16×16 interior grid of the active dirty bounding box.
+/// Returns `true` only when every sampled pixel is near-zero black (`max_luma <= 4`),
+/// catching hardware-overlay / Widevine DRM video blackouts without false positives on dark UIs.
+fn is_region_pure_black(
+    bgra: &[u8],
+    w: usize,
+    h: usize,
+    pitch: usize,
+    bbox: Option<DirtyBbox>,
+) -> bool {
+    let (x0, y0, x1, y1) = match bbox {
+        Some((l, t, r, b)) => {
+            let lx = l.clamp(0, w as i32) as usize;
+            let ty = t.clamp(0, h as i32) as usize;
+            let rx = r.clamp(0, w as i32) as usize;
+            let by = b.clamp(0, h as i32) as usize;
+            if rx <= lx + 32 || by <= ty + 32 {
+                return false;
+            }
+            // Inset 12% so player chrome/borders outside the video surface don't fool Gate 3
+            let mx = (rx - lx) / 8;
+            let my = (by - ty) / 8;
+            (lx + mx, ty + my, rx - mx, by - my)
+        }
+        None => (w / 4, h / 4, (w * 3) / 4, (h * 3) / 4),
+    };
+    let bw = x1.saturating_sub(x0);
+    let bh = y1.saturating_sub(y0);
+    if bw < 16 || bh < 16 {
+        return false;
+    }
+    let mut sum_luma = 0u64;
+    let mut max_luma = 0u8;
+    let mut count = 0u64;
+    for gy in 0..16 {
+        let sy = y0 + (gy * bh) / 16;
+        let row = sy * pitch;
+        for gx in 0..16 {
+            let sx = x0 + (gx * bw) / 16;
+            let off = row + sx * 4;
+            if off + 2 < bgra.len() {
+                let b = bgra[off] as u32;
+                let g = bgra[off + 1] as u32;
+                let r = bgra[off + 2] as u32;
+                let luma = ((r * 77 + g * 150 + b * 29) >> 8) as u8;
+                sum_luma += luma as u64;
+                if luma > max_luma {
+                    max_luma = luma;
+                }
+                count += 1;
+            }
+        }
+    }
+    count >= 64 && max_luma <= 4 && (sum_luma / count) <= 2
 }
 
 fn sample_dhash_bgra(bgra: &[u8], w: usize, h: usize, pitch: usize) -> u64 {

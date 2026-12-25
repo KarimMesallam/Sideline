@@ -105,6 +105,58 @@ impl SenseService {
         })
     }
 
+    pub fn search_episodes_json(&self, query: &str, limit: usize) -> Value {
+        let mem = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_epoch_ms();
+        let hits = mem.search_episodes(query, now, limit.clamp(1, 24));
+        json!({
+            "ok": true,
+            "query": query,
+            "count": hits.len(),
+            "activity": mem.activity,
+            "drm_blackout": mem.drm_blackout,
+            "hits": hits,
+        })
+    }
+
+    /// Formats top RAM-only bilingual episodic search hits for Brain prompt injection (`< 1 ms` CPU).
+    pub fn search_episodes_prompt(&self, query: &str, limit: usize) -> (String, usize) {
+        let mem = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+        let hits = mem.search_episodes(query, now_epoch_ms(), limit.clamp(1, 12));
+        if hits.is_empty() {
+            return (String::new(), 0);
+        }
+        let mut out = String::new();
+        for h in &hits {
+            out.push_str(&format!(
+                "- [T-{}s | {} | {}] {}\n",
+                h.ago_s, h.app_title, h.kind, h.summary
+            ));
+        }
+        (out, hits.len())
+    }
+
+    /// Returns up to `max_frames` visually distinct historical RAM keyframes (`dHash >= 6`)
+    /// formatted as `("[Historical frame T-Xs | App]", base64_jpeg)` chronologically oldest -> newest.
+    pub fn lookback_frames_base64(&self, query: &str, max_frames: usize) -> Vec<(String, String)> {
+        let mem = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_epoch_ms();
+        mem.pick_lookback_keyframes(query, now, max_frames)
+            .into_iter()
+            .map(|kf| {
+                let ago_s = now.saturating_sub(kf.ts_ms) / 1000;
+                let lbl = format!("[Historical frame T-{ago_s}s | {}]", kf.app_title);
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&kf.jpeg_bytes);
+                (lbl, b64)
+            })
+            .collect()
+    }
+
+    pub fn activity_and_drm(&self) -> (memory::ActivityKind, bool) {
+        let mem = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+        (mem.activity, mem.drm_blackout)
+    }
+
     pub fn latest_frame_json(&self, force_fresh: bool) -> Value {
         if force_fresh {
             let before = self.capture_gen.load(Ordering::Acquire);
@@ -171,8 +223,11 @@ impl SenseService {
             };
             let mut last_capture = Instant::now() - Duration::from_secs(10);
             let mut last_ocr = Instant::now() - Duration::from_secs(10);
+            let mut last_video_kf = Instant::now() - Duration::from_secs(10);
             let mut last_fg_hwnd = 0i64;
             let mut last_fg_title = String::new();
+            let mut last_dirty_bbox: Option<(i32, i32, i32, i32)> = None;
+            let mut repeating_video_ticks: u32 = 0;
 
             while !svc.stop.load(Ordering::Relaxed) {
                 let (mode, paused) = {
@@ -226,27 +281,75 @@ impl SenseService {
                 let should_ocr = forced || last_ocr.elapsed() >= Duration::from_millis(2400);
 
                 if forced || focus_changed || min_interval_ok {
-                    match sensor.poll_frame(120, min_dirty, should_ocr, forced) {
+                    match sensor.poll_frame(120, min_dirty, should_ocr, forced, fg_hwnd) {
                         Ok(Some(frame)) => {
+                            let same_video_box = match (last_dirty_bbox, frame.dirty_bbox) {
+                                (Some(a), Some(b)) if frame.dirty_bbox_area_px >= 40_000 => {
+                                    (a.0 - b.0).abs() <= 80
+                                        && (a.1 - b.1).abs() <= 80
+                                        && (a.2 - b.2).abs() <= 80
+                                        && (a.3 - b.3).abs() <= 80
+                                }
+                                _ => false,
+                            };
+                            if same_video_box {
+                                repeating_video_ticks = repeating_video_ticks.saturating_add(1);
+                            } else if frame.dirty_bbox_area_px >= 40_000 {
+                                repeating_video_ticks = 1;
+                            } else {
+                                repeating_video_ticks = 0;
+                            }
+                            last_dirty_bbox = frame.dirty_bbox;
+
+                            let drm_blackout =
+                                frame.fg_affinity_protected || frame.protected_region_black;
+                            let activity = memory::classify_tier0_activity(
+                                focus_changed,
+                                drm_blackout,
+                                frame.dirty_area_pct,
+                                frame.dirty_bbox_area_px,
+                                repeating_video_ticks,
+                            );
+
                             let mut mem = svc.mem.lock().unwrap_or_else(|e| e.into_inner());
                             mem.dirty_events += 1;
+                            mem.activity = activity;
                             let title = if fg_title.is_empty() {
                                 "Desktop".to_string()
                             } else {
                                 fg_title.clone()
                             };
-                            let fid = mem.record_frame(
-                                fg_hwnd,
-                                &title,
-                                frame.width,
-                                frame.height,
-                                frame.dhash,
-                                frame.jpeg_bytes,
-                                frame.dirty_area_pct,
-                                frame.ocr_text,
-                                now_epoch_ms(),
-                                forced,
-                            );
+                            let fid = if drm_blackout && !forced {
+                                mem.record_drm_blackout(fg_hwnd, &title, now_epoch_ms());
+                                None
+                            } else if activity == memory::ActivityKind::VideoPlayback
+                                && !forced
+                                && !focus_changed
+                                && last_video_kf.elapsed() < Duration::from_secs(5)
+                            {
+                                // Pace continuous video playback to ~1 keyframe / 5s (zero GPU cost,
+                                // crisp chronological milestones for on-demand multi-frame lookback!)
+                                mem.drm_blackout = false;
+                                None
+                            } else {
+                                mem.drm_blackout = drm_blackout;
+                                let id = mem.record_frame(
+                                    fg_hwnd,
+                                    &title,
+                                    frame.width,
+                                    frame.height,
+                                    frame.dhash,
+                                    frame.jpeg_bytes,
+                                    frame.dirty_area_pct,
+                                    frame.ocr_text,
+                                    now_epoch_ms(),
+                                    forced,
+                                );
+                                if id.is_some() && activity == memory::ActivityKind::VideoPlayback {
+                                    last_video_kf = Instant::now();
+                                }
+                                id
+                            };
                             drop(mem);
                             if fid.is_some() {
                                 last_capture = Instant::now();

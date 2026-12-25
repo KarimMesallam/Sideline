@@ -76,10 +76,72 @@ impl SenseMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityKind {
+    Idle,
+    TextEdit,
+    Scroll,
+    TabSwitch,
+    VideoPlayback,
+    DrmBlackout,
+}
+
+impl ActivityKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::TextEdit => "text_edit",
+            Self::Scroll => "scroll",
+            Self::TabSwitch => "tab_switch",
+            Self::VideoPlayback => "video_playback",
+            Self::DrmBlackout => "drm_blackout",
+        }
+    }
+}
+
+/// Zero-GPU Tier-0 desktop activity classifier driven strictly by DXGI metadata
+/// (`dirty_area_pct`, localized dirty bbox area, cadence, focus switch, and DRM flag).
+pub fn classify_tier0_activity(
+    focus_changed: bool,
+    drm_blackout: bool,
+    dirty_area_pct: f32,
+    dirty_bbox_area_px: u64,
+    repeating_video_ticks: u32,
+) -> ActivityKind {
+    if drm_blackout {
+        return ActivityKind::DrmBlackout;
+    }
+    if focus_changed {
+        return ActivityKind::TabSwitch;
+    }
+    if repeating_video_ticks >= 4 && dirty_bbox_area_px >= 40_000 {
+        return ActivityKind::VideoPlayback;
+    }
+    if dirty_area_pct >= 18.0 {
+        return ActivityKind::Scroll;
+    }
+    if dirty_area_pct >= 0.45 {
+        return ActivityKind::TextEdit;
+    }
+    ActivityKind::Idle
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EpisodeHit {
+    pub ts_ms: u64,
+    pub ago_s: u64,
+    pub app_title: String,
+    pub kind: String,
+    pub summary: String,
+    pub frame_id: Option<u64>,
+    pub score: f32,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ScreenDelta {
     pub ts_ms: u64,
-    pub kind: String, // "focus" | "visual" | "ocr" | "manual"
+    pub kind: String, // "focus" | "visual" | "ocr" | "manual" | "video" | "drm_blackout"
     pub summary: String,
     pub dirty_area_pct: f32,
     pub frame_id: Option<u64>,
@@ -111,6 +173,8 @@ pub struct SenseMetrics {
     pub mode: SenseMode,
     pub paused: bool,
     pub privacy_blocked: bool,
+    pub drm_blackout: bool,
+    pub activity: ActivityKind,
     pub active_app: String,
     pub user_idle_ms: u64,
     pub sessions: usize,
@@ -126,6 +190,8 @@ pub struct EpisodicMemory {
     pub mode: SenseMode,
     pub paused: bool,
     pub privacy_blocked: bool,
+    pub drm_blackout: bool,
+    pub activity: ActivityKind,
     pub active_app: String,
     pub active_hwnd: i64,
     pub user_idle_ms: u64,
@@ -148,6 +214,8 @@ impl EpisodicMemory {
             mode,
             paused: false,
             privacy_blocked: false,
+            drm_blackout: false,
+            activity: ActivityKind::Idle,
             active_app: String::new(),
             active_hwnd: 0,
             user_idle_ms: 0,
@@ -334,6 +402,8 @@ impl EpisodicMemory {
                 let n = self.keyframes.len() + self.sessions.len();
                 self.keyframes.clear();
                 self.sessions.clear();
+                self.drm_blackout = false;
+                self.activity = ActivityKind::Idle;
                 self.approx_bytes = 0;
                 n
             }
@@ -374,6 +444,8 @@ impl EpisodicMemory {
             mode: self.mode,
             paused: self.paused,
             privacy_blocked: self.privacy_blocked,
+            drm_blackout: self.drm_blackout,
+            activity: self.activity,
             active_app: self.active_app.clone(),
             user_idle_ms: self.user_idle_ms,
             sessions: self.sessions.len(),
@@ -384,6 +456,152 @@ impl EpisodicMemory {
             frames_captured: self.frames_captured,
             frames_deduped: self.frames_deduped,
         }
+    }
+
+    /// Records a 3-gate DRM/hardware-overlay blackout state without storing bogus black OCR text.
+    pub fn record_drm_blackout(&mut self, hwnd: i64, app_title: &str, ts_ms: u64) {
+        self.drm_blackout = true;
+        self.activity = ActivityKind::DrmBlackout;
+        let _ = self.record_focus(hwnd, app_title, ts_ms);
+        if let Some(sess) = self.sessions.back_mut() {
+            let already_marked = sess
+                .deltas
+                .last()
+                .is_some_and(|d| d.kind == "drm_blackout" && ts_ms.saturating_sub(d.ts_ms) < 30_000);
+            if !already_marked {
+                let summary = format!("DRM-protected playback masked in {app_title}");
+                self.approx_bytes += summary.len() + 48;
+                sess.deltas.push(ScreenDelta {
+                    ts_ms,
+                    kind: "drm_blackout".into(),
+                    summary,
+                    dirty_area_pct: 0.0,
+                    frame_id: None,
+                });
+            }
+        }
+    }
+
+    /// Pure-Rust RAM-only bilingual (EN + Arabic) BM25 + character-trigram episodic search
+    /// (`0` disk writes, `0` VRAM, instant `< 1 ms` over 60 min of sessions).
+    pub fn search_episodes(&self, query: &str, now_ms: u64, limit: usize) -> Vec<EpisodeHit> {
+        let q_words = bilingual_tokens(query);
+        let q_tris = char_trigrams(&q_words);
+        if q_words.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        // Build flat doc list for IDF calculation
+        let mut docs: Vec<(&AppSession, &ScreenDelta, Vec<String>, Vec<String>)> = Vec::new();
+        for s in &self.sessions {
+            for d in &s.deltas {
+                if d.kind == "focus" && d.frame_id.is_none() {
+                    continue;
+                }
+                let combined = format!("{} {}", s.app_title, d.summary);
+                let words = bilingual_tokens(&combined);
+                let tris = char_trigrams(&words);
+                docs.push((s, d, words, tris));
+            }
+        }
+        if docs.is_empty() {
+            return Vec::new();
+        }
+        let n_docs = docs.len() as f32;
+        let avg_dl = (docs.iter().map(|x| x.2.len()).sum::<usize>() as f32 / n_docs).max(1.0);
+
+        let mut scored: Vec<EpisodeHit> = Vec::new();
+        for (sess, delta, d_words, d_tris) in &docs {
+            let dl = d_words.len() as f32;
+            let mut bm25 = 0.0f32;
+            for qw in &q_words {
+                let tf = d_words.iter().filter(|w| *w == qw).count() as f32;
+                if tf <= 0.0 {
+                    continue;
+                }
+                let df = docs
+                    .iter()
+                    .filter(|(_, _, ws, _)| ws.iter().any(|w| w == qw))
+                    .count() as f32;
+                let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln();
+                let k1 = 1.2f32;
+                let b = 0.75f32;
+                bm25 += idf * ((tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (dl / avg_dl))));
+            }
+            // Bilingual fuzzy character-trigram overlap (handles Arabic morphology & OCR typos!)
+            let tri_hits = q_tris
+                .iter()
+                .filter(|t| d_tris.iter().any(|dt| dt == *t))
+                .count() as f32;
+            let tri_score = if q_tris.is_empty() {
+                0.0
+            } else {
+                (tri_hits / q_tris.len() as f32) * 1.4
+            };
+            let raw_score = bm25 + tri_score;
+            if raw_score < 0.35 {
+                continue;
+            }
+            let ago_s = now_ms.saturating_sub(delta.ts_ms) / 1000;
+            // Gentle recency boost: recent 5 minutes get up to +25%
+            let recency = 1.0 + 0.25 / (1.0 + (ago_s as f32 / 300.0));
+            scored.push(EpisodeHit {
+                ts_ms: delta.ts_ms,
+                ago_s,
+                app_title: sess.app_title.clone(),
+                kind: delta.kind.clone(),
+                summary: delta.summary.clone(),
+                frame_id: delta.frame_id,
+                score: raw_score * recency,
+            });
+        }
+        scored.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        scored.truncate(limit);
+        scored
+    }
+
+    /// Selects up to `max_frames` visually distinct historical keyframes (`dhash_distance >= 6`)
+    /// matching `query` (or the most recent distinct keyframes if `query` is purely temporal like
+    /// "what did I just look at in that video?"), ordered chronologically oldest -> newest.
+    pub fn pick_lookback_keyframes(
+        &self,
+        query: &str,
+        now_ms: u64,
+        max_frames: usize,
+    ) -> Vec<Keyframe> {
+        if self.keyframes.is_empty() || max_frames == 0 {
+            return Vec::new();
+        }
+        let mut chosen: Vec<Keyframe> = Vec::new();
+        // 1. Prioritize keyframes linked to top BM25+trigram episodic hits
+        for hit in self.search_episodes(query, now_ms, max_frames * 3) {
+            if chosen.len() >= max_frames {
+                break;
+            }
+            if let Some(fid) = hit.frame_id
+                && let Some(kf) = self.keyframes.iter().find(|k| k.frame_id == fid)
+                && chosen
+                    .iter()
+                    .all(|c| c.frame_id != kf.frame_id && dhash_distance(c.dhash, kf.dhash) >= 6)
+            {
+                chosen.push(kf.clone());
+            }
+        }
+        // 2. Backfill with recent visually distinct keyframes (excluding the very newest live duplicate)
+        if chosen.len() < max_frames {
+            for kf in self.keyframes.iter().rev() {
+                if chosen.len() >= max_frames {
+                    break;
+                }
+                if chosen
+                    .iter()
+                    .all(|c| c.frame_id != kf.frame_id && dhash_distance(c.dhash, kf.dhash) >= 8)
+                {
+                    chosen.push(kf.clone());
+                }
+            }
+        }
+        chosen.sort_by_key(|k| k.ts_ms);
+        chosen
     }
 
     /// Formats a compact, KV-cache-friendly monotonic `<screen_timeline>` summarizing
@@ -450,7 +668,51 @@ pub fn compact_whitespace(raw: &str, max_chars: usize) -> String {
             break;
         }
     }
-    out.trim().to_string()
+        out.trim().to_string()
+}
+
+/// Bilingual EN + Arabic tokenizer (normalizes Arabic Alef/Teh-Marbuta/Yaa & strips stop words).
+fn bilingual_tokens(text: &str) -> Vec<String> {
+    let mut norm = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let mapped = match ch {
+            'أ' | 'إ' | 'آ' => 'ا',
+            'ة' => 'ه',
+            'ى' => 'ي',
+            c if c.is_alphanumeric() => c.to_ascii_lowercase(),
+            _ => ' ',
+        };
+        norm.push(mapped);
+    }
+    norm.split_whitespace()
+        .filter(|w| {
+            w.chars().count() >= 2
+                && !matches!(
+                    *w,
+                    "the" | "and" | "for" | "that" | "this" | "with" | "was" | "are" | "you" | "what"
+                        | "from" | "have" | "been" | "were" | "did" | "does" | "about" | "just"
+                        | "في" | "من" | "على" | "عن" | "هل" | "ما"
+                )
+        })
+        .map(String::from)
+        .collect()
+}
+
+fn char_trigrams(words: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for w in words {
+        let chars: Vec<char> = w.chars().collect();
+        if chars.len() < 3 {
+            out.push(w.clone());
+        } else {
+            for win in chars.windows(3) {
+                out.push(win.iter().collect());
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 #[cfg(test)]
@@ -535,5 +797,94 @@ mod tests {
             }
         }
         assert_eq!(compute_dhash_9x8(&grad), u64::MAX);
+    }
+
+    #[test]
+    fn tier0_activity_classifier_covers_all_desktop_states() {
+        assert_eq!(
+            classify_tier0_activity(false, true, 12.0, 200_000, 8),
+            ActivityKind::DrmBlackout
+        );
+        assert_eq!(
+            classify_tier0_activity(true, false, 30.0, 400_000, 0),
+            ActivityKind::TabSwitch
+        );
+        assert_eq!(
+            classify_tier0_activity(false, false, 14.0, 180_000, 5),
+            ActivityKind::VideoPlayback
+        );
+        assert_eq!(
+            classify_tier0_activity(false, false, 24.0, 500_000, 1),
+            ActivityKind::Scroll
+        );
+        assert_eq!(
+            classify_tier0_activity(false, false, 1.5, 12_000, 0),
+            ActivityKind::TextEdit
+        );
+        assert_eq!(
+            classify_tier0_activity(false, false, 0.1, 200, 0),
+            ActivityKind::Idle
+        );
+    }
+
+    #[test]
+    fn bilingual_bm25_trigram_search_and_lookback_keyframe_selection() {
+        let mut mem = EpisodicMemory::new(SenseMode::AlwaysOn, DEFAULT_MAX_RAM_BYTES, 1800);
+        mem.record_frame(
+            1,
+            "YouTube - Rust Async Deep Dive",
+            960,
+            540,
+            0x0000_0000_0000_FFFF,
+            vec![1u8; 2000],
+            12.0,
+            Some("Tokio runtime benchmarks and latency p95 chart".into()),
+            10_000,
+            false,
+        );
+        mem.record_frame(
+            2,
+            "Browser - الفواتير",
+            960,
+            540,
+            0xFFFF_0000_0000_0000,
+            vec![2u8; 2000],
+            15.0,
+            Some("فاتورة الكهرباء لشهر ديسمبر بإجمالي 450 جنيه".into()),
+            20_000,
+            false,
+        );
+        mem.record_frame(
+            3,
+            "VS Code - main.rs",
+            960,
+            540,
+            0x0F0F_0F0F_F0F0_F0F0,
+            vec![3u8; 2000],
+            5.0,
+            Some("fn main() println hello world".into()),
+            30_000,
+            false,
+        );
+
+        let en_hits = mem.search_episodes("tokio latency chart", 35_000, 3);
+        assert!(!en_hits.is_empty());
+        assert!(en_hits[0].app_title.contains("YouTube"));
+
+        // Arabic normalization: 'إجمالي' -> 'اجمالي', 'فاتورة' -> 'فاتوره'
+        let ar_hits = mem.search_episodes("فاتوره الكهرباء اجمالي", 35_000, 3);
+        assert!(!ar_hits.is_empty());
+        assert!(ar_hits[0].summary.contains("450"));
+
+        let kfs = mem.pick_lookback_keyframes("tokio latency chart", 35_000, 2);
+        assert_eq!(kfs.len(), 2);
+        // Chronological order oldest -> newest
+        assert!(kfs[0].ts_ms < kfs[1].ts_ms);
+        assert!(kfs.iter().any(|k| k.app_title.contains("YouTube")));
+
+        // DRM blackout marks status without adding fake OCR
+        mem.record_drm_blackout(4, "Netflix - Chrome", 40_000);
+        assert!(mem.drm_blackout);
+        assert_eq!(mem.activity, ActivityKind::DrmBlackout);
     }
 }

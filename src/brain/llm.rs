@@ -146,12 +146,17 @@ pub struct ChatTurn {
 /// invoking `on_live_bubble(partial_text)` as soon as the first visible bubble tokens arrive and
 /// `on_live_pointer(index, ptr)` as soon as each pointer object `{...}` finishes streaming!
 /// Automatically falls back to non-streaming JSON if the server returns `application/json`.
+///
+/// `images` carries `(label, jpeg_base64)` pairs; when a label is non-empty (e.g. multi-frame
+/// temporal lookback `"[Historical frame T-42s | YouTube]"`), it is interleaved as a text block
+/// immediately before its `image_url` so `llama.cpp` never merges adjacent frames.
+#[allow(clippy::too_many_arguments)]
 pub fn query_brain_streaming<F, P>(
     cfg: &BrainConfig,
     system_prompt: &str,
     history: &[ChatTurn],
     user_text: &str,
-    jpeg_base64: Option<&str>,
+    images: &[(&str, &str)],
     mut on_live_bubble: F,
     mut on_live_pointer: P,
 ) -> Result<(SpatialReply, String, bool, bool), String>
@@ -165,16 +170,18 @@ where
         messages.push(json!({ "role": t.role, "content": t.content }));
     }
 
-    let user_msg = if cfg.include_screen_image
-        && let Some(b64) = jpeg_base64
-    {
-        json!({
-            "role": "user",
-            "content": [
-                { "type": "text", "text": user_text },
-                { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{b64}") } }
-            ]
-        })
+    let user_msg = if cfg.include_screen_image && !images.is_empty() {
+        let mut content = vec![json!({ "type": "text", "text": user_text })];
+        for (label, b64) in images {
+            if !label.is_empty() {
+                content.push(json!({ "type": "text", "text": label }));
+            }
+            content.push(json!({
+                "type": "image_url",
+                "image_url": { "url": format!("data:image/jpeg;base64,{b64}") }
+            }));
+        }
+        json!({ "role": "user", "content": content })
     } else {
         json!({ "role": "user", "content": user_text })
     };

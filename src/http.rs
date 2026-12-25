@@ -525,6 +525,20 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
             Err(e) => (400, json!({ "error": format!("invalid json: {e}") })),
         },
         ("GET", "/context/recent") => (200, sense.recent_context_json(6000)),
+        ("GET", "/context/search") => {
+            let mut q = String::new();
+            let mut limit = 6usize;
+            for kv in query.split('&') {
+                if let Some(raw) = kv.strip_prefix("q=") {
+                    q = url_decode_query(raw);
+                } else if let Some(lim) = kv.strip_prefix("limit=")
+                    && let Ok(n) = lim.parse::<usize>()
+                {
+                    limit = n.clamp(1, 24);
+                }
+            }
+            (200, sense.search_episodes_json(&q, limit))
+        }
         ("GET", "/context/frame") => {
             let fresh = query.contains("fresh=1") || query.contains("fresh=true");
             (200, sense.latest_frame_json(fresh))
@@ -713,6 +727,43 @@ fn write_resp(stream: &mut TcpStream, code: u16, content_type: &str, body: &[u8]
         stream.write_all(body)?;
     }
     stream.flush()
+}
+
+fn url_decode_query(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
