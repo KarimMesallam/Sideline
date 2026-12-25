@@ -723,6 +723,7 @@ impl BrainService {
         let t_llm = Instant::now();
         let mut ttft_ms: Option<u64> = None;
         let mut live_bubble_id: Option<String> = None;
+        let mut live_bubble_zone: Option<String> = None;
         let mut last_live_push = Instant::now() - Duration::from_secs(1);
 
         let llm_res = query_brain_streaming(
@@ -765,6 +766,7 @@ impl BrainService {
                             .and_then(|a| a.first())
                             .and_then(Value::as_str)
                             .map(String::from);
+                        live_bubble_zone = st.last_bubble_zone.map(String::from);
                     }
                     drop(st);
                     (self.on_dirty)();
@@ -1063,6 +1065,7 @@ impl BrainService {
             ttl_ms,
             reply_seq,
             live_bubble_id.is_some(),
+            live_bubble_zone.as_deref(),
         );
         let render_ms = t_ren.elapsed().as_millis() as u64;
         let e2e_ms = t_start.elapsed().as_millis() as u64;
@@ -1156,6 +1159,7 @@ impl BrainService {
         ttl_ms: Option<u64>,
         reply_seq: u64,
         already_streamed_live: bool,
+        locked_zone: Option<&str>,
     ) -> usize {
         let mut st = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
         if clear_first {
@@ -1190,7 +1194,11 @@ impl BrainService {
                     text: None,
                     messages: Some(reply.bubbles.clone()),
                     style: Some("info".into()),
-                    position: Some(profile.overlay_position.clone()),
+                    position: Some(
+                        locked_zone
+                            .map(String::from)
+                            .unwrap_or_else(|| profile.overlay_position.clone()),
+                    ),
                     pause_ms: Some(if already_streamed_live { 120 } else { 420 }),
                     width: None,
                     stream_cps: if already_streamed_live { Some(0.0) } else { None },
@@ -1642,7 +1650,7 @@ mod tests {
             retention: None,
             ttl_ms: None,
         };
-        brain.render_spatial_reply(&r1, &ambient, true, Retention::UntilDismissed, None, 1, false);
+        brain.render_spatial_reply(&r1, &ambient, true, Retention::UntilDismissed, None, 1, false, None);
 
         // Turn 2: until_next reply -> must NOT clear Turn 1's pinned bubble or pointer!
         let r2 = SpatialReply {
@@ -1652,7 +1660,7 @@ mod tests {
             retention: None,
             ttl_ms: None,
         };
-        brain.render_spatial_reply(&r2, &ambient, true, Retention::UntilNext, None, 2, false);
+        brain.render_spatial_reply(&r2, &ambient, true, Retention::UntilNext, None, 2, false, None);
         assert_eq!(ov.lock().unwrap_or_else(|e| e.into_inner()).annotations.len(), 3);
 
         // Turn 3: timed reply -> replaces Turn 2's until_next, STILL preserves Turn 1's pinned items!
@@ -1663,7 +1671,7 @@ mod tests {
             retention: None,
             ttl_ms: None,
         };
-        brain.render_spatial_reply(&r3, &ambient, true, Retention::Timed, Some(15_000), 3, false);
+        brain.render_spatial_reply(&r3, &ambient, true, Retention::Timed, Some(15_000), 3, false, None);
         let st = ov.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(st.annotations.len(), 3);
         assert_eq!(

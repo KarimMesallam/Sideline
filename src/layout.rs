@@ -149,14 +149,16 @@ fn overlap_total(cand: Rect, blockers: &[Rect], pad: i32) -> i64 {
 }
 
 /// Picks the quietest, least-obstructive non-anchored zone on screen for a floating reply
-/// bubble (or multi-bubble conversational stack) without covering active center content.
-pub fn solve_bubble_stack_origin(
+/// bubble (or multi-bubble conversational stack) with hysteresis so bubbles never jump
+/// across the monitor on small pixel-busyness jitter.
+pub fn solve_bubble_stack_origin_sticky(
     stack_size: (i32, i32),
     work_area: Rect,
     placed_rects: &[Rect],
     busy_grid: Option<&BusyGrid>,
     position: &str,
-) -> Rect {
+    preferred_zone: Option<&str>,
+) -> (Rect, &'static str) {
     let (sw, sh) = stack_size;
     let pad = 28;
     let rx = work_area.right() - pad - sw;
@@ -165,37 +167,40 @@ pub fn solve_bubble_stack_origin(
     let my = work_area.cy() - sh / 2;
     let by = work_area.bottom() - pad - sh;
 
-    let explicit = match position {
-        "top-right" => Some(Rect::new(rx, ty, sw, sh)),
-        "mid-right" | "right" => Some(Rect::new(rx, my, sw, sh)),
-        "bottom-right" => Some(Rect::new(rx, by, sw, sh)),
-        "top-left" => Some(Rect::new(lx, ty, sw, sh)),
-        "mid-left" | "left" => Some(Rect::new(lx, my, sw, sh)),
-        "bottom-left" => Some(Rect::new(lx, by, sw, sh)),
+    let explicit: Option<(Rect, &'static str)> = match position {
+        "top-right" => Some((Rect::new(rx, ty, sw, sh), "top-right")),
+        "mid-right" | "right" => Some((Rect::new(rx, my, sw, sh), "mid-right")),
+        "bottom-right" => Some((Rect::new(rx, by, sw, sh), "bottom-right")),
+        "top-left" => Some((Rect::new(lx, ty, sw, sh), "top-left")),
+        "mid-left" | "left" => Some((Rect::new(lx, my, sw, sh), "mid-left")),
+        "bottom-left" => Some((Rect::new(lx, by, sw, sh), "bottom-left")),
         _ => None,
     };
-    if let Some(r) = explicit {
-        return clamp_rect(r, work_area, 16);
+    if let Some((r, name)) = explicit {
+        return (clamp_rect(r, work_area, 16), name);
     }
 
-    let zones = [
-        (Rect::new(rx, ty, sw, sh), 0.0),
-        (Rect::new(rx, my, sw, sh), 12.0),
-        (Rect::new(rx, by, sw, sh), 20.0),
-        (Rect::new(lx, ty, sw, sh), 45.0),
-        (Rect::new(lx, by, sw, sh), 55.0),
+    // Calm, predictable corner hierarchy: strongly favor top-right HUD home so bubbles
+    // stay in one reliable spot unless the right side is genuinely cluttered or occupied.
+    let zones: [(&'static str, Rect, f64); 5] = [
+        ("top-right", Rect::new(rx, ty, sw, sh), 0.0),
+        ("mid-right", Rect::new(rx, my, sw, sh), 65.0),
+        ("bottom-right", Rect::new(rx, by, sw, sh), 85.0),
+        ("top-left", Rect::new(lx, ty, sw, sh), 220.0),
+        ("bottom-left", Rect::new(lx, by, sw, sh), 260.0),
     ];
 
-    let mut best = clamp_rect(zones[0].0, work_area, 16);
+    let mut best = (clamp_rect(zones[0].1, work_area, 16), zones[0].0);
     let mut best_cost = f64::INFINITY;
-    for (raw, bias) in zones {
+    for (name, raw, bias) in zones {
         let cand = clamp_rect(raw, work_area, 16);
         let ov_placed = overlap_total(cand, placed_rects, 14) as f64 * 400.0;
-        let busy_pen = busy_grid.map_or(0.0, |g| g.avg_busyness(cand, work_area) * 8000.0);
-        let cost = ov_placed + busy_pen + bias;
+        let busy_pen = busy_grid.map_or(0.0, |g| g.avg_busyness(cand, work_area) * 420.0);
+        let sticky_bonus = if preferred_zone == Some(name) { -180.0 } else { 0.0 };
+        let cost = ov_placed + busy_pen + bias + sticky_bonus;
         if cost < best_cost {
             best_cost = cost;
-            best = cand;
+            best = (cand, name);
         }
     }
     best
@@ -826,8 +831,36 @@ mod tests {
             }
         }
         let grid = BusyGrid { cols: 48, rows: 24, cells };
-        let r = solve_bubble_stack_origin((340, 220), work, &[], Some(&grid), "auto");
+        let (r, z) = solve_bubble_stack_origin_sticky((340, 220), work, &[], Some(&grid), "auto", None);
+        assert_eq!(z, "top-left");
         assert!(r.x < 100 && r.y < 120, "expected quiet top-left zone, got {:?}", r);
         assert!(inside_rect(r, work, 0));
+    }
+
+    #[test]
+    fn bubble_stack_stays_stable_under_minor_busyness_jitter_and_hysteresis() {
+        let work = Rect::new(0, 0, 3440, 1400);
+        // Normal desktop jitter: right slightly busier (0.28) than left (0.08) -> still stays top-right!
+        let mut cells = Vec::with_capacity(48 * 24);
+        for _gy in 0..24 {
+            for gx in 0..48 {
+                cells.push(if gx >= 24 { 0.28 } else { 0.08 });
+            }
+        }
+        let grid = BusyGrid { cols: 48, rows: 24, cells };
+        let (r1, z1) = solve_bubble_stack_origin_sticky((420, 140), work, &[], Some(&grid), "auto", None);
+        assert_eq!(z1, "top-right");
+        assert!(r1.x > work.cx());
+
+        // Even if right temporarily spikes moderately (0.55 vs 0.08), hysteresis keeps the locked home corner!
+        let mut cells2 = Vec::with_capacity(48 * 24);
+        for _gy in 0..24 {
+            for gx in 0..48 {
+                cells2.push(if gx >= 24 { 0.55 } else { 0.08 });
+            }
+        }
+        let grid2 = BusyGrid { cols: 48, rows: 24, cells: cells2 };
+        let (_r2, z2) = solve_bubble_stack_origin_sticky((420, 140), work, &[], Some(&grid2), "auto", Some(z1));
+        assert_eq!(z2, "top-right");
     }
 }

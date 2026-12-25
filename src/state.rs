@@ -4,8 +4,8 @@
 use crate::config::{parse_hotkey, ConfigPatch, VisualConfig};
 use crate::layout::{
     clamp_rect, compute_leader_points, intersect_area, is_target_occluded,
-    resolve_card_overlaps_with_obstacles, solve_bubble_stack_origin, solve_callout_placement,
-    solve_focal_placement, Placement, Rect,
+    resolve_card_overlaps_with_obstacles, solve_bubble_stack_origin_sticky,
+    solve_callout_placement, solve_focal_placement, Placement, Rect,
 };
 use crate::platform::{Platform, WindowInfo};
 use serde::{Deserialize, Serialize};
@@ -268,6 +268,7 @@ pub struct OverlayState {
     pub cfg_path: PathBuf,
     pub annotations: Vec<Annotation>, // preserves insertion order deterministically
     pub threads: HashMap<String, ThreadAnchor>,
+    pub last_bubble_zone: Option<&'static str>,
     pub solved: Vec<SolvedItem>,
     pub status: StatusPill,
     pub quick_ask_hotkey_status: HotkeyStatus,
@@ -286,6 +287,7 @@ impl OverlayState {
             cfg_path,
             annotations: Vec::new(),
             threads: HashMap::new(),
+            last_bubble_zone: None,
             solved: Vec::new(),
             status: StatusPill::default(),
             quick_ask_hotkey_status: hk_status,
@@ -656,15 +658,38 @@ impl OverlayState {
             let existing_cards: Vec<Rect> = self
                 .solved
                 .iter()
-                .filter_map(|s| if s.visible { s.placement.as_ref().map(|p| p.card_rect) } else { None })
+                .filter(|s| s.visible && self.annotations.iter().any(|a| a.id == s.ann_id))
+                .filter_map(|s| s.placement.as_ref().map(|p| p.card_rect))
                 .collect();
-            let origin = solve_bubble_stack_origin(
-                (stack_width, est_h.max(80)),
+            // Probe candidate corners using a canonical reference footprint (not tiny 1-token streaming width)
+            // plus sticky home-zone hysteresis so bubbles never jump across the monitor mid-reply!
+            let probe_size = if position == "auto" {
+                (self.cfg.max_card_width.clamp(300, 480), est_h.clamp(120, 220))
+            } else {
+                (stack_width, est_h.max(80))
+            };
+            let (probe_origin, resolved_zone) = solve_bubble_stack_origin_sticky(
+                probe_size,
                 wa,
                 &existing_cards,
                 busy.as_ref(),
                 &position,
+                self.last_bubble_zone,
             );
+            let origin = if position == "auto" {
+                solve_bubble_stack_origin_sticky(
+                    (stack_width, est_h.max(80)),
+                    wa,
+                    &existing_cards,
+                    None,
+                    resolved_zone,
+                    None,
+                )
+                .0
+            } else {
+                probe_origin
+            };
+            self.last_bubble_zone = Some(resolved_zone);
             self.threads.insert(
                 thread.clone(),
                 ThreadAnchor {
@@ -672,7 +697,7 @@ impl OverlayState {
                     origin_y: origin.y,
                     width: stack_width,
                     explicit_width: req.width,
-                    position,
+                    position: resolved_zone.to_string(),
                 },
             );
         }
@@ -985,6 +1010,8 @@ impl OverlayState {
         let before = self.annotations.len();
         self.annotations
             .retain(|a| a.retention == Retention::UntilDismissed);
+        self.solved
+            .retain(|s| self.annotations.iter().any(|a| a.id == s.ann_id));
         self.prune_unused_threads();
         let removed = before - self.annotations.len();
         json!({
@@ -1010,6 +1037,8 @@ impl OverlayState {
             self.threads.clear();
             self.solved.clear();
         }
+        self.solved
+            .retain(|s| self.annotations.iter().any(|a| a.id == s.ann_id));
         self.prune_unused_threads();
         let dismissed = before - self.annotations.len();
         json!({
