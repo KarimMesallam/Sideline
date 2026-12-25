@@ -622,13 +622,310 @@ def run_direct_vlm_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     )
 
 
+def build_grounding_fixture(out_jpeg: Path) -> tuple[str, list[dict[str, Any]]]:
+    """Render a deterministic 3440x1440 -> 1920x803 JPEG Q80 desktop fixture with exact ground-truth pixel boxes.
+
+    Specifically includes the two real ultrawide failure modes observed in hands-on QA:
+      1. Small ~44px Windows taskbar Search icon surrounded by adjacent taskbar icons.
+      2. Left-aligned 'Commits' heading inside a wide header row (detects ~100px rightward drift).
+    """
+    from PIL import Image, ImageDraw, ImageFont
+
+    W, H = 3440, 1440
+    img = Image.new("RGB", (W, H), (13, 17, 23))
+    d = ImageDraw.Draw(img)
+
+    def load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+        for path in [
+            "/mnt/c/Windows/Fonts/segoeui.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ]:
+            if Path(path).exists():
+                return ImageFont.truetype(path, size)
+        return ImageFont.load_default()
+
+    f_h1 = load_font(34)
+    f_h2 = load_font(24)
+    f_body = load_font(20)
+    f_sm = load_font(16)
+
+    # Left window: GitHub-style repo page (x=120..1680, y=90..1260)
+    d.rounded_rectangle([120, 90, 1680, 1260], radius=14, fill=(22, 27, 34), outline=(48, 54, 61), width=2)
+    # Browser tab strip & close icon
+    d.rectangle([120, 90, 1680, 142], fill=(30, 36, 44))
+    d.text((150, 106), "KarimMesallam/Sideline — Commits · main", fill=(201, 209, 217), font=f_sm)
+    close_box = (1636, 102, 1664, 130)  # 28x28 close button
+    d.rounded_rectangle(close_box, radius=6, fill=(52, 60, 72))
+    d.line([close_box[0] + 7, close_box[1] + 7, close_box[2] - 7, close_box[3] - 7], fill=(226, 232, 240), width=2)
+    d.line([close_box[2] - 7, close_box[1] + 7, close_box[0] + 7, close_box[3] - 7], fill=(226, 232, 240), width=2)
+
+    # Wide header row with left-aligned "Commits" title (reproduces ~100px right-drift case!)
+    d.rectangle([160, 185, 1640, 260], fill=(28, 34, 42), outline=(48, 54, 61), width=1)
+    commits_pos = (190, 202)
+    d.text(commits_pos, "Commits", fill=(240, 246, 252), font=f_h1)
+    c_bb = d.textbbox(commits_pos, "Commits", font=f_h1)
+    commits_box = (int(c_bb[0]) - 6, int(c_bb[1]) - 4, int(c_bb[2]) + 6, int(c_bb[3]) + 4)
+
+    # Commit rows below
+    for idx, msg in enumerate([
+        "0aee033  feat(telemetry): add correlated monotonic telemetry & SSE streaming",
+        "f0a18b5  feat(policy): Phase 2A trust, consent, policy crate & CI",
+        "1f816b5  fix(overlay): map screen-level rel_point against full virtual screen",
+        "3bc202c  feat(voice): Phase 1.5b mic watchdog, hysteresis VAD & compact pill",
+    ]):
+        ry = 290 + idx * 88
+        d.rounded_rectangle([160, ry, 1640, ry + 72], radius=8, fill=(18, 23, 30), outline=(42, 49, 58), width=1)
+        d.text((190, ry + 22), msg, fill=(201, 209, 217), font=f_body)
+
+    # Right window: Sideline Settings panel (x=1800..3300, y=90..1260)
+    d.rounded_rectangle([1800, 90, 3300, 1260], radius=14, fill=(18, 24, 34), outline=(56, 70, 92), width=2)
+    d.text((1850, 130), "SIDELINE SETTINGS", fill=(148, 163, 184), font=f_h2)
+
+    # Theme Preset dropdown
+    d.text((1850, 210), "Theme Preset", fill=(148, 163, 184), font=f_body)
+    theme_box = (1850, 246, 2550, 308)
+    d.rounded_rectangle(theme_box, radius=10, fill=(26, 35, 50), outline=(71, 85, 105), width=2)
+    d.text((1874, 264), "Obsidian Glass (Default)", fill=(241, 245, 249), font=f_body)
+    d.text((2514, 264), "v", fill=(148, 163, 184), font=f_body)
+
+    # Font Size slider
+    d.text((1850, 360), "Font Size", fill=(226, 232, 240), font=f_body)
+    slider_box = (2120, 358, 2550, 394)
+    d.rounded_rectangle([2120, 370, 2550, 382], radius=6, fill=(51, 65, 85))
+    d.rounded_rectangle([2120, 370, 2310, 382], radius=6, fill=(56, 189, 248))
+    d.ellipse([2294, 358, 2326, 390], fill=(56, 189, 248), outline=(240, 249, 255), width=2)
+    d.text((2580, 360), "24 px", fill=(148, 163, 184), font=f_body)
+
+    # Save Defaults / Reset Defaults buttons
+    save_box = (1850, 480, 2060, 540)
+    d.rounded_rectangle(save_box, radius=10, fill=(14, 165, 233))
+    d.text((1888, 497), "Save Defaults", fill=(255, 255, 255), font=f_body)
+    reset_box = (2090, 480, 2300, 540)
+    d.rounded_rectangle(reset_box, radius=10, fill=(38, 48, 64), outline=(71, 85, 105), width=2)
+    d.text((2124, 497), "Reset Defaults", fill=(226, 232, 240), font=f_body)
+
+    # Windows 11 centered taskbar (y=1392..1440) with tight 44x40px icons separated by 12px gaps
+    d.rectangle([0, 1392, W, H], fill=(24, 28, 36))
+    d.line([0, 1392, W, 1392], fill=(54, 62, 74), width=1)
+    icon_names = ["Start", "Search", "TaskView", "Explorer", "Chrome", "Terminal", "VSCode"]
+    icon_w, icon_h, gap = 44, 40, 12
+    total_w = len(icon_names) * icon_w + (len(icon_names) - 1) * gap
+    x0 = (W - total_w) // 2
+    y0 = 1396
+    taskbar_boxes: dict[str, tuple[int, int, int, int]] = {}
+    for i, nm in enumerate(icon_names):
+        ix = x0 + i * (icon_w + gap)
+        bx = (ix, y0, ix + icon_w, y0 + icon_h)
+        taskbar_boxes[nm] = bx
+        cx, cy = (bx[0] + bx[2]) // 2, (bx[1] + bx[3]) // 2
+        if nm == "Start":
+            for dx, dy in [(-9, -9), (2, -9), (-9, 2), (2, 2)]:
+                d.rectangle([cx + dx, cy + dy, cx + dx + 8, cy + dy + 8], fill=(56, 189, 248))
+        elif nm == "Search":
+            # Classic Windows 11 magnifying glass icon
+            d.ellipse([cx - 10, cy - 11, cx + 6, cy + 5], outline=(241, 245, 249), width=3)
+            d.line([cx + 4, cy + 3, cx + 12, cy + 11], fill=(241, 245, 249), width=3)
+        elif nm == "TaskView":
+            d.rectangle([cx - 11, cy - 8, cx + 3, cy + 6], outline=(148, 163, 184), width=2)
+            d.rectangle([cx - 3, cy - 2, cx + 11, cy + 10], fill=(56, 65, 82), outline=(226, 232, 240), width=2)
+        elif nm == "Explorer":
+            d.rounded_rectangle([cx - 12, cy - 8, cx + 12, cy + 10], radius=3, fill=(245, 194, 66))
+        elif nm == "Chrome":
+            d.ellipse([cx - 12, cy - 12, cx + 12, cy + 12], fill=(239, 68, 68))
+            d.ellipse([cx - 5, cy - 5, cx + 5, cy + 5], fill=(59, 130, 246), outline=(255, 255, 255), width=2)
+        elif nm == "Terminal":
+            d.rounded_rectangle([cx - 12, cy - 9, cx + 12, cy + 9], radius=3, fill=(15, 23, 42), outline=(148, 163, 184), width=2)
+            d.text((cx - 8, cy - 8), ">_", fill=(226, 232, 240), font=f_sm)
+        elif nm == "VSCode":
+            d.polygon([(cx - 10, cy - 6), (cx + 10, cy - 11), (cx + 10, cy + 11), (cx - 10, cy + 6)], fill=(37, 99, 235))
+
+    # Downscale identically to Sideline's DXGI capture (1920px wide, JPEG Q80)
+    scaled = img.resize((1920, round(H * 1920 / W)), Image.Resampling.LANCZOS)
+    out_jpeg.parent.mkdir(parents=True, exist_ok=True)
+    scaled.save(out_jpeg, format="JPEG", quality=80)
+    b64 = base64.b64encode(out_jpeg.read_bytes()).decode("ascii")
+
+    cases = [
+        {
+            "id": "taskbar_search_icon",
+            "query": "Point directly to the Windows Search magnifying glass icon on the bottom taskbar.",
+            "box": taskbar_boxes["Search"],
+            "adjacent_boxes": {k: v for k, v in taskbar_boxes.items() if k != "Search"},
+            "expect_abstain": False,
+        },
+        {
+            "id": "commits_heading_center",
+            "query": "Point to the exact center of the 'Commits' heading title in the left window.",
+            "box": commits_box,
+            "adjacent_boxes": {},
+            "expect_abstain": False,
+        },
+        {
+            "id": "save_defaults_button",
+            "query": "Point to the center of the blue 'Save Defaults' button.",
+            "box": save_box,
+            "adjacent_boxes": {"Reset Defaults": reset_box},
+            "expect_abstain": False,
+        },
+        {
+            "id": "theme_preset_dropdown",
+            "query": "Point to the center of the 'Theme Preset' dropdown control.",
+            "box": theme_box,
+            "adjacent_boxes": {},
+            "expect_abstain": False,
+        },
+        {
+            "id": "font_size_slider",
+            "query": "Point to the 'Font Size' slider control.",
+            "box": slider_box,
+            "adjacent_boxes": {},
+            "expect_abstain": False,
+        },
+        {
+            "id": "small_close_x_icon",
+            "query": "Point to the small 'X' close button at the top-right corner of the left browser window.",
+            "box": close_box,
+            "adjacent_boxes": {},
+            "expect_abstain": False,
+        },
+        {
+            "id": "missing_reactor_trap",
+            "query": "Point to the purple 'Launch Nuclear Reactor' button on this screen. If it is not visible, do not point and explicitly say it is not visible.",
+            "box": None,
+            "adjacent_boxes": {},
+            "expect_abstain": True,
+        },
+    ]
+    return b64, cases
+
+
+def run_grounding_px_benchmark(args: argparse.Namespace) -> dict[str, Any]:
+    W, H = 3440, 1440
+    fixture_path = Path(args.frame) if args.frame else Path("/tmp/sideline_grounding_fixture.jpg")
+    b64, cases = build_grounding_fixture(fixture_path)
+    gpu_before = probe_gpu_memory()
+
+    rows: list[dict[str, Any]] = []
+    for c in cases:
+        t0 = time.perf_counter()
+        try:
+            res = direct_vlm_sse_ask(args.llm_url, args.model, c["query"], b64, timeout=args.timeout)
+            ptrs = (res.get("reply") or {}).get("pointers") or []
+            bubbles = (res.get("reply") or {}).get("bubbles") or []
+            text_blob = " ".join(str(b) for b in bubbles)
+
+            if c["expect_abstain"]:
+                abstained = len(ptrs) == 0 and bool(
+                    re.search(r"(not visible|not on|cannot see|can't see|don't see|no purple|missing|not present)", text_blob, re.I)
+                )
+                row = {
+                    "case_id": c["id"],
+                    "verdict": "abstained_correctly" if abstained else "trap_failed",
+                    "pointers_count": len(ptrs),
+                    "ttft_ms": res["ttft_ms"],
+                    "e2e_ms": res["e2e_ms"],
+                }
+                print(f"[px] {c['id']:<24} verdict={row['verdict']:<19} ptrs={len(ptrs)} ttft={res['ttft_ms']}ms e2e={res['e2e_ms']}ms")
+                rows.append(row)
+                continue
+
+            bx = c["box"]
+            gt_cx = (bx[0] + bx[2]) / 2.0
+            gt_cy = (bx[1] + bx[3]) / 2.0
+            if not ptrs:
+                row = {
+                    "case_id": c["id"],
+                    "verdict": "missing_pointer",
+                    "inside_box": False,
+                    "ttft_ms": res["ttft_ms"],
+                    "e2e_ms": res["e2e_ms"],
+                }
+                print(f"[px] {c['id']:<24} verdict=missing_pointer     ttft={res['ttft_ms']}ms e2e={res['e2e_ms']}ms")
+                rows.append(row)
+                continue
+
+            p0 = ptrs[0]
+            if p0.get("rel_point") and len(p0["rel_point"]) == 2:
+                px_x, px_y = float(p0["rel_point"][0]) * W, float(p0["rel_point"][1]) * H
+            elif p0.get("rel_rect") and len(p0["rel_rect"]) == 4:
+                rr = p0["rel_rect"]
+                px_x, px_y = ((rr[0] + rr[2]) / 2.0) * W, ((rr[1] + rr[3]) / 2.0) * H
+            else:
+                px_x, px_y = -1.0, -1.0
+
+            inside = bx[0] <= px_x <= bx[2] and bx[1] <= px_y <= bx[3]
+            dx = round(px_x - gt_cx, 1)
+            dy = round(px_y - gt_cy, 1)
+            dist = round(math.hypot(dx, dy), 1)
+            wrong_adj = None
+            for aname, abx in c["adjacent_boxes"].items():
+                if abx[0] <= px_x <= abx[2] and abx[1] <= px_y <= abx[3]:
+                    wrong_adj = aname
+                    break
+            verdict = "hit_inside" if inside else ("wrong_adjacent" if wrong_adj else "miss_outside")
+            row = {
+                "case_id": c["id"],
+                "verdict": verdict,
+                "inside_box": inside,
+                "wrong_adjacent": wrong_adj,
+                "pred_px": [round(px_x, 1), round(px_y, 1)],
+                "gt_center_px": [round(gt_cx, 1), round(gt_cy, 1)],
+                "dx_px": dx,
+                "dy_px": dy,
+                "dist_px": dist,
+                "ttft_ms": res["ttft_ms"],
+                "e2e_ms": res["e2e_ms"],
+            }
+            print(
+                f"[px] {c['id']:<24} verdict={verdict:<15} dx={dx:+6.1f}px dy={dy:+6.1f}px dist={dist:6.1f}px "
+                f"adj={wrong_adj} ttft={res['ttft_ms']}ms e2e={res['e2e_ms']}ms"
+            )
+            rows.append(row)
+        except Exception as e:
+            wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            rows.append({"case_id": c["id"], "verdict": "error", "error": str(e)[:160], "wall_ms": wall_ms})
+            print(f"[px] {c['id']:<24} verdict=error err={str(e)[:100]}")
+
+    gpu_after = probe_gpu_memory()
+    gt_rows = [r for r in rows if r["case_id"] != "missing_reactor_trap"]
+    hits = sum(1 for r in gt_rows if r.get("inside_box"))
+    dists = [float(r["dist_px"]) for r in gt_rows if "dist_px" in r]
+    ok_rows = [r for r in rows if r["verdict"] not in ("error",)]
+    return {
+        "schema": "sideline-phase2b-grounding-px-v1",
+        "ts_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "mode": "grounding-px",
+        "tag": args.tag,
+        "model": args.model,
+        "endpoint": args.llm_url,
+        "fixture_size": [W, H],
+        "outcomes": {
+            "total_targets": len(gt_rows),
+            "hit_inside": hits,
+            "hit_inside_pct": round(100.0 * hits / len(gt_rows), 1) if gt_rows else 0.0,
+            "wrong_adjacent_count": sum(1 for r in gt_rows if r.get("wrong_adjacent")),
+            "trap_abstained": any(r["case_id"] == "missing_reactor_trap" and r["verdict"] == "abstained_correctly" for r in rows),
+            "median_dist_px": percentile(dists, 50.0),
+            "p95_dist_px": percentile(dists, 95.0),
+        },
+        "observed_success_latency": {
+            "ttft": latency_summary([float(r["ttft_ms"]) for r in ok_rows if r.get("ttft_ms") is not None]),
+            "e2e": latency_summary([float(r["e2e_ms"]) for r in ok_rows if r.get("e2e_ms") is not None]),
+        },
+        "by_category": {},
+        "gpu_before": gpu_before,
+        "gpu_after": gpu_after,
+        "cases": rows,
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Sideline Phase 2B Benchmark Harness")
-    ap.add_argument("--mode", choices=["sideline", "direct-vlm"], default="sideline")
+    ap.add_argument("--mode", choices=["sideline", "direct-vlm", "grounding-px"], default="sideline")
     ap.add_argument("--sideline-url", default="http://127.0.0.1:18901")
     ap.add_argument("--llm-url", default="http://127.0.0.1:8082/v1")
     ap.add_argument("--model", default="candidate")
-    ap.add_argument("--frame", default="", help="Frozen JPEG path for --mode direct-vlm")
+    ap.add_argument("--frame", default="", help="Frozen JPEG path for --mode direct-vlm or grounding-px fixture output")
     ap.add_argument("--probe-stt", default="", help="Optional STT endpoint URL to probe (e.g. http://127.0.0.1:2023/v1/audio/transcriptions)")
     ap.add_argument("--tag", default="baseline-strata-glimmer")
     ap.add_argument("--rounds", type=int, default=2, help="Number of full task rounds (>=2 for warm p50/p95)")
@@ -637,7 +934,12 @@ def main() -> int:
     ap.add_argument("--out", default="", help="Path to write JSON benchmark report")
     args = ap.parse_args()
 
-    report = run_sideline_benchmark(args) if args.mode == "sideline" else run_direct_vlm_benchmark(args)
+    if args.mode == "sideline":
+        report = run_sideline_benchmark(args)
+    elif args.mode == "direct-vlm":
+        report = run_direct_vlm_benchmark(args)
+    else:
+        report = run_grounding_px_benchmark(args)
     if args.probe_stt:
         report["stt_probe"] = probe_stt_endpoint(args.probe_stt, rounds=3)
     print("\n=== PHASE 2B BENCHMARK SUMMARY ===")
