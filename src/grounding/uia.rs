@@ -16,6 +16,7 @@
 
 use crate::grounding::{extract_target_tokens, normalize_token, SnapResult};
 use crate::layout::Rect;
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Sender};
 use std::sync::OnceLock;
 use windows::core::PWSTR;
@@ -49,15 +50,37 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SPI_GETSCREENREADER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
-struct SnapReq {
-    x: i32,
-    y: i32,
-    hint_label: String,
-    prefer_form_control: bool,
-    reply: mpsc::SyncSender<Option<SnapResult>>,
+type AnchorPollResult = Vec<(u64, Option<(Rect, bool)>)>;
+
+enum UiaCmd {
+    Snap {
+        x: i32,
+        y: i32,
+        hint_label: String,
+        prefer_form_control: bool,
+        reply: mpsc::SyncSender<Option<SnapResult>>,
+    },
+    PollAnchors {
+        ids: Vec<u64>,
+        reply: mpsc::SyncSender<AnchorPollResult>,
+    },
+    ReleaseAnchors {
+        keep_ids: Vec<u64>,
+    },
 }
 
-static WORKER_TX: OnceLock<Sender<SnapReq>> = OnceLock::new();
+static WORKER_TX: OnceLock<Sender<UiaCmd>> = OnceLock::new();
+
+fn worker_tx() -> &'static Sender<UiaCmd> {
+    WORKER_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<UiaCmd>();
+        std::thread::Builder::new()
+            .name("sideline-uia-mta".into())
+            .spawn(move || uia_mta_loop(rx))
+            .expect("spawn sideline-uia-mta");
+        tx
+    })
+}
 
 /// Lazily spawns the dedicated MTA UIA worker ONLY on the first snap call (0 startup cost!).
 pub fn snap_point_uia(
@@ -69,17 +92,10 @@ pub fn snap_point_uia(
     if is_blocked_acrobat_target(screen_x, screen_y) {
         return None;
     }
-    let tx = WORKER_TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<SnapReq>();
-        std::thread::Builder::new()
-            .name("sideline-uia-mta".into())
-            .spawn(move || uia_mta_loop(rx))
-            .expect("spawn sideline-uia-mta");
-        tx
-    });
+    let tx = worker_tx();
     let (rtx, rrx) = mpsc::sync_channel(1);
     if tx
-        .send(SnapReq {
+        .send(UiaCmd::Snap {
             x: screen_x,
             y: screen_y,
             hint_label: hint_label.to_string(),
@@ -93,18 +109,67 @@ pub fn snap_point_uia(
     rrx.recv_timeout(std::time::Duration::from_millis(320)).ok().flatten()
 }
 
-fn uia_mta_loop(rx: mpsc::Receiver<SnapReq>) {
+/// Polls live bounding rectangles for active UIA anchors via `BuildUpdatedCache` (zero event sinks!).
+/// Returns exact ground-truth screen rects + `is_offscreen` directly from Chromium/WinUI/native apps.
+pub fn poll_uia_anchors(ids: &[u64]) -> AnchorPollResult {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let Some(tx) = WORKER_TX.get() else {
+        return Vec::new();
+    };
+    let (rtx, rrx) = mpsc::sync_channel(1);
+    if tx
+        .send(UiaCmd::PollAnchors {
+            ids: ids.to_vec(),
+            reply: rtx,
+        })
+        .is_err()
+    {
+        return Vec::new();
+    }
+    rrx.recv_timeout(std::time::Duration::from_millis(120))
+        .unwrap_or_default()
+}
+
+/// Drops COM element handles for dismissed cards immediately so Chromium's `AutoDisableAccessibility`
+/// tears down AXMode cleanly.
+pub fn release_uia_anchors(keep_ids: &[u64]) {
+    if let Some(tx) = WORKER_TX.get() {
+        let _ = tx.send(UiaCmd::ReleaseAnchors {
+            keep_ids: keep_ids.to_vec(),
+        });
+    }
+}
+
+fn uia_mta_loop(rx: mpsc::Receiver<UiaCmd>) {
     unsafe {
         if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
-            for req in rx {
-                let _ = req.reply.send(None);
+            for cmd in rx {
+                match cmd {
+                    UiaCmd::Snap { reply, .. } => {
+                        let _ = reply.send(None);
+                    }
+                    UiaCmd::PollAnchors { reply, .. } => {
+                        let _ = reply.send(Vec::new());
+                    }
+                    UiaCmd::ReleaseAnchors { .. } => {}
+                }
             }
             return;
         }
         let Ok(uia) = CoCreateInstance::<_, IUIAutomation6>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
         else {
-            for req in rx {
-                let _ = req.reply.send(None);
+            for cmd in rx {
+                match cmd {
+                    UiaCmd::Snap { reply, .. } => {
+                        let _ = reply.send(None);
+                    }
+                    UiaCmd::PollAnchors { reply, .. } => {
+                        let _ = reply.send(Vec::new());
+                    }
+                    UiaCmd::ReleaseAnchors { .. } => {}
+                }
             }
             return;
         };
@@ -113,8 +178,16 @@ fn uia_mta_loop(rx: mpsc::Receiver<SnapReq>) {
         let _ = uia.SetAutoSetFocus(false);
 
         let Ok(cache_req) = uia.CreateCacheRequest() else {
-            for req in rx {
-                let _ = req.reply.send(None);
+            for cmd in rx {
+                match cmd {
+                    UiaCmd::Snap { reply, .. } => {
+                        let _ = reply.send(None);
+                    }
+                    UiaCmd::PollAnchors { reply, .. } => {
+                        let _ = reply.send(Vec::new());
+                    }
+                    UiaCmd::ReleaseAnchors { .. } => {}
+                }
             }
             return;
         };
@@ -134,16 +207,68 @@ fn uia_mta_loop(rx: mpsc::Receiver<SnapReq>) {
             let _ = cache_req.AddProperty(prop);
         }
 
-        for req in rx {
-            let snapped = run_snap_cascade(
-                &uia,
-                &cache_req,
-                req.x,
-                req.y,
-                &req.hint_label,
-                req.prefer_form_control,
-            );
-            let _ = req.reply.send(snapped);
+        let mut anchors: HashMap<u64, IUIAutomationElement> = HashMap::new();
+        let mut next_anchor_id: u64 = 1;
+
+        for cmd in rx {
+            match cmd {
+                UiaCmd::Snap {
+                    x,
+                    y,
+                    hint_label,
+                    prefer_form_control,
+                    reply,
+                } => {
+                    let snapped = run_snap_cascade(
+                        &uia,
+                        &cache_req,
+                        x,
+                        y,
+                        &hint_label,
+                        prefer_form_control,
+                    )
+                    .map(|(mut res, el)| {
+                        if anchors.len() >= 32 {
+                            anchors.clear();
+                        }
+                        let aid = next_anchor_id;
+                        next_anchor_id += 1;
+                        anchors.insert(aid, el);
+                        res.uia_anchor_id = Some(aid);
+                        res
+                    });
+                    let _ = reply.send(snapped);
+                }
+                UiaCmd::PollAnchors { ids, reply } => {
+                    let mut out = Vec::with_capacity(ids.len());
+                    for id in ids {
+                        let val = anchors.get(&id).and_then(|el| {
+                            let updated = el.BuildUpdatedCache(&cache_req).ok()?;
+                            let br = updated.CachedBoundingRectangle().ok()?;
+                            let w = br.right - br.left;
+                            let h = br.bottom - br.top;
+                            let off = updated
+                                .CachedIsOffscreen()
+                                .map(|b| b.as_bool())
+                                .unwrap_or(false);
+                            if w <= 1 || h <= 1 {
+                                Some((Rect::new(br.left, br.top, w.max(1), h.max(1)), true))
+                            } else {
+                                Some((Rect::new(br.left, br.top, w, h), off))
+                            }
+                        });
+                        out.push((id, val));
+                    }
+                    let _ = reply.send(out);
+                }
+                UiaCmd::ReleaseAnchors { keep_ids } => {
+                    if keep_ids.is_empty() {
+                        anchors.clear();
+                    } else {
+                        anchors.retain(|id, _| keep_ids.contains(id));
+                    }
+                }
+            }
         }
     }
 }
@@ -276,17 +401,17 @@ unsafe fn promote_or_accept(
     el: IUIAutomationElement,
     win_area: i64,
     dpi_scale: f32,
-) -> Option<CachedNode> {
+) -> Option<(CachedNode, IUIAutomationElement)> {
     let first = unsafe { read_cached(&el) }?;
     if is_interactive_control(first.ct) && node_passes_area_cap(&first, win_area, dpi_scale) {
-        return Some(first);
+        return Some((first, el));
     }
     // Step 2: Upward composite promotion (max 2 ancestors) for inner icon/text spans inside buttons!
     if is_inner_composite_leaf(first.ct)
         && !first.is_focusable
         && let Ok(walker) = unsafe { uia.ControlViewWalker() }
     {
-        let mut cur = el;
+        let mut cur = el.clone();
         for _ in 0..2 {
             let Ok(parent) = (unsafe { walker.GetParentElementBuildCache(&cur, cache_req) }) else {
                 break;
@@ -296,7 +421,7 @@ unsafe fn promote_or_accept(
                 && pn.is_enabled
                 && node_passes_area_cap(&pn, win_area, dpi_scale)
             {
-                return Some(pn);
+                return Some((pn, parent));
             }
             cur = parent;
         }
@@ -307,7 +432,7 @@ unsafe fn promote_or_accept(
         && first.rect.w <= (480.0 * dpi_scale) as i32
         && first.rect.h <= (96.0 * dpi_scale) as i32
     {
-        return Some(first);
+        return Some((first, el));
     }
     None
 }
@@ -319,7 +444,7 @@ unsafe fn run_snap_cascade(
     y: i32,
     hint_label: &str,
     prefer_form_control: bool,
-) -> Option<SnapResult> {
+) -> Option<(SnapResult, IUIAutomationElement)> {
     let pt = POINT { x, y };
     let dpi_scale = monitor_dpi_scale(pt);
     let win_rect = target_window_rect(pt);
@@ -328,18 +453,16 @@ unsafe fn run_snap_cascade(
 
     // Step 1 + 2: Direct hit + upward composite promotion
     let direct_el = unsafe { uia.ElementFromPointBuildCache(pt, cache_req) }.ok();
-    let direct_node = direct_el
+    let direct_pair = direct_el
         .as_ref()
         .and_then(|el| unsafe { promote_or_accept(uia, cache_req, el.clone(), win_area, dpi_scale) });
 
-    if let Some(ref node) = direct_node
+    if let Some((ref node, ref el)) = direct_pair
         && (!prefer_form_control || is_form_input_control(node.ct))
     {
-        let clip = direct_el
-            .as_ref()
-            .and_then(|el| unsafe { discover_scrollport_clip_rect(uia, cache_req, el, win_rect, dpi_scale) })
+        let clip = unsafe { discover_scrollport_clip_rect(uia, cache_req, el, win_rect, dpi_scale) }
             .or(win_rect);
-        return Some(to_snap_result(node.clone(), 1.0, clip));
+        return Some((to_snap_result(node.clone(), 1.0, clip), el.clone()));
     }
 
     // Step 1.5 (Form label -> input control promotion):
@@ -348,10 +471,10 @@ unsafe fn run_snap_cascade(
     // RIGHTWARD (inline slider/input beside its label). NEVER probe upward here — in stacked
     // forms, what sits above a label is always the previous field's input!
     if prefer_form_control {
-        let is_label_leaf = direct_node
+        let is_label_leaf = direct_pair
             .as_ref()
-            .is_some_and(|n| n.ct == UIA_TextControlTypeId.0 && n.rect.h <= (48.0 * dpi_scale) as i32);
-        let (down_x, down_base_y, right_base_x, right_cy) = if let Some(ref lbl) = direct_node
+            .is_some_and(|(n, _)| n.ct == UIA_TextControlTypeId.0 && n.rect.h <= (48.0 * dpi_scale) as i32);
+        let (down_x, down_base_y, right_base_x, right_cy) = if let Some((ref lbl, _)) = direct_pair
             && is_label_leaf
         {
             (
@@ -379,14 +502,16 @@ unsafe fn run_snap_cascade(
             let Ok(el) = (unsafe { uia.ElementFromPointBuildCache(probe_pt, cache_req) }) else {
                 continue;
             };
-            let Some(node) = (unsafe { promote_or_accept(uia, cache_req, el.clone(), win_area, dpi_scale) })
+            let Some((node, target_el)) =
+                (unsafe { promote_or_accept(uia, cache_req, el, win_area, dpi_scale) })
             else {
                 continue;
             };
             if is_form_input_control(node.ct) {
-                let clip = unsafe { discover_scrollport_clip_rect(uia, cache_req, &el, win_rect, dpi_scale) }
-                    .or(win_rect);
-                return Some(to_snap_result(node, 0.94, clip));
+                let clip =
+                    unsafe { discover_scrollport_clip_rect(uia, cache_req, &target_el, win_rect, dpi_scale) }
+                        .or(win_rect);
+                return Some((to_snap_result(node, 0.94, clip), target_el));
             }
         }
     }
@@ -405,7 +530,9 @@ unsafe fn run_snap_cascade(
         let Ok(el) = (unsafe { uia.ElementFromPointBuildCache(probe_pt, cache_req) }) else {
             continue;
         };
-        let Some(node) = (unsafe { promote_or_accept(uia, cache_req, el.clone(), win_area, dpi_scale) }) else {
+        let Some((node, target_el)) =
+            (unsafe { promote_or_accept(uia, cache_req, el, win_area, dpi_scale) })
+        else {
             continue;
         };
         let ok_type = if prefer_form_control {
@@ -431,23 +558,21 @@ unsafe fn run_snap_cascade(
             continue;
         }
         if best.as_ref().is_none_or(|(bc, _, _)| cost < *bc) {
-            best = Some((cost, node, el));
+            best = Some((cost, node, target_el));
         }
     }
     if let Some((_, n, el)) = best {
         let clip = unsafe { discover_scrollport_clip_rect(uia, cache_req, &el, win_rect, dpi_scale) }
             .or(win_rect);
-        return Some(to_snap_result(n, 0.88, clip));
+        return Some((to_snap_result(n, 0.88, clip), el));
     }
     // If we had a direct non-form interactive control (e.g. a button), keep it rather than dropping completely
-    direct_node
-        .filter(|n| is_interactive_control(n.ct))
-        .map(|n| {
-            let clip = direct_el
-                .as_ref()
-                .and_then(|el| unsafe { discover_scrollport_clip_rect(uia, cache_req, el, win_rect, dpi_scale) })
+    direct_pair
+        .filter(|(n, _)| is_interactive_control(n.ct))
+        .map(|(n, el)| {
+            let clip = unsafe { discover_scrollport_clip_rect(uia, cache_req, &el, win_rect, dpi_scale) }
                 .or(win_rect);
-            to_snap_result(n, 0.85, clip)
+            (to_snap_result(n, 0.85, clip), el)
         })
 }
 
@@ -535,6 +660,7 @@ fn to_snap_result(node: CachedNode, score: f32, clip_rect: Option<Rect>) -> Snap
         screen_y: cy,
         rect: node.rect,
         clip_rect,
+        uia_anchor_id: None,
         tier: "uia",
         label: if !node.name.trim().is_empty() { node.name } else { node.auto_id },
         is_enabled: node.is_enabled,

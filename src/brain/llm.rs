@@ -115,6 +115,9 @@ pub struct SpatialPointerSpec {
     /// for 4-way edge pinning (`↑/↓/←/→ Scrolled out of view`) during live scrolling.
     #[serde(skip)]
     pub clip_rect: Option<[i32; 4]>,
+    /// Live MTA UIA element handle ID for exact zero-drift scroll & reflow tracking.
+    #[serde(skip)]
+    pub uia_anchor_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -495,6 +498,7 @@ pub fn refine_pointer_with_grounder(
             style: None,
             protect_rect: None,
             clip_rect: None,
+            uia_anchor_id: None,
         };
         normalize_pointer_coords(&mut p);
         return Ok(p.rel_point);

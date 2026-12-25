@@ -1943,10 +1943,12 @@ pub fn run_windows_overlay(port: u16, open_settings: bool) -> Result<(), String>
     Ok(())
 }
 
-/// Background Tier-3 content-anchored scroll & resize-reflow tracker (`<= 20 Hz`, `0%` CPU idle).
-/// Uses `luma_roi_checksum` (MPO false-dirty rejection) -> `128×256` Hann FFT phase correlation
-/// -> 3-Gate ZNCC / 6-scale zoom pyramid refinement so pinned callouts track live scrolling
-/// inside browsers, PDFs, Obsidian, and editors and automatically edge-pin when scrolled out of view.
+/// Background content-anchored scroll & resize-reflow tracker (`0%` CPU idle):
+///   - **Tier 1 (Primary — Browsers, WinUI, Native Controls):** Lazy `25 Hz` `BuildUpdatedCache`
+///     polling on live MTA `IUIAutomationElement` anchors (`0%` cumulative drift, `0%` self-capture
+///     feedback, exact scroll-back return, instant COM handle release on card clear).
+///   - **Tier 3 (Fallback — PDF/Canvas without UIA):** `128×256` Hann FFT + 1-Euro smoothing
+///     (strictly gated on `exclude_from_capture == true` so debug overlays never cause self-capture oscillation!).
 fn spawn_content_scroll_tracker(
     state: Arc<Mutex<OverlayState>>,
     plat: Arc<dyn Platform>,
@@ -1956,23 +1958,47 @@ fn spawn_content_scroll_tracker(
         .name("sideline-scroll-tracker".into())
         .spawn(move || {
             use crate::grounding::tracker::{ScrollTrackerSession, PHASE_H, PHASE_W};
+            use crate::grounding::uia::{poll_uia_anchors, release_uia_anchors};
             use crate::sense::dxgi::capture_region_bgra_native;
             let mut session = ScrollTrackerSession::new();
             let mut seeded_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut had_uia_anchors = false;
             let mut hot_scroll_ticks: u32 = 0;
 
             loop {
-                // Snapshot tracked pointers that have an active scrollport `clip_rect_rel`
-                let snapshot: Vec<(String, Option<i64>, Rect, Rect)> = {
+                // Snapshot tracked pointers + capture privacy flag
+                let (uia_items, fft_items, exclude_cap) = {
                     let st = state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.annotations
+                    let uia_v: Vec<(String, Option<i64>, u64)> = st
+                        .annotations
                         .iter()
-                        .filter(|a| a.kind != "bubble" && a.clip_rect_rel.is_some())
+                        .filter(|a| a.kind != "bubble")
+                        .filter_map(|a| Some((a.id.clone(), a.hwnd, a.uia_anchor_id?)))
+                        .collect();
+                    let fft_v: Vec<(String, Option<i64>, Rect, Rect)> = st
+                        .annotations
+                        .iter()
+                        .filter(|a| {
+                            a.kind != "bubble"
+                                && a.uia_anchor_id.is_none()
+                                && a.clip_rect_rel.is_some()
+                        })
                         .filter_map(|a| Some((a.id.clone(), a.hwnd, a.rel_target, a.clip_rect_rel?)))
-                        .collect()
+                        .collect();
+                    (uia_v, fft_v, st.cfg.exclude_from_capture)
                 };
 
-                if snapshot.is_empty() {
+                // Immediately drop stale COM handles when cards disappear so Chromium tears down AXMode!
+                if uia_items.is_empty() {
+                    if had_uia_anchors {
+                        release_uia_anchors(&[]);
+                        had_uia_anchors = false;
+                    }
+                } else {
+                    had_uia_anchors = true;
+                }
+
+                if uia_items.is_empty() && fft_items.is_empty() {
                     if !seeded_ids.is_empty() {
                         session.reset();
                         seeded_ids.clear();
@@ -1981,89 +2007,114 @@ fn spawn_content_scroll_tracker(
                     continue;
                 }
 
-                // Resolve primary active scrollport in screen coordinates
-                let (_, primary_hwnd, _, primary_clip_rel) = snapshot[0];
-                let (clip_abs, win_origin) = if let Some(h) = primary_hwnd {
-                    let wi = plat.window_info(h);
-                    if !wi.exists || !wi.visible || wi.minimized || wi.rect.w < 160 || wi.rect.h < 160 {
-                        std::thread::sleep(std::time::Duration::from_millis(120));
-                        continue;
-                    }
-                    (
-                        Rect::new(
-                            wi.rect.x + primary_clip_rel.x,
-                            wi.rect.y + primary_clip_rel.y,
-                            primary_clip_rel.w.min(wi.rect.w),
-                            primary_clip_rel.h.min(wi.rect.h),
-                        ),
-                        (wi.rect.x, wi.rect.y),
-                    )
-                } else {
-                    (primary_clip_rel, (0, 0))
-                };
-
-                if clip_abs.w < PHASE_W as i32 || clip_abs.h < PHASE_H as i32 {
-                    std::thread::sleep(std::time::Duration::from_millis(120));
-                    continue;
-                }
-
-                let prev_size = session.last_clip_size();
-                let resized = prev_size.is_some_and(|(pw, ph)| {
-                    (pw - clip_abs.w).abs() >= 16 || (ph - clip_abs.h).abs() >= 16
-                });
-
-                // Capture center column band (`PHASE_W x PHASE_H`) inside `R_clip` for sticky-header-immune FFT
-                let band_rect = Rect::new(
-                    clip_abs.cx() - (PHASE_W as i32 / 2),
-                    clip_abs.cy() - (PHASE_H as i32 / 2),
-                    PHASE_W as i32,
-                    PHASE_H as i32,
-                );
                 let mut any_moved = false;
-                if let Some((bgra, bw, bh)) = capture_region_bgra_native(band_rect)
-                    && let Some((dx, dy)) =
-                        session.update_band_bgra(clip_abs, &bgra, bw as usize, bh as usize)
-                {
+
+                // --- Tier 1: Exact Zero-Drift UIA `BuildUpdatedCache` Polling (<= 25 Hz) ---
+                if !uia_items.is_empty() {
+                    let ids: Vec<u64> = uia_items.iter().map(|(_, _, aid)| *aid).collect();
+                    let updates = poll_uia_anchors(&ids);
+                    let mut win_origins: HashMap<i64, (i32, i32)> = HashMap::new();
                     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                    for (id, hwnd, _, _) in &snapshot {
-                        if *hwnd == primary_hwnd && st.apply_scroll_delta(id, dx, dy) {
+                    for ((ann_id, hwnd_opt, _), (_, hit_opt)) in uia_items.iter().zip(updates) {
+                        let Some((abs_rect, _is_offscreen)) = hit_opt else {
+                            continue;
+                        };
+                        let win_origin = if let Some(h) = *hwnd_opt {
+                            *win_origins.entry(h).or_insert_with(|| {
+                                let wi = plat.window_info(h);
+                                (wi.rect.x, wi.rect.y)
+                            })
+                        } else {
+                            (0, 0)
+                        };
+                        if st.set_tracked_target_abs(ann_id, abs_rect, win_origin) {
                             any_moved = true;
                         }
                     }
                 }
 
-                // Seed 48x48 patch templates for newly tracked targets & run ZNCC/zoom refinement on resize!
-                for (id, hwnd, rel_t, _) in &snapshot {
-                    if *hwnd != primary_hwnd {
-                        continue;
-                    }
-                    let abs_cx = win_origin.0 + rel_t.cx();
-                    let abs_cy = win_origin.1 + rel_t.cy();
-                    let inside = abs_cx >= clip_abs.x + 32
-                        && abs_cx <= clip_abs.right() - 32
-                        && abs_cy >= clip_abs.y + 32
-                        && abs_cy <= clip_abs.bottom() - 32;
-                    if !inside {
-                        continue;
-                    }
-                    if !seeded_ids.contains(id) {
-                        let patch_roi = Rect::new(abs_cx - 32, abs_cy - 32, 64, 64);
-                        if let Some((pb, pw, ph)) = capture_region_bgra_native(patch_roi) {
-                            session.register_target_patch(id, &pb, pw as usize, ph as usize, 32, 32);
-                            seeded_ids.insert(id.clone());
+                // --- Tier 3: Visual FFT Fallback ONLY for non-UIA targets when overlay is capture-excluded ---
+                if exclude_cap && !fft_items.is_empty() {
+                    let (_, primary_hwnd, _, primary_clip_rel) = fft_items[0];
+                    let (clip_abs, win_origin) = if let Some(h) = primary_hwnd {
+                        let wi = plat.window_info(h);
+                        if !wi.exists || !wi.visible || wi.minimized || wi.rect.w < 160 || wi.rect.h < 160 {
+                            (Rect::new(0, 0, 0, 0), (0, 0))
+                        } else {
+                            (
+                                Rect::new(
+                                    wi.rect.x + primary_clip_rel.x,
+                                    wi.rect.y + primary_clip_rel.y,
+                                    primary_clip_rel.w.min(wi.rect.w),
+                                    primary_clip_rel.h.min(wi.rect.h),
+                                ),
+                                (wi.rect.x, wi.rect.y),
+                            )
                         }
-                    } else if resized {
-                        let search_roi = Rect::new(abs_cx - 72, abs_cy - 72, 144, 144);
-                        if let Some((sb, sw, sh)) = capture_region_bgra_native(search_roi)
-                            && let Some(lock) =
-                                session.refine_target_in_bgra(id, &sb, sw as usize, sh as usize, true)
+                    } else {
+                        (primary_clip_rel, (0, 0))
+                    };
+
+                    if clip_abs.w >= PHASE_W as i32 && clip_abs.h >= PHASE_H as i32 {
+                        let prev_size = session.last_clip_size();
+                        let resized = prev_size.is_some_and(|(pw, ph)| {
+                            (pw - clip_abs.w).abs() >= 16 || (ph - clip_abs.h).abs() >= 16
+                        });
+                        let band_rect = Rect::new(
+                            clip_abs.cx() - (PHASE_W as i32 / 2),
+                            clip_abs.cy() - (PHASE_H as i32 / 2),
+                            PHASE_W as i32,
+                            PHASE_H as i32,
+                        );
+                        if let Some((bgra, bw, bh)) = capture_region_bgra_native(band_rect)
+                            && let Some((dx, dy)) =
+                                session.update_band_bgra(clip_abs, &bgra, bw as usize, bh as usize)
                         {
-                            let ddx = (lock.cx - 72.0).round() as i32;
-                            let ddy = (lock.cy - 72.0).round() as i32;
-                            if ddx.abs() >= 2 || ddy.abs() >= 2 {
-                                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                                if st.apply_scroll_delta(id, ddx, ddy) {
+                            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                            for (id, hwnd, _, _) in &fft_items {
+                                if *hwnd == primary_hwnd && st.apply_scroll_delta(id, dx, dy) {
                                     any_moved = true;
+                                }
+                            }
+                        }
+                        for (id, hwnd, rel_t, _) in &fft_items {
+                            if *hwnd != primary_hwnd {
+                                continue;
+                            }
+                            let abs_cx = win_origin.0 + rel_t.cx();
+                            let abs_cy = win_origin.1 + rel_t.cy();
+                            let inside = abs_cx >= clip_abs.x + 32
+                                && abs_cx <= clip_abs.right() - 32
+                                && abs_cy >= clip_abs.y + 32
+                                && abs_cy <= clip_abs.bottom() - 32;
+                            if !inside {
+                                continue;
+                            }
+                            if !seeded_ids.contains(id) {
+                                let patch_roi = Rect::new(abs_cx - 32, abs_cy - 32, 64, 64);
+                                if let Some((pb, pw, ph)) = capture_region_bgra_native(patch_roi) {
+                                    session.register_target_patch(id, &pb, pw as usize, ph as usize, 32, 32);
+                                    seeded_ids.insert(id.clone());
+                                }
+                            } else if resized {
+                                let search_roi = Rect::new(abs_cx - 72, abs_cy - 72, 144, 144);
+                                if let Some((sb, sw, sh)) = capture_region_bgra_native(search_roi)
+                                    && let Some(lock) = session.refine_target_in_bgra(
+                                        id,
+                                        &sb,
+                                        sw as usize,
+                                        sh as usize,
+                                        true,
+                                    )
+                                {
+                                    let ddx = (lock.cx - 72.0).round() as i32;
+                                    let ddy = (lock.cy - 72.0).round() as i32;
+                                    if ddx.abs() >= 2 || ddy.abs() >= 2 {
+                                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                                        if st.apply_scroll_delta(id, ddx, ddy) {
+                                            any_moved = true;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2071,12 +2122,13 @@ fn spawn_content_scroll_tracker(
                 }
 
                 if any_moved {
-                    hot_scroll_ticks = 20; // stay at smooth 60 Hz (16 ms) for ~320 ms while scrolling!
+                    hot_scroll_ticks = 16;
                     (on_dirty)();
                 } else {
                     hot_scroll_ticks = hot_scroll_ticks.saturating_sub(1);
                 }
-                let sleep_ms = if hot_scroll_ticks > 0 { 16 } else { 45 };
+                // Respect <= 25 Hz (40 ms) Chromium AXMode safety cap while still snappy on active scroll!
+                let sleep_ms = if hot_scroll_ticks > 0 { 40 } else { 60 };
                 std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
             }
         });

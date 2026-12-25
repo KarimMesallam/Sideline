@@ -933,6 +933,7 @@ impl BrainService {
                         target_style: ptr.target_style.clone(),
                         obstacles: None,
                         clip_rect: fg_rect.map(|r| r.to_arr()),
+                        uia_anchor_id: None,
                         title: None,
                         text: Some(body),
                         style: ptr.style.clone().or_else(|| Some("action".into())),
@@ -1187,6 +1188,7 @@ impl BrainService {
                             if let Some(cr) = uia_hit.clip_rect {
                                 ptr.clip_rect = Some(cr.to_arr());
                             }
+                            ptr.uia_anchor_id = uia_hit.uia_anchor_id;
                             self.log_event(
                                 "GROUNDER",
                                 "info",
@@ -1221,6 +1223,7 @@ impl BrainService {
                             target_style: ptr.target_style.clone(),
                             obstacles: ptr.protect_rect.map(|r| vec![r]),
                             clip_rect: ptr.clip_rect.or_else(|| fg_rect.map(|r| r.to_arr())),
+                            uia_anchor_id: ptr.uia_anchor_id,
                             title: None,
                             text: Some(lbl.clone()),
                             style: ptr.style.clone().or_else(|| Some("action".into())),
@@ -1480,6 +1483,7 @@ impl BrainService {
                 target_style: ptr.target_style.clone(),
                 obstacles: obs.clone(),
                 clip_rect: clip_for_ptr,
+                uia_anchor_id: ptr.uia_anchor_id,
                 title: title_opt.clone(),
                 text: Some(body_text.clone()),
                 style: ptr.style.clone().or_else(|| Some("action".into())),
@@ -1899,7 +1903,7 @@ mod tests {
                     window: None,
                     target_style: Some("beacon".into()),
                     style: Some("info".into()),
-                    protect_rect: None, clip_rect: None,
+                    protect_rect: None, clip_rect: None, uia_anchor_id: None,
                 },
                 llm::SpatialPointerSpec {
                     text: "Theme".into(),
@@ -1909,7 +1913,7 @@ mod tests {
                     window: None,
                     target_style: Some("beacon".into()),
                     style: Some("info".into()),
-                    protect_rect: None, clip_rect: None,
+                    protect_rect: None, clip_rect: None, uia_anchor_id: None,
                 },
             ],
             speak: None,
@@ -1953,7 +1957,7 @@ mod tests {
                 window: None,
                 target_style: Some("beacon".into()),
                 style: Some("danger".into()),
-                protect_rect: None, clip_rect: None,
+                protect_rect: None, clip_rect: None, uia_anchor_id: None,
             }],
             speak: None,
             retention: None,
@@ -2070,7 +2074,7 @@ mod tests {
                 window: None,
                 target_style: None,
                 style: None,
-                protect_rect: None, clip_rect: None,
+                protect_rect: None, clip_rect: None, uia_anchor_id: None,
             }],
             speak: None,
             retention: None,
@@ -2089,7 +2093,7 @@ mod tests {
                 window: None,
                 target_style: None,
                 style: None,
-                protect_rect: None, clip_rect: None,
+                protect_rect: None, clip_rect: None, uia_anchor_id: None,
             }],
             speak: None,
             retention: None,

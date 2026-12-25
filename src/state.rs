@@ -86,6 +86,8 @@ pub struct PointRequest {
     pub target_style: Option<String>, // "auto" | "beacon" | "ring" | "underline" | "none"
     pub obstacles: Option<Vec<[i32; 4]>>,
     pub clip_rect: Option<[i32; 4]>,
+    #[serde(default)]
+    pub uia_anchor_id: Option<u64>,
     pub title: Option<String>,
     pub text: Option<String>,
     pub style: Option<String>,
@@ -139,6 +141,8 @@ pub struct Annotation {
     pub rel_target: Rect,
     pub rel_obstacles: Vec<Rect>,
     pub clip_rect_rel: Option<Rect>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub uia_anchor_id: Option<u64>,
     pub scroll_pin: ScrollEdgePin,
     pub rigid_snap: bool,
     pub last_win_origin: Option<(i32, i32)>,
@@ -757,6 +761,7 @@ impl OverlayState {
                 rel_target: Rect::new(0, 0, 0, 0),
                 rel_obstacles: Vec::new(),
                 clip_rect_rel: None,
+                uia_anchor_id: None,
                 scroll_pin: ScrollEdgePin::None,
                 rigid_snap: false,
                 last_win_origin: None,
@@ -787,6 +792,42 @@ impl OverlayState {
             "retention": retention.as_str(),
             "ttl_ms": eff_ttl_ms,
         }))
+    }
+
+    /// Sets the exact ground-truth target rect (from Tier-1 UIA `BuildUpdatedCache`) with
+    /// zero cumulative drift and smooth locked-side translation (no side-flipping jitter!).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn set_tracked_target_abs(
+        &mut self,
+        ann_id: &str,
+        abs_rect: Rect,
+        win_origin: (i32, i32),
+    ) -> bool {
+        let Some(ann) = self.annotations.iter_mut().find(|a| a.id == ann_id) else {
+            return false;
+        };
+        let new_rel = Rect::new(
+            abs_rect.x.saturating_sub(win_origin.0),
+            abs_rect.y.saturating_sub(win_origin.1),
+            abs_rect.w.max(1),
+            abs_rect.h.max(1),
+        );
+        let dx = new_rel.cx() - ann.rel_target.cx();
+        let dy = new_rel.cy() - ann.rel_target.cy();
+        if dx.abs() < 2 && dy.abs() < 2 && (new_rel.w - ann.rel_target.w).abs() < 4 {
+            return false;
+        }
+        ann.rel_target = new_rel;
+        if let Some((_, ref mut pl)) = ann.locked_focal {
+            pl.card_rect.x = pl.card_rect.x.saturating_add(dx);
+            pl.card_rect.y = pl.card_rect.y.saturating_add(dy);
+            pl.arrow_from[0] = pl.arrow_from[0].saturating_add(dx);
+            pl.arrow_from[1] = pl.arrow_from[1].saturating_add(dy);
+            pl.arrow_to[0] = pl.arrow_to[0].saturating_add(dx);
+            pl.arrow_to[1] = pl.arrow_to[1].saturating_add(dy);
+        }
+        ann.rigid_snap = true;
+        true
     }
 
     /// Applies a live content-scroll delta `(dx, dy)` (from Tier-3 FFT/ZNCC tracker) to a tracked
@@ -951,6 +992,7 @@ impl OverlayState {
             rel_target,
             rel_obstacles,
             clip_rect_rel,
+            uia_anchor_id: req.uia_anchor_id,
             scroll_pin: ScrollEdgePin::None,
             rigid_snap: false,
             last_win_origin: win_rect_out.map(|w| (w[0], w[1])),
@@ -1991,7 +2033,7 @@ mod tests {
                     rel_rect: None,
                     anchor: Some("center".into()),
                     target_style: None,
-                    obstacles: None, clip_rect: None,
+                    obstacles: None, clip_rect: None, uia_anchor_id: None,
                     title: Some("NAV".into()),
                     text: Some("Check the second invoice".into()),
                     style: Some("info".into()),
@@ -2038,7 +2080,7 @@ mod tests {
                     rel_rect: None,
                     anchor: None,
                     target_style: None,
-                    obstacles: None, clip_rect: None,
+                    obstacles: None, clip_rect: None, uia_anchor_id: None,
                     title: Some(format!("PT {i}")),
                     text: Some("Initial chunk ".into()),
                     style: Some("action".into()),
@@ -2104,7 +2146,7 @@ mod tests {
                 rel_rect: None,
                 anchor: Some("center".into()),
                 target_style: None,
-                obstacles: None, clip_rect: None,
+                obstacles: None, clip_rect: None, uia_anchor_id: None,
                 title: Some("MAXIMIZED".into()),
                 text: Some("Short arrow near target instead of far corner!".into()),
                 style: Some("info".into()),
@@ -2307,7 +2349,7 @@ mod tests {
                     rel_rect: None,
                     anchor: None,
                     target_style: None,
-                    obstacles: None, clip_rect: None,
+                    obstacles: None, clip_rect: None, uia_anchor_id: None,
                     title: Some(format!("POINT #{i}")),
                     text: Some("All four cards point at the exact same pixel while cards never overlap.".into()),
                     style: Some("info".into()),
@@ -2360,7 +2402,7 @@ mod tests {
                 rel_rect: Some([0.2, 0.4, 0.5, 0.5]),
                 anchor: None,
                 target_style: Some("underline".into()),
-                obstacles: None, clip_rect: None,
+                obstacles: None, clip_rect: None, uia_anchor_id: None,
                 title: Some("METRIC".into()),
                 text: Some("Important line underlined".into()),
                 style: Some("warn".into()),
