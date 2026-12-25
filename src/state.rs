@@ -5,7 +5,8 @@ use crate::config::{parse_hotkey, ConfigPatch, VisualConfig};
 use crate::layout::{
     clamp_rect, clip_target_to_scrollport, compute_leader_points, intersect_area,
     is_target_occluded, resolve_card_overlaps_with_obstacles, solve_bubble_stack_origin_sticky,
-    solve_callout_placement, solve_focal_placement, Placement, Rect, ScrollEdgePin,
+    solve_callout_placement, solve_focal_placement, solve_near_cursor_placement, Placement, Rect,
+    ScrollEdgePin,
 };
 use crate::platform::{Platform, WindowInfo};
 use serde::{Deserialize, Serialize};
@@ -111,6 +112,8 @@ pub struct SayRequest {
     pub stream_cps: Option<f32>,
     pub ttl_ms: Option<u64>,
     pub retention: Option<String>,
+    #[serde(default)]
+    pub cursor_xy: Option<[i32; 2]>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -678,35 +681,51 @@ impl OverlayState {
                 .filter(|s| s.visible && self.annotations.iter().any(|a| a.id == s.ann_id))
                 .filter_map(|s| s.placement.as_ref().map(|p| p.card_rect))
                 .collect();
-            // Probe candidate corners using a canonical reference footprint (not tiny 1-token streaming width)
-            // plus sticky home-zone hysteresis so bubbles never jump across the monitor mid-reply!
-            let probe_size = if position == "auto" {
-                (self.cfg.max_card_width.clamp(300, 480), est_h.clamp(120, 220))
-            } else {
-                (stack_width, est_h.max(80))
-            };
-            let (probe_origin, resolved_zone) = solve_bubble_stack_origin_sticky(
-                probe_size,
-                wa,
-                &existing_cards,
-                busy.as_ref(),
-                &position,
-                self.last_bubble_zone,
-            );
-            let origin = if position == "auto" {
-                solve_bubble_stack_origin_sticky(
+            let (origin, resolved_zone) = if position == "near_cursor" || req.cursor_xy.is_some() {
+                let cxy = req.cursor_xy.unwrap_or([wa.cx(), wa.cy()]);
+                let cwa = plat.monitor_work_area(Rect::new(cxy[0], cxy[1], 1, 1));
+                solve_near_cursor_placement(
+                    cxy,
                     (stack_width, est_h.max(80)),
+                    cwa,
+                    &existing_cards,
+                    busy.as_ref(),
+                    self.last_bubble_zone,
+                )
+            } else {
+                // Probe candidate corners using a canonical reference footprint (not tiny 1-token streaming width)
+                // plus sticky home-zone hysteresis so bubbles never jump across the monitor mid-reply!
+                let probe_size = if position == "auto" {
+                    (self.cfg.max_card_width.clamp(300, 480), est_h.clamp(120, 220))
+                } else {
+                    (stack_width, est_h.max(80))
+                };
+                let (probe_origin, z) = solve_bubble_stack_origin_sticky(
+                    probe_size,
                     wa,
                     &existing_cards,
-                    None,
-                    resolved_zone,
-                    None,
-                )
-                .0
-            } else {
-                probe_origin
+                    busy.as_ref(),
+                    &position,
+                    self.last_bubble_zone,
+                );
+                let orig = if position == "auto" {
+                    solve_bubble_stack_origin_sticky(
+                        (stack_width, est_h.max(80)),
+                        wa,
+                        &existing_cards,
+                        None,
+                        z,
+                        None,
+                    )
+                    .0
+                } else {
+                    probe_origin
+                };
+                (orig, z)
             };
-            self.last_bubble_zone = Some(resolved_zone);
+            if !resolved_zone.starts_with("cursor_") {
+                self.last_bubble_zone = Some(resolved_zone);
+            }
             self.threads.insert(
                 thread.clone(),
                 ThreadAnchor {
@@ -2264,6 +2283,7 @@ mod tests {
                     stream_cps: Some(40.0),
                     ttl_ms: None,
                     retention: None,
+                    cursor_xy: None,
                 },
                 &plat,
             )
@@ -2321,6 +2341,7 @@ mod tests {
                 stream_cps: Some(0.0),
                 ttl_ms: None,
                 retention: None,
+                cursor_xy: None,
             },
             &plat,
         )
@@ -2387,6 +2408,7 @@ mod tests {
                 stream_cps: Some(0.0),
                 ttl_ms: None,
                 retention: None,
+                cursor_xy: None,
             },
             &SmallScreenPlat,
         )

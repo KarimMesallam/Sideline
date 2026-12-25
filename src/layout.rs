@@ -751,6 +751,66 @@ pub fn resolve_card_overlaps_with_obstacles(
     out
 }
 
+/// Phase 3B — Trigger-time cursor-aware reply placement (stable, never chases a moving cursor).
+/// Evaluates 8 legible standoff slots around `cursor_xy` within `work_area` (supporting mixed DPI
+/// and negative multi-monitor origins), strictly avoiding a 48×48 cursor/caret keepout zone and
+/// every rect in `avoid_rects`. Falls back safely to `solve_bubble_stack_origin_sticky` if crowded.
+pub fn solve_near_cursor_placement(
+    cursor_xy: Point,
+    card_size: (i32, i32),
+    work_area: Rect,
+    avoid_rects: &[Rect],
+    busy: Option<&BusyGrid>,
+    fallback_zone: Option<&str>,
+) -> (Rect, &'static str) {
+    let (cw, ch) = (card_size.0.max(60), card_size.1.max(36));
+    let [cx, cy] = cursor_xy;
+    let margin = 16;
+    let gap = 28;
+    let cursor_keepout = Rect::new(cx - 24, cy - 24, 48, 48);
+
+    let candidates: [(&'static str, Rect); 8] = [
+        ("cursor_right_below", Rect::new(cx + gap, cy + 16, cw, ch)),
+        ("cursor_right_above", Rect::new(cx + gap, cy - ch - 16, cw, ch)),
+        ("cursor_left_below", Rect::new(cx - cw - gap, cy + 16, cw, ch)),
+        ("cursor_left_above", Rect::new(cx - cw - gap, cy - ch - 16, cw, ch)),
+        ("cursor_below", Rect::new(cx - cw / 2, cy + gap + 8, cw, ch)),
+        ("cursor_above", Rect::new(cx - cw / 2, cy - ch - gap - 8, cw, ch)),
+        ("cursor_far_right", Rect::new(cx + gap + 96, cy - ch / 2, cw, ch)),
+        ("cursor_far_left", Rect::new(cx - cw - gap - 96, cy - ch / 2, cw, ch)),
+    ];
+
+    let mut best: Option<(f64, Rect, &'static str)> = None;
+    for (idx, (label, raw)) in candidates.iter().enumerate() {
+        let clamped = clamp_rect(*raw, work_area, margin);
+        if !inside_rect(clamped, work_area, margin.min(8)) {
+            continue;
+        }
+        // Hard reject if clamping pushed the card back over the cursor/caret keepout or avoid_rects!
+        if intersect_area(clamped, cursor_keepout) > 0 {
+            continue;
+        }
+        if avoid_rects.iter().any(|&a| intersect_area(clamped.inflate(6), a) > 0) {
+            continue;
+        }
+        let busy_pen = busy
+            .map(|b| b.avg_busyness(clamped, work_area) * 180.0)
+            .unwrap_or(0.0);
+        let dist = ((clamped.cx() - cx) as f64).hypot((clamped.cy() - cy) as f64);
+        let order_bias = (idx as f64) * 6.0;
+        let cost = busy_pen + dist * 0.25 + order_bias;
+        if best.as_ref().is_none_or(|(bc, _, _)| cost < *bc) {
+            best = Some((cost, clamped, *label));
+        }
+    }
+
+    if let Some((_, rect, label)) = best {
+        (rect, label)
+    } else {
+        solve_bubble_stack_origin_sticky((cw, ch), work_area, avoid_rects, busy, "auto", fallback_zone)
+    }
+}
+
 trait AddW {
     fn add_w(self, w: f64) -> f64;
 }
@@ -971,5 +1031,33 @@ mod tests {
         assert_eq!(clip_target_to_scrollport(left, clip).1, ScrollEdgePin::Left);
         let right = Rect::new(1180, 400, 40, 30);
         assert_eq!(clip_target_to_scrollport(right, clip).1, ScrollEdgePin::Right);
+    }
+
+    #[test]
+    fn near_cursor_placement_avoids_cursor_edges_obstacles_and_negative_origins() {
+        // 1. Standard center cursor -> clean near-cursor slot without covering cursor
+        let work = Rect::new(0, 0, 1920, 1040);
+        let (r1, z1) = solve_near_cursor_placement([600, 400], (320, 96), work, &[], None, None);
+        assert!(z1.starts_with("cursor_"), "expected cursor slot, got {z1}");
+        assert!(inside_rect(r1, work, 8));
+        assert_eq!(intersect_area(r1, Rect::new(576, 376, 48, 48)), 0);
+
+        // 2. Right screen edge -> flips cleanly to left of cursor without covering cursor
+        let (r2, z2) = solve_near_cursor_placement([1890, 400], (320, 96), work, &[], None, None);
+        assert!(z2.contains("left"), "expected left flip near right edge, got {z2}");
+        assert!(inside_rect(r2, work, 8));
+        assert_eq!(intersect_area(r2, Rect::new(1866, 376, 48, 48)), 0);
+
+        // 3. Negative-origin left monitor (mixed multi-monitor!)
+        let neg_work = Rect::new(-1920, 0, 1920, 1040);
+        let (r3, _) = solve_near_cursor_placement([-300, 500], (300, 90), neg_work, &[], None, None);
+        assert!(inside_rect(r3, neg_work, 8));
+        assert_eq!(intersect_area(r3, Rect::new(-324, 476, 48, 48)), 0);
+
+        // 4. Obstacle/caret directly right of cursor -> avoids obstacle cleanly
+        let caret_box = Rect::new(620, 380, 360, 140);
+        let (r4, _) = solve_near_cursor_placement([600, 400], (300, 90), work, &[caret_box], None, None);
+        assert_eq!(intersect_area(r4, caret_box), 0);
+        assert_eq!(intersect_area(r4, Rect::new(576, 376, 48, 48)), 0);
     }
 }

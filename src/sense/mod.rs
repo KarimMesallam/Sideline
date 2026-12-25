@@ -3,9 +3,12 @@
 //! Runs zero-copy DXGI Desktop Duplication on a dedicated background thread when
 //! `SenseMode::AlwaysOn` is enabled, or sleeps completely when `SenseMode::OnDemand`.
 
+pub mod attachments;
 pub mod memory;
 #[cfg(windows)]
 pub mod dxgi;
+
+use attachments::{AttachmentRequest, AttachmentStore};
 
 #[cfg(windows)]
 use crate::platform::Platform;
@@ -34,6 +37,7 @@ pub struct SenseWipeRequest {
 
 pub struct SenseService {
     pub mem: Mutex<EpisodicMemory>,
+    pub attachments: Mutex<AttachmentStore>,
     #[cfg_attr(not(windows), allow(dead_code))]
     pub stop: AtomicBool,
     pub capture_now: AtomicBool,
@@ -55,6 +59,7 @@ impl SenseService {
         mem.paused = initially_paused;
         Arc::new(Self {
             mem: Mutex::new(mem),
+            attachments: Mutex::new(AttachmentStore::default()),
             stop: AtomicBool::new(false),
             capture_now: AtomicBool::new(false),
             capture_gen: AtomicU64::new(0),
@@ -214,7 +219,51 @@ impl SenseService {
     pub fn wipe(&self, req: SenseWipeRequest) -> Value {
         let mut mem = self.mem.lock().unwrap_or_else(|e| e.into_inner());
         let removed = mem.wipe(req.last_seconds, now_epoch_ms());
-        json!({ "ok": true, "removed": removed, "sense": mem.metrics() })
+        let att_removed = self
+            .attachments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        json!({ "ok": true, "removed": removed, "attachments_removed": att_removed, "sense": mem.metrics() })
+    }
+
+    pub fn add_attachment(&self, req: AttachmentRequest) -> Result<Value, String> {
+        let meta = self
+            .attachments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .add(req)?;
+        Ok(json!({ "ok": true, "attachment": meta }))
+    }
+
+    pub fn list_attachments_json(&self) -> Value {
+        self.attachments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .list_json()
+    }
+
+    pub fn clear_attachments(&self, id: Option<&str>) -> Value {
+        let mut att = self.attachments.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = match id {
+            Some(aid) => usize::from(att.remove(aid)),
+            None => att.clear(),
+        };
+        json!({ "ok": true, "removed": removed })
+    }
+
+    pub fn attachments_text_prompt(&self, max_chars: usize) -> String {
+        self.attachments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .format_text_prompt(max_chars)
+    }
+
+    pub fn attachments_images(&self, max_images: usize) -> Vec<(String, String, Vec<u8>)> {
+        self.attachments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .image_attachments(max_images)
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]

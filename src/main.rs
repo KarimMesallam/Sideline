@@ -4,6 +4,7 @@
 mod audio;
 mod brain;
 mod config;
+mod executor;
 mod grounding;
 mod http;
 mod layout;

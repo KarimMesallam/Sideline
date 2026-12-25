@@ -488,7 +488,8 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
         },
         ("POST", "/audio/barge_in") => {
             audio.barge_in();
-            brain.log_event("ACTION", "info", "Barge-in / stop speaking triggered");
+            brain.executor.abort();
+            brain.log_event("ACTION", "info", "Barge-in / stop speaking & executor abort triggered");
             (200, json!({ "ok": true }))
         }
         ("GET", "/audio/transcript") => (
@@ -578,6 +579,66 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
         ("GET", "/context/frame") => {
             let fresh = query.contains("fresh=1") || query.contains("fresh=true");
             (200, sense.latest_frame_json(fresh))
+        }
+        ("GET", "/context/attachments") => (200, sense.list_attachments_json()),
+        ("POST", "/context/attachments") => {
+            match serde_json::from_slice::<crate::sense::attachments::AttachmentRequest>(body) {
+                Ok(req) => match sense.add_attachment(req) {
+                    Ok(v) => (200, v),
+                    Err(e) => (400, json!({ "error": e })),
+                },
+                Err(e) => (400, json!({ "error": format!("invalid json: {e}") })),
+            }
+        }
+        ("DELETE", "/context/attachments") => {
+            let id = query.split('&').find_map(|kv| kv.strip_prefix("id="));
+            (200, sense.clear_attachments(id))
+        }
+        ("GET", "/executor/status") => (200, brain.executor.status_json()),
+        ("POST", "/executor/config") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+            if let Some(en) = v.get("enabled").and_then(Value::as_bool) {
+                brain.executor.set_enabled(en);
+                brain.log_event("ACTION", "info", format!("Desktop executor enabled={en}"));
+            }
+            (200, brain.executor.status_json())
+        }
+        ("POST", "/executor/action") => {
+            match serde_json::from_slice::<crate::executor::ActionRequest>(body) {
+                Ok(req) => match brain.executor.execute(req, plat) {
+                    Ok(v) => (200, v),
+                    Err(e) => (403, json!({ "ok": false, "error": e })),
+                },
+                Err(e) => (400, json!({ "error": format!("invalid json: {e}") })),
+            }
+        }
+        ("POST", "/executor/confirm") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+            let tok = v.get("token").and_then(Value::as_str).unwrap_or("");
+            let approve = v.get("approve").and_then(Value::as_bool).unwrap_or(false);
+            match brain.executor.resolve_confirmation(tok, approve, plat) {
+                Ok(r) => (200, r),
+                Err(e) => (400, json!({ "ok": false, "error": e })),
+            }
+        }
+        ("POST", "/executor/abort") => {
+            brain.executor.abort();
+            brain.log_event("ACTION", "warn", "Desktop executor aborted");
+            (200, json!({ "ok": true }))
+        }
+        ("GET", "/executor/checkpoints") => (200, brain.executor.list_checkpoints_json()),
+        ("POST", "/executor/checkpoints") => {
+            match serde_json::from_slice::<crate::executor::checkpoint::RunCheckpoint>(body) {
+                Ok(cp) => match brain.executor.save_checkpoint(cp) {
+                    Ok(v) => (200, v),
+                    Err(e) => (400, json!({ "ok": false, "error": e })),
+                },
+                Err(e) => (400, json!({ "error": format!("invalid json: {e}") })),
+            }
+        }
+        ("DELETE", "/executor/checkpoints") => {
+            let id = query.split('&').find_map(|kv| kv.strip_prefix("id="));
+            (200, brain.executor.clear_checkpoints(id))
         }
         ("GET", "/windows") => {
             let self_hwnd = state.lock().unwrap_or_else(|e| e.into_inner()).self_hwnd;

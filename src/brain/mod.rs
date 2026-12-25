@@ -89,6 +89,7 @@ pub struct BrainInner {
 
 pub struct BrainService {
     pub inner: Mutex<BrainInner>,
+    pub executor: Arc<crate::executor::InputExecutor>,
     overlay: Arc<Mutex<OverlayState>>,
     plat: Arc<dyn Platform>,
     sense: Arc<SenseService>,
@@ -144,6 +145,7 @@ impl BrainService {
                 last_fg_sig: String::new(),
                 telemetry: TelemetryStore::new(),
             }),
+            executor: crate::executor::InputExecutor::new(),
             overlay,
             plat,
             sense,
@@ -390,7 +392,14 @@ impl BrainService {
     /// Immediately pauses sensing, disables mic/loopback, interrupts TTS, wipes 100% of
     /// RAM keyframes/sessions/transcripts/history, and clears all overlay annotations.
     pub fn panic_pause_and_wipe(&self) -> Value {
-        // 1. Pause sensing + wipe all RAM episodic memory
+        // 1. Pause sensing + wipe all RAM episodic memory + RAM attachments + abort desktop executor & wipe DPAPI checkpoints
+        let checkpoints_wiped = self.executor.panic_abort_and_wipe();
+        let attachments_wiped = self
+            .sense
+            .attachments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let (sense_removed, sense_metrics) = {
             let mut mem = self.sense.mem.lock().unwrap_or_else(|e| e.into_inner());
             mem.paused = true;
@@ -426,6 +435,8 @@ impl BrainService {
         json!({
             "ok": true,
             "sense_removed": sense_removed,
+            "attachments_wiped": attachments_wiped,
+            "checkpoints_wiped": checkpoints_wiped,
             "audio_wiped": audio_wiped,
             "sense": sense_metrics,
         })
@@ -882,6 +893,16 @@ impl BrainService {
             ));
             user_payload.push('\n');
         }
+        let attachments_text = self.sense.attachments_text_prompt(3000);
+        let attachments_imgs = self.sense.attachments_images(2);
+        if !attachments_text.is_empty() {
+            user_payload.push_str(&wrap_untrusted_observation(
+                nonce,
+                "user_attachments",
+                &attachments_text,
+            ));
+            user_payload.push('\n');
+        }
         if !win_list.is_empty() {
             user_payload.push_str(&wrap_untrusted_observation(nonce, "open_windows", &win_list));
             user_payload.push('\n');
@@ -914,13 +935,17 @@ impl BrainService {
         let allow_live_ptr_stream = want_image && query_wants_spatial(&query);
 
         // Build interleaved `(label, jpeg_base64)` slice for single-frame OR multi-frame lookback
-        // (interleaving `[Historical frame T-Xs | App]` before each image prevents llama.cpp #24303 merge).
-        let mut llm_images: Vec<(&str, &str)> = Vec::with_capacity(lookback_frames_count + 1);
+        // plus any RAM-only user image attachments (interleaving text before each image prevents llama.cpp #24303 merge).
+        let mut llm_images: Vec<(&str, &str)> =
+            Vec::with_capacity(lookback_frames_count + attachments_imgs.len() + 1);
         for (lbl, b64, _, _, _) in &lookback_raw {
             llm_images.push((lbl.as_str(), b64.as_str()));
         }
+        for (lbl, b64, _) in &attachments_imgs {
+            llm_images.push((lbl.as_str(), b64.as_str()));
+        }
         if let Some(ref live_b64) = frame_b64 {
-            let live_lbl = if lookback_frames_count == 0 {
+            let live_lbl = if lookback_frames_count == 0 && attachments_imgs.is_empty() {
                 ""
             } else {
                 "[Current live screen]"
@@ -965,6 +990,7 @@ impl BrainService {
                             stream_cps: None,
                             ttl_ms: None,
                             retention: Some("until_next".into()),
+                            cursor_xy: None,
                         },
                         self.plat.as_ref(),
                     ) {
@@ -1741,6 +1767,7 @@ impl BrainService {
                     stream_cps: None,
                     ttl_ms,
                     retention: ret_str.clone(),
+                    cursor_xy: None,
                 },
                 self.plat.as_ref(),
             );
