@@ -61,6 +61,9 @@ pub struct BrainInner {
     pub proactive_backoff_secs: u64,
     pub busy: bool,
     pub reply_seq: u64,
+    pub last_parse_json: bool,
+    pub last_pointers_requested: usize,
+    pub last_pointers_rendered: usize,
 }
 
 pub struct BrainService {
@@ -103,6 +106,9 @@ impl BrainService {
                 proactive_backoff_secs: 45,
                 busy: false,
                 reply_seq: 0,
+                last_parse_json: true,
+                last_pointers_requested: 0,
+                last_pointers_rendered: 0,
             }),
             overlay,
             plat,
@@ -160,6 +166,9 @@ impl BrainService {
             "busy": g.busy,
             "proactive_ready": proactive_ready,
             "history_turns": g.history.len(),
+            "last_parse_json": g.last_parse_json,
+            "last_pointers_requested": g.last_pointers_requested,
+            "last_pointers_rendered": g.last_pointers_rendered,
             "config": safe_cfg,
             "active_mode": g.modes.active(),
             "auto_switch": g.modes.auto_switch,
@@ -352,10 +361,10 @@ impl BrainService {
              Rules:\n\
              - Keep `bubbles` short (1-3 bubbles max, 1-2 crisp sentences each, plain text, no markdown).\n\
              - Omit `pointers` (empty array) unless referring to a specific region on screen.\n\
-             - When pointing to an input field, button, dropdown, or slider, place `rel_point` at the exact geometric CENTER of the control (never on its border/edge), or use `rel_rect` around the full control.\n\
+             - When pointing to an input field, button, dropdown, or slider, place `rel_point` at the exact geometric CENTER of the control (never on its border/edge), or use `rel_rect` around the full control. Never claim \"there you go\" or say you pointed unless `pointers` contains the actual coordinates!\n\
              - Only describe or point to UI elements clearly visible in the CURRENT screenshot. If a requested field or section is scrolled out of view or unreadable, explicitly say it is not visible in the current viewport and ask the user to scroll or zoom rather than guessing.\n\
              - Choose `retention` based on reply importance (never assume reading is detected): `timed` for brief confirmations/ephemeral facts, `until_next` for explanations or pointers that stay until the next request, `until_dismissed` for warnings, errors, checklists, or multi-step instructions that must stay until explicitly dismissed.\n\
-             - Coordinates in `rel_point` [u,v] or `rel_rect` [u1,v1,u2,v2] are normalized 0.0..1.0 of the screen.",
+             - Coordinates in `rel_point` [u,v] or `rel_rect` [u1,v1,u2,v2] are normalized 0.0..1.0 of the screen (leave `window` omitted unless targeting an exact listed window title).",
             profile.persona
         );
 
@@ -378,7 +387,7 @@ impl BrainService {
         let llm_res = query_brain(&cfg, &system_prompt, &history, &user_payload, frame_b64.as_deref());
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
 
-        let (reply, raw_text) = match llm_res {
+        let (reply, raw_text, parsed_json) = match llm_res {
             Ok(v) => v,
             Err(e) => {
                 let low = e.to_ascii_lowercase();
@@ -406,7 +415,7 @@ impl BrainService {
             g.reply_seq += 1;
             g.reply_seq
         };
-        self.render_spatial_reply(
+        let rendered_ptrs = self.render_spatial_reply(
             &reply,
             &profile,
             req.clear_first.unwrap_or(true),
@@ -415,16 +424,16 @@ impl BrainService {
             reply_seq,
         );
 
-        // Save concise turn to rolling conversation memory
+        // Save valid compact JSON assistant turn to rolling history so prior turns NEVER
+        // poison the model into replying in plain prose (which drops `pointers`).
         {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.last_parse_json = parsed_json;
+            g.last_pointers_requested = reply.pointers.len();
+            g.last_pointers_rendered = rendered_ptrs;
             g.history.push(ChatTurn { role: "user".into(), content: query });
-            let summary = if !reply.bubbles.is_empty() {
-                reply.bubbles.join(" ")
-            } else {
-                raw_text.clone()
-            };
-            g.history.push(ChatTurn { role: "assistant".into(), content: summary });
+            let assistant_json = serde_json::to_string(&reply).unwrap_or(raw_text);
+            g.history.push(ChatTurn { role: "assistant".into(), content: assistant_json });
             if g.history.len() > 16 {
                 let drain = g.history.len() - 16;
                 g.history.drain(0..drain);
@@ -449,6 +458,8 @@ impl BrainService {
             "ok": true,
             "mode": profile.id,
             "attached_screen": frame_b64.is_some(),
+            "parsed_json": parsed_json,
+            "pointers_rendered": rendered_ptrs,
             "retention": retention.as_str(),
             "ttl_ms": ttl_ms,
             "reply": reply,
@@ -463,7 +474,7 @@ impl BrainService {
         retention: Retention,
         ttl_ms: Option<u64>,
         reply_seq: u64,
-    ) {
+    ) -> usize {
         let mut st = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
         if clear_first {
             // Preserve `until_dismissed` items across subsequent requests; replace only transient ones.
@@ -493,34 +504,51 @@ impl BrainService {
                 self.plat.as_ref(),
             );
         }
+        let mut rendered_ptrs = 0usize;
         for (i, ptr) in reply.pointers.iter().enumerate() {
-            let _ = st.upsert(
-                PointRequest {
-                    id: Some(format!("brain-ptr-{reply_seq}-{i}")),
-                    kind: Some("callout".into()),
-                    hwnd: None,
-                    window: ptr.window.clone(),
-                    target_rect: None,
-                    focal_point: None,
-                    rel_point: ptr.rel_point,
-                    rel_rect: ptr.rel_rect,
-                    anchor: None,
-                    target_style: ptr.target_style.clone(),
-                    obstacles: None,
-                    title: if ptr.title.is_empty() { None } else { Some(ptr.title.clone()) },
-                    text: Some(ptr.text.clone()),
-                    style: ptr.style.clone().or_else(|| Some("action".into())),
-                    prefer: None,
-                    stream_cps: None,
-                    pulse: Some(true),
-                    ttl_ms,
-                    retention: ret_str.clone(),
-                },
-                self.plat.as_ref(),
-            );
+            let body_text = if !ptr.text.trim().is_empty() {
+                ptr.text.trim().to_string()
+            } else if !ptr.title.trim().is_empty() {
+                ptr.title.trim().to_string()
+            } else {
+                "Here".into()
+            };
+            let title_opt = if ptr.title.trim().is_empty() || ptr.text.trim().is_empty() {
+                None
+            } else {
+                Some(ptr.title.clone())
+            };
+            let make_req = |win: Option<String>| PointRequest {
+                id: Some(format!("brain-ptr-{reply_seq}-{i}")),
+                kind: Some("callout".into()),
+                hwnd: None,
+                window: win,
+                target_rect: None,
+                focal_point: None,
+                rel_point: ptr.rel_point,
+                rel_rect: ptr.rel_rect,
+                anchor: None,
+                target_style: ptr.target_style.clone(),
+                obstacles: None,
+                title: title_opt.clone(),
+                text: Some(body_text.clone()),
+                style: ptr.style.clone().or_else(|| Some("action".into())),
+                prefer: None,
+                stream_cps: None,
+                pulse: Some(true),
+                ttl_ms,
+                retention: ret_str.clone(),
+            };
+            // Never silently drop a valid normalized pointer if the model hallucinated an imperfect window title!
+            let ok = st.upsert(make_req(ptr.window.clone()), self.plat.as_ref()).is_ok()
+                || (ptr.window.is_some() && st.upsert(make_req(None), self.plat.as_ref()).is_ok());
+            if ok {
+                rendered_ptrs += 1;
+            }
         }
         drop(st);
         (self.on_dirty)();
+        rendered_ptrs
     }
 }
 

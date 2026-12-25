@@ -458,21 +458,33 @@ impl AudioService {
         }
 
         // Mic utterance: trigger on wake word OR active follow-up window OR continuous mode
-        let query = if let Some(rest) = match_wake_word(clean, &wake) {
+        let (wake_matched, query) = if let Some(rest) = match_wake_word(clean, &wake) {
             if rest.is_empty() {
                 // Bare "Sideline" -> arm follow-up window & show Listening pill with automatic timeout!
                 self.open_follow_up_window_ms(window_ms);
                 self.transition_state(VoiceState::WakeArmed, "Listening...", 0.45, None);
                 return Some(String::new());
             }
-            Some(rest)
+            (true, Some(rest))
         } else if in_follow_up || continuous {
-            Some(clean.to_string())
+            (false, Some(clean.to_string()))
         } else {
-            None
+            (false, None)
         };
 
         if let Some(ref q) = query {
+            let norm = normalize_short_phrase(q);
+            // Explicit voice stop/cancel ("Stop it", "Hey sideline, stop it", "Cancel", "Never mind")
+            // immediately cancels & closes the follow-up window instead of looping through the LLM!
+            if is_stop_command(&norm) {
+                self.barge_in();
+                return None;
+            }
+            // Casual conversational backchannels ("Okay", "Yeah", "Mm-hmm") during follow-up
+            // must NOT trigger unwanted LLM replies or endlessly re-extend the follow-up window.
+            if !wake_matched && is_backchannel_filler(&norm) {
+                return None;
+            }
             self.open_follow_up_window_ms(window_ms);
             self.transition_state(VoiceState::Processing, "Thinking...", 0.38, None);
             if let Some(cb) = lock_unpoisoned(&self.on_query).clone() {
@@ -734,6 +746,56 @@ impl AudioService {
     }
 }
 
+fn normalize_short_phrase(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_alphanumeric() || c.is_whitespace() { c.to_ascii_lowercase() } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_stop_command(norm: &str) -> bool {
+    matches!(
+        norm,
+        "stop"
+            | "stop it"
+            | "stop it stop it"
+            | "cancel"
+            | "never mind"
+            | "nevermind"
+            | "dismiss"
+            | "quiet"
+            | "be quiet"
+            | "shut up"
+    )
+}
+
+fn is_backchannel_filler(norm: &str) -> bool {
+    matches!(
+        norm,
+        "ok" | "okay"
+            | "yeah"
+            | "yes"
+            | "yep"
+            | "yup"
+            | "mm hmm"
+            | "mmhmm"
+            | "uh huh"
+            | "uhhuh"
+            | "hmm"
+            | "huh"
+            | "thanks"
+            | "thank you"
+            | "got it"
+            | "cool"
+            | "nice"
+            | "alright"
+            | "all right"
+            | "but"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -824,5 +886,27 @@ mod tests {
         assert!(log.iter().any(|s| s == "timeout"));
         assert!(log.iter().any(|s| s == "failed"));
         assert!(log.iter().any(|s| s == "cancelled"));
+    }
+
+    #[test]
+    fn follow_up_ignores_backchannel_fillers_and_stops_on_stop_command() {
+        let svc = AudioService::new();
+        let queries = Arc::new(Mutex::new(Vec::<String>::new()));
+        let qc = Arc::clone(&queries);
+        svc.set_callbacks(
+            Arc::new(move |_, q| lock_unpoisoned(&qc).push(q)),
+            Arc::new(|_, _, _| {}),
+        );
+        svc.open_follow_up_window_ms(15_000);
+        // Backchannels during follow-up must NOT dispatch LLM queries!
+        assert_eq!(svc.handle_transcribed_text("You", "Okay."), None);
+        assert_eq!(svc.handle_transcribed_text("You", "Mm-hmm."), None);
+        assert_eq!(svc.handle_transcribed_text("You", "Yeah."), None);
+        assert!(lock_unpoisoned(&queries).is_empty());
+
+        // "Hey sideline, stop it." cancels & clears follow-up without calling LLM!
+        assert_eq!(svc.handle_transcribed_text("You", "Hey sideline, stop it."), None);
+        assert!(lock_unpoisoned(&queries).is_empty());
+        assert!(!svc.status().follow_up_active);
     }
 }

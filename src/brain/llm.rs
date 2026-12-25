@@ -81,12 +81,13 @@ pub fn discover_local_providers() -> Vec<DiscoveredProvider> {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SpatialPointerSpec {
+    #[serde(default, alias = "label", alias = "note")]
     pub text: String,
     #[serde(default)]
     pub title: String,
-    #[serde(default)]
+    #[serde(default, alias = "point")]
     pub rel_point: Option<[f32; 2]>,
-    #[serde(default)]
+    #[serde(default, alias = "rect", alias = "box")]
     pub rel_rect: Option<[f32; 4]>,
     #[serde(default)]
     pub window: Option<String>,
@@ -124,7 +125,7 @@ pub fn query_brain(
     history: &[ChatTurn],
     user_text: &str,
     jpeg_base64: Option<&str>,
-) -> Result<(SpatialReply, String), String> {
+) -> Result<(SpatialReply, String, bool), String> {
     let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
     let mut messages: Vec<Value> = vec![json!({ "role": "system", "content": system_prompt })];
     for t in history.iter().rev().take(8).rev() {
@@ -178,13 +179,12 @@ pub fn query_brain(
         .trim()
         .to_string();
 
-    let parsed = parse_spatial_reply(&raw);
-    Ok((parsed, raw))
+    let (parsed, parsed_json) = parse_spatial_reply_checked(&raw);
+    Ok((parsed, raw, parsed_json))
 }
 
-/// Parses structured JSON `SpatialReply` (even inside markdown fences or `<think>` blocks),
-/// falling back gracefully to clean 1-3 bubble splitting for raw prose models.
-pub fn parse_spatial_reply(raw: &str) -> SpatialReply {
+/// Calls `parse_spatial_reply_checked` and returns `(SpatialReply, parsed_as_json)`.
+pub fn parse_spatial_reply_checked(raw: &str) -> (SpatialReply, bool) {
     // Strip optional <think>...</think> reasoning block if a reasoning model emits one
     let stripped = if let Some(end) = raw.rfind("</think>") {
         raw[end + "</think>".len()..].trim()
@@ -200,8 +200,9 @@ pub fn parse_spatial_reply(raw: &str) -> SpatialReply {
         let slice = &stripped[start..=end];
         if let Ok(mut parsed) = serde_json::from_str::<SpatialReply>(slice) {
             parsed.bubbles.retain(|b| !b.trim().is_empty());
+            parsed.pointers.retain(|p| p.rel_point.is_some() || p.rel_rect.is_some());
             if !parsed.bubbles.is_empty() || !parsed.pointers.is_empty() {
-                return parsed;
+                return (parsed, true);
             }
         }
     }
@@ -221,13 +222,23 @@ pub fn parse_spatial_reply(raw: &str) -> SpatialReply {
     if bubbles.is_empty() && !clean.is_empty() {
         bubbles.push(clean.clone());
     }
-    SpatialReply {
-        speak: bubbles.first().cloned(),
-        bubbles,
-        pointers: Vec::new(),
-        retention: None,
-        ttl_ms: None,
-    }
+    (
+        SpatialReply {
+            speak: bubbles.first().cloned(),
+            bubbles,
+            pointers: Vec::new(),
+            retention: None,
+            ttl_ms: None,
+        },
+        false,
+    )
+}
+
+/// Parses structured JSON `SpatialReply` (even inside markdown fences or `<think>` blocks),
+/// falling back gracefully to clean 1-3 bubble splitting for raw prose models.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn parse_spatial_reply(raw: &str) -> SpatialReply {
+    parse_spatial_reply_checked(raw).0
 }
 
 #[cfg(test)]
@@ -247,8 +258,20 @@ mod tests {
     #[test]
     fn gracefully_splits_plain_prose_into_bubbles() {
         let raw = "First concise point about the chart.\n\nSecond takeaway right underneath.";
-        let r = parse_spatial_reply(raw);
+        let (r, is_json) = parse_spatial_reply_checked(raw);
+        assert!(!is_json);
         assert_eq!(r.bubbles.len(), 2);
         assert!(r.pointers.is_empty());
+    }
+
+    #[test]
+    fn parses_pointers_with_label_or_point_aliases_and_missing_text() {
+        let raw = r#"{"bubbles":["Here they are."],"pointers":[{"point":[0.2,0.3],"label":"Theme Preset"},{"rel_rect":[0.2,0.4,0.4,0.45],"title":"Font Size"}]}"#;
+        let (r, is_json) = parse_spatial_reply_checked(raw);
+        assert!(is_json);
+        assert_eq!(r.pointers.len(), 2);
+        assert_eq!(r.pointers[0].text, "Theme Preset");
+        assert_eq!(r.pointers[0].rel_point, Some([0.2, 0.3]));
+        assert_eq!(r.pointers[1].rel_rect, Some([0.2, 0.4, 0.4, 0.45]));
     }
 }
