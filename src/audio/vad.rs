@@ -308,6 +308,8 @@ pub fn match_wake_word(transcript: &str, custom_wake: &str) -> Option<String> {
         "hide line",
         "high line",
         "hey hide line",
+        "his headline",
+        "hey headline",
         "يا سايدلاين",
         "يا سايد لاين",
         "سايدلاين",

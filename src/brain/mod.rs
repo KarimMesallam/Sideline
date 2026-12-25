@@ -620,10 +620,11 @@ impl BrainService {
         }
         let lookback_raw: Vec<(String, String, Vec<u8>, u32, u32)> =
             if route == TemporalRoute::MultiFrameLookback {
-                self.sense.lookback_frames_raw(&query, 3)
+                self.sense.lookback_frames_raw(&query, 4)
             } else {
                 Vec::new()
             };
+        let (ram_keyframes_total, keyframe_catalog) = self.sense.keyframe_catalog_prompt(12);
         let lookback_frames_count = lookback_raw.len();
         let want_image = matches!(
             route,
@@ -902,6 +903,7 @@ impl BrainService {
              - Live microphone listening: {mic_desc}\n\
              - Currently active foreground window NOW: {fg_now_desc}\n\
              - Desktop activity: {}\n\
+             - RAM screenshot buffer right now: {ram_keyframes_total} captured keyframe(s) in RAM\n\
              - Fresh live screenshot attached this turn: {}{}{}{}\n\n",
             desktop_activity.as_str(),
             if frame_b64.is_some() { "yes (this image is what is CURRENTLY visible on screen right now)" } else { "no" },
@@ -923,6 +925,19 @@ impl BrainService {
                 ""
             }
         ));
+        if !keyframe_catalog.is_empty()
+            && matches!(
+                route,
+                TemporalRoute::RecallText | TemporalRoute::MultiFrameLookback
+            )
+        {
+            user_payload.push_str(&wrap_untrusted_observation(
+                nonce,
+                "ram_keyframe_catalog",
+                &keyframe_catalog,
+            ));
+            user_payload.push('\n');
+        }
         if !recall_text.is_empty() {
             user_payload.push_str(&wrap_untrusted_observation(nonce, "episodic_recall", &recall_text));
             user_payload.push('\n');
@@ -2219,6 +2234,7 @@ pub fn route_temporal_query(query: &str, req_attach: bool, cfg_include: bool) ->
         "what did i just",
         "what was i just",
         "what was on",
+        "what was my screen",
         "what was playing",
         "in that video",
         "the video i",
@@ -2229,6 +2245,15 @@ pub fn route_temporal_query(query: &str, req_attach: bool, cfg_include: bool) ->
         "from earlier",
         "remember what",
         "earlier today",
+        "screenshots you have",
+        "screenshots about",
+        "seen screenshots",
+        "what screens",
+        "screens did i",
+        "screens have i",
+        "you've seen",
+        "what did you see",
+        "in this session",
         "من شوية",
         "قبل شوية",
         "الصفحة اللي فاتت",
@@ -2249,6 +2274,14 @@ pub fn route_temporal_query(query: &str, req_attach: bool, cfg_include: bool) ->
         "saw",
         "color",
         "screenshot",
+        "screenshots",
+        "what was my screen",
+        "what was on",
+        "what screens",
+        "screens did i",
+        "screens have i",
+        "you've seen",
+        "what did you see",
         "الفيديو",
         "الصورة",
         "الشاشة",

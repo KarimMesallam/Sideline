@@ -2021,6 +2021,10 @@ fn spawn_content_scroll_tracker(
                 let mut any_moved = false;
 
                 // --- Tier 1: Exact Zero-Drift UIA `BuildUpdatedCache` Polling (<= 25 Hz) ---
+                // Also propagate median sibling scroll delta per HWND to any non-UIA pointers
+                // in the same window (e.g. password/API-key inputs that didn't UIA-snap) so
+                // ALL overlays in a scrolling page move & edge-pin in exact lockstep!
+                let mut hwnd_scroll_deltas: HashMap<i64, Vec<(i32, i32)>> = HashMap::new();
                 if !uia_items.is_empty() {
                     let ids: Vec<u64> = uia_items.iter().map(|(_, _, aid)| *aid).collect();
                     let updates = poll_uia_anchors(&ids);
@@ -2043,8 +2047,39 @@ fn spawn_content_scroll_tracker(
                         } else {
                             (0, 0)
                         };
+                        let prev_center = st
+                            .annotations
+                            .iter()
+                            .find(|a| a.id == *ann_id)
+                            .map(|a| (a.rel_target.cx(), a.rel_target.cy()));
                         if st.set_tracked_target_abs(ann_id, abs_rect, win_origin) {
                             any_moved = true;
+                            if let (Some(h), Some((px, py))) = (*hwnd_opt, prev_center)
+                                && let Some(cur) = st.annotations.iter().find(|a| a.id == *ann_id)
+                            {
+                                let dx = cur.rel_target.cx() - px;
+                                let dy = cur.rel_target.cy() - py;
+                                if dx != 0 || dy != 0 {
+                                    hwnd_scroll_deltas.entry(h).or_default().push((dx, dy));
+                                }
+                            }
+                        }
+                    }
+                    // Propagate median UIA sibling scroll delta to non-UIA pointers in the same HWND!
+                    for (id, hwnd_opt, _, _) in &fft_items {
+                        if let Some(h) = *hwnd_opt
+                            && let Some(deltas) = hwnd_scroll_deltas.get(&h)
+                            && !deltas.is_empty()
+                        {
+                            let mut dxs: Vec<i32> = deltas.iter().map(|d| d.0).collect();
+                            let mut dys: Vec<i32> = deltas.iter().map(|d| d.1).collect();
+                            dxs.sort_unstable();
+                            dys.sort_unstable();
+                            let med_dx = dxs[dxs.len() / 2];
+                            let med_dy = dys[dys.len() / 2];
+                            if (med_dx != 0 || med_dy != 0) && st.apply_scroll_delta(id, med_dx, med_dy) {
+                                any_moved = true;
+                            }
                         }
                     }
                 }

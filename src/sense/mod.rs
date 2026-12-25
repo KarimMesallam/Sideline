@@ -174,6 +174,13 @@ impl SenseService {
         (mem.activity, mem.drm_blackout)
     }
 
+    pub fn keyframe_catalog_prompt(&self, max_entries: usize) -> (usize, String) {
+        let mem = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+        let total = mem.keyframes.len();
+        let cat = mem.format_keyframe_catalog(now_epoch_ms(), max_entries);
+        (total, cat)
+    }
+
     pub fn latest_frame_json(&self, force_fresh: bool) -> Value {
         if force_fresh {
             let before = self.capture_gen.load(Ordering::Acquire);

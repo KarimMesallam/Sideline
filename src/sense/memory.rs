@@ -349,7 +349,7 @@ impl EpisodicMemory {
             Some(txt) => ("ocr".to_string(), txt),
             None => (
                 if force { "manual" } else { "visual" }.to_string(),
-                format!("Screen update ({dirty_area_pct:.1}% changed) in {app_title}"),
+                format!("Visual snapshot ({dirty_area_pct:.0}% changed) in {app_title}"),
             ),
         };
         self.approx_bytes += summary.len() + 48;
@@ -563,8 +563,9 @@ impl EpisodicMemory {
                 continue;
             }
             let ago_s = now_ms.saturating_sub(delta.ts_ms) / 1000;
-            // Gentle recency boost: recent 5 minutes get up to +25%
+            // Gentle recency boost + strong preference for real OCR content over empty visual stubs
             let recency = 1.0 + 0.25 / (1.0 + (ago_s as f32 / 300.0));
+            let kind_boost = if delta.kind == "ocr" { 1.65 } else { 0.85 };
             scored.push(EpisodeHit {
                 ts_ms: delta.ts_ms,
                 ago_s,
@@ -572,7 +573,7 @@ impl EpisodicMemory {
                 kind: delta.kind.clone(),
                 summary: delta.summary.clone(),
                 frame_id: delta.frame_id,
-                score: raw_score * recency,
+                score: raw_score * recency * kind_boost,
             });
         }
         scored.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
@@ -581,8 +582,8 @@ impl EpisodicMemory {
     }
 
     /// Selects up to `max_frames` visually distinct historical keyframes (`dhash_distance >= 6`)
-    /// matching `query` (or the most recent distinct keyframes if `query` is purely temporal like
-    /// "what did I just look at in that video?"), ordered chronologically oldest -> newest.
+    /// matching `query` (preferring distinct apps across the session before repeating the same app),
+    /// ordered chronologically oldest -> newest.
     pub fn pick_lookback_keyframes(
         &self,
         query: &str,
@@ -593,21 +594,39 @@ impl EpisodicMemory {
             return Vec::new();
         }
         let mut chosen: Vec<Keyframe> = Vec::new();
-        // 1. Prioritize keyframes linked to top BM25+trigram episodic hits
-        for hit in self.search_episodes(query, now_ms, max_frames * 3) {
+        // 1. Prioritize OCR-backed keyframes matching BM25+trigram hits (1 per distinct app first!)
+        for hit in self.search_episodes(query, now_ms, max_frames * 4) {
             if chosen.len() >= max_frames {
                 break;
             }
             if let Some(fid) = hit.frame_id
                 && let Some(kf) = self.keyframes.iter().find(|k| k.frame_id == fid)
-                && chosen
-                    .iter()
-                    .all(|c| c.frame_id != kf.frame_id && dhash_distance(c.dhash, kf.dhash) >= 6)
+                && chosen.iter().all(|c| {
+                    c.frame_id != kf.frame_id
+                        && c.app_title != kf.app_title
+                        && dhash_distance(c.dhash, kf.dhash) >= 6
+                })
             {
                 chosen.push(kf.clone());
             }
         }
-        // 2. Backfill with recent visually distinct keyframes (skipping newest live duplicate when > 1 frame exists)
+        // 2. Backfill with the most recent keyframe from each DISTINCT app/window in RAM
+        //    (so "what screens have you seen?" covers YouTube, Settings, Debugger, etc. instead of 4x desk!)
+        if chosen.len() < max_frames {
+            for kf in self.keyframes.iter().rev() {
+                if chosen.len() >= max_frames {
+                    break;
+                }
+                if chosen.iter().all(|c| {
+                    c.frame_id != kf.frame_id
+                        && c.app_title != kf.app_title
+                        && dhash_distance(c.dhash, kf.dhash) >= 6
+                }) {
+                    chosen.push(kf.clone());
+                }
+            }
+        }
+        // 3. Final backfill with visually distinct historical keyframes even from the same app
         if chosen.len() < max_frames {
             let skip_n = usize::from(self.keyframes.len() > 1);
             for kf in self.keyframes.iter().rev().skip(skip_n) {
@@ -626,8 +645,53 @@ impl EpisodicMemory {
         chosen
     }
 
+    /// Compact chronological catalog of distinct captured RAM keyframes (app title + time ago +
+    /// short OCR excerpt) so the LLM knows every screen Sideline actually photographed in RAM!
+    pub fn format_keyframe_catalog(&self, now_ms: u64, max_entries: usize) -> String {
+        if self.keyframes.is_empty() || max_entries == 0 {
+            return String::new();
+        }
+        // Collect latest keyframe per distinct app_title, preserving chronological order
+        let mut by_app: Vec<&Keyframe> = Vec::new();
+        for kf in self.keyframes.iter().rev() {
+            if by_app.iter().all(|k| k.app_title != kf.app_title) {
+                by_app.push(kf);
+                if by_app.len() >= max_entries {
+                    break;
+                }
+            }
+        }
+        by_app.reverse();
+        let mut out = format!(
+            "<ram_keyframe_catalog total_keyframes=\"{}\" distinct_screens=\"{}\">\n",
+            self.keyframes.len(),
+            by_app.len()
+        );
+        for kf in by_app {
+            let ago_s = now_ms.saturating_sub(kf.ts_ms) / 1000;
+            // Find matching OCR snippet if present
+            let ocr_snip = self
+                .sessions
+                .iter()
+                .rev()
+                .flat_map(|s| s.deltas.iter().rev())
+                .find(|d| d.frame_id == Some(kf.frame_id) && d.kind == "ocr")
+                .map(|d| compact_whitespace(&d.summary, 140));
+            match ocr_snip {
+                Some(snip) => out.push_str(&format!(
+                    "- [T-{ago_s}s] {} | OCR: {snip}\n",
+                    kf.app_title
+                )),
+                None => out.push_str(&format!("- [T-{ago_s}s] {}\n", kf.app_title)),
+            }
+        }
+        out.push_str("</ram_keyframe_catalog>");
+        out
+    }
+
     /// Formats a compact, KV-cache-friendly monotonic `<screen_timeline>` summarizing
-    /// older sessions to 1 line while keeping the most recent sessions detailed.
+    /// older sessions to 1 line and keeping concise OCR excerpts so one long OCR dump
+    /// never crowds out earlier apps in the session!
     pub fn format_timeline_prompt(&self, now_ms: u64, max_chars: usize) -> String {
         if self.sessions.is_empty() {
             return String::new();
@@ -645,10 +709,10 @@ impl EpisodicMemory {
                 ));
             } else {
                 lines.push(format!("- [-{ago_s}s] App: {}", s.app_title));
-                for d in s.deltas.iter().rev().take(4).rev() {
-                    if d.kind != "focus" {
-                        lines.push(format!("    * [{}] {}", d.kind, d.summary));
-                    }
+                if let Some(d) = s.deltas.iter().rev().find(|d| d.kind == "ocr") {
+                    lines.push(format!("    * [ocr] {}", compact_whitespace(&d.summary, 140)));
+                } else if let Some(d) = s.deltas.iter().rev().find(|d| d.kind != "focus") {
+                    lines.push(format!("    * [{}] {}", d.kind, compact_whitespace(&d.summary, 100)));
                 }
             }
         }
