@@ -826,12 +826,14 @@ impl OverlayState {
         } else {
             let vs = plat.virtual_screen_rect();
             let wa = plat.monitor_work_area(vs);
+            // Screen-normalized [0..1] coords come from full-screen DXGI captures (which include the taskbar),
+            // so map them into full `vs` rather than taskbar-cropped `wa` (prevents 0..48px upward drift!).
             let abs_target = if let Some(tr) = req.target_rect {
                 Rect::from_arr(tr)
             } else if let Some(rr) = req.rel_rect {
-                rel_rect_in_bounds(wa, rr)
+                rel_rect_in_bounds(vs, rr)
             } else if let Some(rp) = req.rel_point {
-                rel_point_in_bounds(wa, rp)
+                rel_point_in_bounds(vs, rp)
             } else if let Some(fp) = req.focal_point {
                 Rect::new(fp[0] - 10, fp[1] - 10, 20, 20)
             } else {
@@ -2168,6 +2170,26 @@ mod tests {
         assert_eq!(it["target_style"], "underline");
         // x = 100 + 0.2*1000 = 300, y = 50 + 0.4*500 = 250, w = 300, h = 50
         assert_eq!(it["target_rect"], json!([300, 250, 300, 50]));
+
+        // Screen-normalized rel_point must map against full virtual_screen (1080h), NOT taskbar-cropped work_area (1040h)!
+        st.upsert(
+            PointRequest {
+                id: Some("rel-scr".into()),
+                rel_point: Some([0.5, 0.5]),
+                text: Some("Screen center".into()),
+                ..Default::default()
+            },
+            &plat,
+        )
+        .unwrap();
+        let sc2 = st.debug_scene(&plat);
+        let scr_it = sc2["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == "rel-scr")
+            .unwrap();
+        assert_eq!(scr_it["target_rect"], json!([950, 530, 20, 20]));
     }
 
     #[test]
