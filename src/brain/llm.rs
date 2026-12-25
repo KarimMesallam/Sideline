@@ -331,10 +331,29 @@ pub fn refine_pointer_with_grounder(
     );
     let body = json!({
         "model": if model.trim().is_empty() { "ui-venus-1.5-8b" } else { model.trim() },
-        "max_tokens": 48,
+        "max_tokens": 24,
         "temperature": 0.0,
         "stream": false,
-        "response_format": { "type": "json_object" },
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "gui_point",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "rel_point": {
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "minItems": 2,
+                            "maxItems": 2
+                        }
+                    },
+                    "required": ["rel_point"],
+                    "additionalProperties": false
+                }
+            }
+        },
         "chat_template_kwargs": { "enable_thinking": false },
         "messages": [
             {

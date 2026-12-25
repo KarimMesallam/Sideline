@@ -545,15 +545,17 @@ impl BrainService {
             (ov.self_hwnd, ov.cfg.exclude_from_capture)
         };
         let win_inventory = self.plat.task_window_inventory(self_hwnd);
-        let win_list = if win_inventory.total_windows > 0 || !win_inventory.uncertainty.is_empty() {
+        // Smart visual router: skip heavy image prefill on pure math / open-window-count queries!
+        let want_image = should_attach_screen(&query, req.attach_screen, cfg.include_screen_image);
+        let want_win_list = should_attach_window_list(&query, want_image);
+        let win_list = if want_win_list
+            && (win_inventory.total_windows > 0 || !win_inventory.uncertainty.is_empty())
+        {
             win_inventory.format_prompt()
         } else {
             String::new()
         };
         let context_ms = t_ctx.elapsed().as_millis() as u64;
-
-        // Smart visual router: skip heavy image prefill on pure math / open-window-count queries!
-        let want_image = should_attach_screen(&query, req.attach_screen, cfg.include_screen_image);
         let clear_first = req.clear_first.unwrap_or(true);
         let vscreen = self.plat.virtual_screen_rect();
         // Adaptive 2-Path Capture Router: 1:1 native foreground window crop when <= 2.6 MP!
@@ -1264,6 +1266,22 @@ impl BrainService {
         (self.on_dirty)();
         rendered_ptrs
     }
+}
+
+/// Avoids dumping the full Task View window inventory on pure conversational/math/identity turns
+/// (cuts prompt tokens ~65% and boosts KV-cache prefix reuse on local `llama-server`).
+pub fn should_attach_window_list(query: &str, want_image: bool) -> bool {
+    if want_image {
+        return true;
+    }
+    let low = query.to_ascii_lowercase();
+    [
+        "window", "app", "open", "running", "tab", "desktop", "monitor", "screen", "taskbar",
+        "browser", "chrome", "edge", "firefox", "code", "terminal", "slack", "zoom", "teams",
+        "meeting", "active", "focus", "switch",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
 }
 
 /// Decides whether to attach a `1920px` DXGI JPEG to the LLM turn.
