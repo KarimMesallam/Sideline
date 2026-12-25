@@ -124,6 +124,10 @@ pub fn extract_target_tokens(label: &str) -> Vec<String> {
         "menu", "item", "control", "element", "message", "msg", "chat", "row", "line", "heading",
         "title", "label", "section", "header", "bar", "panel", "card", "area", "option", "click",
         "point", "select", "open", "show", "your", "my", "is", "are",
+        // Conceptual UI widget/region descriptors that are almost never literal on-screen labels
+        // (prevents e.g. "terminal prompt" from matching random "Terminal" text in a sidebar/log!)
+        "terminal", "prompt", "command", "console", "shell", "sidebar", "pane", "window",
+        "cursor", "editor", "canvas", "text", "textbox", "textarea", "screen", "region",
     ];
     label
         .split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
@@ -181,6 +185,16 @@ pub fn match_ocr_target(
     }
     let tokens = extract_target_tokens(target_label);
     if tokens.is_empty() {
+        return None;
+    }
+    // Never let a single generic platform/app token (e.g. "Windows Terminal" -> ["windows"])
+    // hijack unrelated status text like "Online · windows 3440x1440"!
+    if tokens.len() == 1
+        && matches!(
+            tokens[0].as_str(),
+            "windows" | "chrome" | "edge" | "browser" | "desktop" | "app" | "sideline"
+        )
+    {
         return None;
     }
     let joined_target: String = tokens.concat();
@@ -299,7 +313,8 @@ pub fn match_ocr_target(
     }
 
     // 3. Fallback: if multi-word label has one distinctive long token (e.g. a person's name >= 5 chars)
-    // and no full phrase matched, allow matching that unique proper token (skipping generic app name "sideline").
+    // and no full phrase matched, allow matching that unique proper token (skipping generic app name "sideline"),
+    // ONLY within 30% of screen diagonal from `hint_xy` when a VLM hint is present (prevents cross-screen hijacks!).
     if best.is_none()
         && tokens.len() >= 2
         && let Some(longest) = tokens
@@ -309,6 +324,13 @@ pub fn match_ocr_target(
         && longest.chars().count() >= 5
     {
         for (i, w) in words.iter().enumerate() {
+            if let Some((hx, hy)) = hint_xy {
+                let cx = w.x + w.w * 0.5;
+                let cy = w.y + w.h * 0.5;
+                if (cx - hx).hypot(cy - hy) > diag * 0.30 {
+                    continue;
+                }
+            }
             let sim = char_similarity(longest, &norm_words[i]);
             if sim >= 0.80 {
                 consider(&mut best, sim, w.x, w.y, w.x + w.w, w.y + w.h, w.text.clone());
@@ -364,6 +386,7 @@ mod tests {
             OcrWordBox { text: "حفظ".into(), x: 600.0, y: 500.0, w: 40.0, h: 20.0 },
             OcrWordBox { text: "الإعدادات".into(), x: 646.0, y: 500.0, w: 80.0, h: 20.0 },
             OcrWordBox { text: "Sideline".into(), x: 40.0, y: 20.0, w: 80.0, h: 24.0 },
+            OcrWordBox { text: "Terminal".into(), x: 3200.0, y: 1000.0, w: 74.0, h: 20.0 },
         ];
 
         // STT typo "Vendana’s message" -> snaps dead-center on "Vandana"!
@@ -389,5 +412,8 @@ mod tests {
         assert!(match_ocr_target(&words, "Launch Nuclear Reactor", None, 3729.0).is_none());
         // Generic "Sideline" header must NOT falsely match "Quick Ask Sideline" when "Quick Ask" isn't present!
         assert!(match_ocr_target(&words, "Quick Ask Sideline", None, 3729.0).is_none());
+        // Conceptual widgets like "terminal prompt" must NEVER hijack random "Terminal" text in a sidebar!
+        assert!(match_ocr_target(&words, "terminal prompt", Some((500.0, 1170.0)), 3729.0).is_none());
+        assert!(match_ocr_target(&words, "Terminal input field", Some((500.0, 1170.0)), 3729.0).is_none());
     }
 }

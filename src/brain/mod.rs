@@ -83,6 +83,7 @@ pub struct BrainInner {
     pub last_pointers_requested: usize,
     pub last_pointers_rendered: usize,
     pub last_pill_sig: String,
+    pub last_fg_sig: String,
     pub telemetry: TelemetryStore,
 }
 
@@ -140,6 +141,7 @@ impl BrainService {
                 last_pointers_requested: 0,
                 last_pointers_rendered: 0,
                 last_pill_sig: String::new(),
+                last_fg_sig: String::new(),
                 telemetry: TelemetryStore::new(),
             }),
             overlay,
@@ -559,13 +561,33 @@ impl BrainService {
         let clear_first = req.clear_first.unwrap_or(true);
         let vscreen = self.plat.virtual_screen_rect();
         // Adaptive 2-Path Capture Router: 1:1 native foreground window crop when <= 2.6 MP!
-        let fg_rect = self
+        let fg_win = self
             .plat
             .foreground_window()
             .filter(|&h| h != 0 && h != self_hwnd)
-            .map(|h| self.plat.window_info(h))
-            .filter(|wi| wi.exists && wi.visible && !wi.minimized)
-            .map(|wi| wi.rect);
+            .map(|h| (h, self.plat.window_info(h)))
+            .filter(|(_, wi)| wi.exists && wi.visible && !wi.minimized);
+        let cur_fg_sig = fg_win
+            .as_ref()
+            .map(|(h, _)| {
+                let title = win_inventory
+                    .windows
+                    .iter()
+                    .find(|w| w.hwnd == *h)
+                    .map(|w| w.title.trim())
+                    .unwrap_or("");
+                format!("{h}:{title}")
+            })
+            .unwrap_or_default();
+        let prev_fg_sig = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_fg_sig
+            .clone();
+        let screen_changed =
+            !prev_fg_sig.is_empty() && !cur_fg_sig.is_empty() && prev_fg_sig != cur_fg_sig;
+        let fg_rect = fg_win.map(|(_, wi)| wi.rect);
         let crop_rect = if want_image {
             choose_capture_region(fg_rect, vscreen, &query)
         } else {
@@ -592,15 +614,31 @@ impl BrainService {
         );
 
         // Pre-2C self-occlusion fix: in debug mode (exclude_from_capture == false), clear stale
-        // transient overlay cards BEFORE capturing so the VLM never sees its own old arrows blocking text!
-        if want_image && clear_first && !exclude_from_capture {
-            let had_any = {
+        // transient cards AND temporarily hide our overlay HWND during DXGI capture so Sideline
+        // NEVER photographs its own leftover floating cards (0 ms overhead in production!).
+        #[cfg(windows)]
+        let mut hid_debug_overlay = false;
+        if want_image && !exclude_from_capture {
+            if clear_first {
                 let mut st = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
                 let before = st.annotations.len();
                 st.clear_for_next_request();
-                before != st.annotations.len()
-            };
-            if had_any {
+                if before != st.annotations.len() {
+                    st.recompute_scene(self.plat.as_ref());
+                }
+            }
+            #[cfg(windows)]
+            if self_hwnd != 0 {
+                use windows::Win32::Foundation::HWND;
+                use windows::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_HIDE};
+                unsafe {
+                    let _ = ShowWindowAsync(HWND(self_hwnd as _), SW_HIDE);
+                }
+                hid_debug_overlay = true;
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            #[cfg(not(windows))]
+            {
                 (self.on_dirty)();
                 std::thread::sleep(Duration::from_millis(35));
             }
@@ -612,7 +650,7 @@ impl BrainService {
         let (frame_b64, frame_bytes) = if want_image {
             #[cfg(windows)]
             {
-                match crate::sense::dxgi::capture_screen_for_ask(crop_rect, vscreen) {
+                let res = match crate::sense::dxgi::capture_screen_for_ask(crop_rect, vscreen) {
                     Ok(cap) => {
                         use base64::Engine as _;
                         let bytes = cap.jpeg_bytes.len();
@@ -626,7 +664,18 @@ impl BrainService {
                         let bytes = f.get("bytes").and_then(Value::as_u64).unwrap_or(0) as usize;
                         (f.get("data_base64").and_then(Value::as_str).map(String::from), bytes)
                     }
+                };
+                if hid_debug_overlay && self_hwnd != 0 {
+                    use windows::Win32::Foundation::HWND;
+                    use windows::Win32::UI::WindowsAndMessaging::{
+                        ShowWindowAsync, SW_SHOWNOACTIVATE,
+                    };
+                    unsafe {
+                        let _ = ShowWindowAsync(HWND(self_hwnd as _), SW_SHOWNOACTIVATE);
+                    }
+                    (self.on_dirty)();
                 }
+                res
             }
             #[cfg(not(windows))]
             {
@@ -694,8 +743,13 @@ impl BrainService {
             "Runtime facts (ground truth — never contradict):\n\
              - Input channel for this message: {channel_desc}\n\
              - Live microphone listening: {mic_desc}\n\
-             - Screenshot attached this turn: {}\n\n",
-            if frame_b64.is_some() { "yes" } else { "no" }
+             - Screenshot attached this turn: {}{}\n\n",
+            if frame_b64.is_some() { "yes" } else { "no" },
+            if screen_changed && frame_b64.is_some() {
+                "\n- Foreground window changed since last turn: YES (inspect ONLY the current screenshot; NEVER repeat UI elements from earlier screens)"
+            } else {
+                ""
+            }
         ));
         if !timeline.is_empty() {
             user_payload.push_str(&wrap_untrusted_observation(nonce, "screen_timeline", &timeline));
@@ -1108,9 +1162,14 @@ impl BrainService {
                 pointers_rendered: rendered_ptrs,
                 parsed_json,
             });
+            if want_image && !cur_fg_sig.is_empty() {
+                g.last_fg_sig = cur_fg_sig;
+            }
             g.history.push(ChatTurn { role: "user".into(), content: query });
-            let assistant_json = serde_json::to_string(&reply).unwrap_or(raw_text);
-            g.history.push(ChatTurn { role: "assistant".into(), content: assistant_json });
+            // Never store raw pointer JSON/coordinates in conversation history — small VLMs will
+            // copy-paste stale pointer lists across screen switches or onto conversational follow-ups!
+            let assistant_summary = summarize_reply_for_history(&reply, &raw_text);
+            g.history.push(ChatTurn { role: "assistant".into(), content: assistant_summary });
             if g.history.len() > 16 {
                 let drain = g.history.len() - 16;
                 g.history.drain(0..drain);
@@ -1299,7 +1358,9 @@ pub fn should_attach_screen(query: &str, req_attach: bool, cfg_include: bool) ->
     let visual_cues = [
         "screen", "see", "look", "point", "click", "show", "highlight", "page", "browser",
         "field", "button", "slider", "dropdown", "error", "chart", "image", "font", "read",
-        "scroll", "color", "settings", "this", "here", "there", "above", "below", "visible",
+        "scroll", "color", "settings", "this page", "this screen", "this window", "this button",
+        "this field", "this tab", "this app", "what is this", "look at this", "point to this",
+        "here", "there", "above", "below", "visible",
     ];
     if visual_cues.iter().any(|kw| low.contains(kw)) {
         return true;
@@ -1341,6 +1402,17 @@ pub fn should_attach_screen(query: &str, req_attach: bool, cfg_include: bool) ->
         "hows it going",
         "great job",
         "good job",
+        "perfect",
+        "awesome",
+        "nice",
+        "cool",
+        "thanks",
+        "thank you",
+        "got it",
+        "flag this",
+        "never mind",
+        "nvm",
+        "bullshit",
         "answer with bubbles",
     ];
     if meta_convo.iter().any(|kw| low.contains(kw)) {
@@ -1349,8 +1421,32 @@ pub fn should_attach_screen(query: &str, req_attach: bool, cfg_include: bool) ->
     true
 }
 
+/// Summarizes an assistant reply as compact natural language for conversation history
+/// (no raw JSON or stale pointer coordinates that small VLMs copy-paste on later turns).
+pub fn summarize_reply_for_history(reply: &SpatialReply, raw_fallback: &str) -> String {
+    let bubble_text = reply
+        .bubbles
+        .iter()
+        .map(|b| b.trim())
+        .filter(|b| !b.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let ptr_labels: Vec<&str> = reply
+        .pointers
+        .iter()
+        .map(|p| p.text.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    match (bubble_text.is_empty(), ptr_labels.is_empty()) {
+        (false, true) => bubble_text,
+        (true, false) => format!("[Highlighted on that screen: {}]", ptr_labels.join(", ")),
+        (false, false) => format!("{bubble_text} [Highlighted on that screen: {}]", ptr_labels.join(", ")),
+        (true, true) => raw_fallback.chars().take(160).collect(),
+    }
+}
+
 /// Deterministic UX declutter so Sideline shows pointers and bubbles ONLY when genuinely needed:
-/// - Strips unsolicited pointers on pure conversational/meta questions ("can you hear me?", "what's your purpose?").
+/// - Strips unsolicited pointers on pure conversational/meta questions ("can you hear me?", "Perfect.", "flag this").
 /// - Strips redundant filler bubbles ("Here is the Search icon.") on pure "point to X" requests when pointers are present.
 pub fn declutter_spatial_reply(query: &str, reply: &mut SpatialReply) {
     let low = query.trim().to_ascii_lowercase();
@@ -1358,14 +1454,18 @@ pub fn declutter_spatial_reply(query: &str, reply: &mut SpatialReply) {
         "point", "where", "show", "highlight", "locate", "find", "click", "here", "this page",
         "on screen", "on my screen", "settings", "field", "button", "slider", "dropdown", "icon",
         "tab", "menu", "message", "commit", "section", "header", "bar", "taskbar", "error", "chart",
-        "which", "look at", "see", "that", "there", "these", "those",
+        "which", "look at", "see", "sidebar", "prompt", "terminal", "wrong", "not the", "there",
+        "these", "those",
     ]
     .iter()
     .any(|kw| low.contains(kw));
 
-    // 1. If the user asked a pure conversational/meta question, never spam unsolicited pointers.
-    if !wants_spatial && !reply.pointers.is_empty() && !reply.bubbles.is_empty() {
+    // 1. If the user asked a pure conversational/meta follow-up, NEVER spam unsolicited pointers!
+    if !wants_spatial && !reply.pointers.is_empty() {
         reply.pointers.clear();
+        if reply.bubbles.is_empty() {
+            reply.bubbles.push("Got it.".into());
+        }
     }
 
     // 2. If pointers are rendered for a pure "point to / show / locate" request (no "why/how/explain/what does"),
@@ -1817,5 +1917,25 @@ mod tests {
         declutter_spatial_reply("Point to Theme Preset and explain what it does.", &mut r3);
         assert_eq!(r3.bubbles.len(), 1);
         assert_eq!(r3.pointers.len(), 1);
+
+        // Praise/commentary follow-up with empty bubbles must NOT silently re-point!
+        let mut r4 = SpatialReply {
+            bubbles: vec![],
+            pointers: r2.pointers.clone(),
+            speak: None,
+            retention: None,
+            ttl_ms: None,
+        };
+        declutter_spatial_reply("Perfect.", &mut r4);
+        assert!(r4.pointers.is_empty() && !r4.bubbles.is_empty());
+
+        // History summary must NEVER serialize raw JSON or coordinates!
+        let hist = summarize_reply_for_history(&r2, "{}");
+        assert!(!hist.contains("rel_point") && !hist.contains('{') && hist.contains("Search"));
+
+        // Non-visual reactions must stay text-only; concrete "this screen" still attaches!
+        assert!(!should_attach_screen("Perfect.", true, true));
+        assert!(!should_attach_screen("Let's flag this for later, okay?", true, true));
+        assert!(should_attach_screen("What's on this screen?", true, true));
     }
 }
