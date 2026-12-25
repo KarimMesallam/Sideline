@@ -191,18 +191,24 @@ impl AttachmentStore {
         false
     }
 
-    /// Formats compact text/code attachments for Spotlighting-wrapped Brain prompt injection.
-    pub fn format_text_prompt(&self, max_chars: usize) -> String {
+    /// Formats compact text/code attachments bounded strictly in UTF-8 bytes (`<= max_bytes`).
+    pub fn format_text_prompt(&self, max_bytes: usize) -> String {
         let mut out = String::new();
         for a in &self.items {
             if let Some(ref t) = a.text {
                 let header_overhead = a.name.len() + 20;
-                let remaining = max_chars.saturating_sub(out.len());
+                let remaining = max_bytes.saturating_sub(out.len());
                 if remaining <= header_overhead {
                     break;
                 }
-                let snippet: String = t.chars().take(remaining - header_overhead).collect();
-                out.push_str(&format!("[Attachment: {}]\n{}\n", a.name, snippet));
+                let budget = remaining - header_overhead;
+                let cut = t
+                    .char_indices()
+                    .take_while(|&(idx, ch)| idx + ch.len_utf8() <= budget)
+                    .last()
+                    .map(|(idx, ch)| idx + ch.len_utf8())
+                    .unwrap_or(0);
+                out.push_str(&format!("[Attachment: {}]\n{}\n", a.name, &t[..cut]));
             }
         }
         out

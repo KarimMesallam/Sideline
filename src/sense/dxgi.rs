@@ -747,7 +747,7 @@ fn create_duplication() -> Result<(ID3D11Device, ID3D11DeviceContext, IDXGIOutpu
 /// Gate 2: checks for `WDA_MONITOR` (`0x1`, DRM/protected monitor-only display affinity).
 /// Explicitly excludes `WDA_EXCLUDEFROMCAPTURE` (`0x11`, used by Zoom/Teams/Sideline overlays)
 /// so normal capture-excluded apps never false-trigger DRM blackout!
-fn window_has_display_affinity(hwnd: i64) -> bool {
+pub fn window_has_display_affinity(hwnd: i64) -> bool {
     if hwnd == 0 {
         return false;
     }

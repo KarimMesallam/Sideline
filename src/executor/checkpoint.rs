@@ -260,9 +260,17 @@ fn protect_bytes(plain: &[u8]) -> Result<Vec<u8>, String> {
             &mut out_blob,
         )
         .map_err(|e| format!("CryptProtectData: {e}"))?;
-        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
-        let vec = slice.to_vec();
-        let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(out_blob.pbData as _)));
+        let vec = if out_blob.pbData.is_null() || out_blob.cbData == 0 {
+            Vec::new()
+        } else {
+            let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+            let v = slice.to_vec();
+            let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(out_blob.pbData as _)));
+            v
+        };
+        if vec.is_empty() {
+            return Err("DPAPI returned empty buffer".into());
+        }
         Ok(vec)
     }
 }
@@ -289,9 +297,17 @@ fn unprotect_bytes(cipher: &[u8]) -> Result<Vec<u8>, String> {
             &mut out_blob,
         )
         .map_err(|e| format!("CryptUnprotectData: {e}"))?;
-        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
-        let vec = slice.to_vec();
-        let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(out_blob.pbData as _)));
+        let vec = if out_blob.pbData.is_null() || out_blob.cbData == 0 {
+            Vec::new()
+        } else {
+            let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+            let v = slice.to_vec();
+            let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(out_blob.pbData as _)));
+            v
+        };
+        if vec.is_empty() {
+            return Err("DPAPI returned empty buffer".into());
+        }
         Ok(vec)
     }
 }

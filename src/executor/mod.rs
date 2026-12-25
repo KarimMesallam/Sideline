@@ -235,18 +235,15 @@ impl InputExecutor {
         json!({ "ok": true, "removed": removed })
     }
 
-    pub fn execute(&self, req: ActionRequest, plat: &dyn Platform) -> Result<Value, String> {
-        self.execute_inner(req, None, None, false, plat)
-    }
-
     /// Resolves a parked `RequireHardwareConfirmation` action bound to its exact parked request
-    /// AND re-verifies that the live target window signature has not changed since confirmation!
+    /// AND re-verifies that the live target window signature & abort epoch have not changed!
     pub fn resolve_confirmation(
         &self,
         token: &str,
         approve: bool,
         plat: &dyn Platform,
     ) -> Result<Value, String> {
+        let confirm_epoch = self.abort_epoch.load(Ordering::Acquire);
         let now = crate::sense::memory::now_epoch_ms();
         let entry = {
             let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -260,7 +257,6 @@ impl InputExecutor {
         if !entry.req.dry_run && !self.enabled.load(Ordering::Acquire) {
             return Err("Desktop actions are disabled; confirmation token discarded.".into());
         }
-        // Re-check live target window signature before OS prompt to detect window-switch TOCTOU!
         let cur_sig = live_target_signature(&entry.req.action, plat);
         if cur_sig != entry.expected_target_sig {
             return Err(
@@ -275,13 +271,21 @@ impl InputExecutor {
                 "token": token,
             }));
         }
+        if self.abort_epoch.load(Ordering::Acquire) != confirm_epoch {
+            return Err("Action was aborted while awaiting confirmation.".into());
+        }
         self.execute_inner(
             entry.req,
             Some(entry.effective_target_class),
             Some(entry.expected_target_sig),
+            Some(confirm_epoch),
             true,
             plat,
         )
+    }
+
+    pub fn execute(&self, req: ActionRequest, plat: &dyn Platform) -> Result<Value, String> {
+        self.execute_inner(req, None, None, None, false, plat)
     }
 
     fn execute_inner(
@@ -289,6 +293,7 @@ impl InputExecutor {
         req: ActionRequest,
         override_target_class: Option<TargetClass>,
         expected_target_sig: Option<String>,
+        expected_epoch: Option<u64>,
         hardware_confirmed: bool,
         plat: &dyn Platform,
     ) -> Result<Value, String> {
@@ -300,7 +305,10 @@ impl InputExecutor {
             );
         }
 
-        let start_epoch = self.abort_epoch.load(Ordering::Acquire);
+        let start_epoch = expected_epoch.unwrap_or_else(|| self.abort_epoch.load(Ordering::Acquire));
+        if self.abort_epoch.load(Ordering::Acquire) != start_epoch {
+            return Err("Action was aborted before dispatch.".into());
+        }
         let cur_sig = live_target_signature(&req.action, plat);
         if let Some(ref exp_sig) = expected_target_sig
             && exp_sig != &cur_sig
@@ -308,10 +316,10 @@ impl InputExecutor {
             return Err("Target window changed before dispatch; action aborted for safety.".into());
         }
 
-        let (cap, preview) = classify_action(&req.action);
+        let (cap, full_payload, display_summary) = classify_action(&req.action);
         let hotkey_tc = classify_hotkey_risk(&req.action);
         let effective_tc = override_target_class.unwrap_or_else(|| {
-            let mut tc = classify_live_target(req.target_class, &cur_sig, &req.target_label, &preview);
+            let mut tc = classify_live_target(req.target_class, &cur_sig, &req.target_label, &full_payload);
             if target_severity(hotkey_tc) > target_severity(tc) {
                 tc = hotkey_tc;
             }
@@ -342,7 +350,8 @@ impl InputExecutor {
             } else {
                 format!("{} ({cur_sig})", req.target_label.trim())
             },
-            payload_preview: preview.clone(),
+            // Always evaluate the FULL unbounded payload in sideline-policy (never truncated preview!)
+            payload_preview: full_payload,
             destination_url: None,
         };
         let decision = evaluate_action(&ctx, &proposed);
@@ -363,7 +372,7 @@ impl InputExecutor {
                     rule_id: decision.rule_id.to_string(),
                     reason: decision.reason.clone(),
                     target_label: proposed.target_label,
-                    action_summary: preview,
+                    action_summary: display_summary,
                     created_ts_ms: now,
                     expires_ts_ms: now.saturating_add(CONFIRMATION_TTL_MS),
                 };
@@ -415,7 +424,7 @@ impl InputExecutor {
         {
             return Err("target window changed before input dispatch; aborted".into());
         }
-        *self.active_action.lock().unwrap_or_else(|e| e.into_inner()) = Some(preview.clone());
+        *self.active_action.lock().unwrap_or_else(|e| e.into_inner()) = Some(display_summary);
 
         let vscreen = plat.virtual_screen_rect();
         let fg_before = plat.foreground_window();
@@ -542,53 +551,86 @@ impl InputExecutor {
     }
 }
 
+const MAX_TYPE_TEXT_CHARS: usize = 2048;
+
+fn is_modifier_vk(vk: u16) -> bool {
+    matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
+}
+
 fn validate_action_args(action: &DesktopActionKind) -> Result<(), String> {
-    if let DesktopActionKind::Click { button, .. } = action {
-        let low = button.trim().to_ascii_lowercase();
-        if low != "left" && low != "right" {
-            return Err(format!("unsupported mouse button '{button}' (expected 'left' or 'right')"));
+    match action {
+        DesktopActionKind::Click { button, .. } => {
+            let low = button.trim().to_ascii_lowercase();
+            if low != "left" && low != "right" {
+                return Err(format!("unsupported mouse button '{button}' (expected 'left' or 'right')"));
+            }
         }
+        DesktopActionKind::TypeText { text } => {
+            if text.chars().count() > MAX_TYPE_TEXT_CHARS {
+                return Err(format!("TypeText exceeds max length of {MAX_TYPE_TEXT_CHARS} chars"));
+            }
+        }
+        DesktopActionKind::PressKey { modifiers, .. } => {
+            if modifiers.len() > 4 {
+                return Err("PressKey modifiers limited to at most 4 modifier keys".into());
+            }
+            for &m in modifiers {
+                if !is_modifier_vk(m) {
+                    return Err(format!(
+                        "invalid modifier vk 0x{m:02X}: only Shift/Ctrl/Alt/Win VKs are allowed in modifiers"
+                    ));
+                }
+            }
+        }
+        DesktopActionKind::Move { .. } | DesktopActionKind::Scroll { .. } => {}
     }
     Ok(())
 }
 
-/// Captures BOTH the foreground window title AND (for pointer actions) the actual window title
-/// directly under `(x, y)` so clicking into a background PowerShell/1Password/Slack window while
-/// Notepad has focus can NEVER bypass policy classification!
+/// Captures BOTH foreground `(hwnd, title)` AND (for pointer actions) the actual window `(hwnd, title)`
+/// directly under `(x, y)` so identical titles, empty titles, or background windows can NEVER bypass
+/// policy classification or TOCTOU confirmation checks!
 fn live_target_signature(action: &DesktopActionKind, plat: &dyn Platform) -> String {
     let visible = plat.list_visible_windows(0);
-    let fg_title = plat
-        .foreground_window()
-        .and_then(|fh| visible.iter().find(|w| w.hwnd == fh).map(|w| w.title.clone()))
+    let fg_hwnd = plat.foreground_window().unwrap_or(0);
+    let fg_title = visible
+        .iter()
+        .find(|w| w.hwnd == fg_hwnd)
+        .map(|w| w.title.clone())
         .unwrap_or_default();
-    let point_title = action_coords(action).and_then(|(x, y)| {
+    let fg_part = format!("fg:{fg_hwnd}:{fg_title}");
+    let point_info = action_coords(action).and_then(|(x, y)| {
         #[cfg(windows)]
         {
-            win_window_title_at_point(x, y).or_else(|| title_at_point_from_list(x, y, &visible))
+            win_window_at_point(x, y).or_else(|| window_at_point_from_list(x, y, &visible))
         }
         #[cfg(not(windows))]
         {
-            title_at_point_from_list(x, y, &visible)
+            window_at_point_from_list(x, y, &visible)
         }
     });
-    match point_title {
-        Some(pt) if !pt.is_empty() && pt != fg_title => format!("fg:{fg_title} | at_xy:{pt}"),
-        _ => fg_title,
+    match point_info {
+        Some((ph, pt)) if ph != fg_hwnd => format!("{fg_part} | at_xy:{ph}:{pt}"),
+        _ => fg_part,
     }
 }
 
-fn title_at_point_from_list(x: i32, y: i32, visible: &[crate::platform::VisibleWindow]) -> Option<String> {
+fn window_at_point_from_list(
+    x: i32,
+    y: i32,
+    visible: &[crate::platform::VisibleWindow],
+) -> Option<(i64, String)> {
     visible
         .iter()
         .find(|w| {
             let [wx, wy, ww, wh] = w.rect;
             x >= wx && x < wx + ww && y >= wy && y < wy + wh
         })
-        .map(|w| w.title.clone())
+        .map(|w| (w.hwnd, w.title.clone()))
 }
 
 #[cfg(windows)]
-fn win_window_title_at_point(x: i32, y: i32) -> Option<String> {
+fn win_window_at_point(x: i32, y: i32) -> Option<(i64, String)> {
     use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetAncestor, GetWindowTextW, WindowFromPoint, GA_ROOT,
@@ -602,11 +644,12 @@ fn win_window_title_at_point(x: i32, y: i32) -> Option<String> {
         let target = if root.0.is_null() { h } else { root };
         let mut buf = [0u16; 256];
         let len = GetWindowTextW(target, &mut buf);
-        if len > 0 {
-            Some(String::from_utf16_lossy(&buf[..len as usize]))
+        let title = if len > 0 {
+            String::from_utf16_lossy(&buf[..len as usize])
         } else {
-            None
-        }
+            String::new()
+        };
+        Some((target.0 as isize as i64, title))
     }
 }
 
@@ -622,8 +665,9 @@ fn target_severity(tc: TargetClass) -> u8 {
     }
 }
 
-/// Escalates OS-level / shell-launching / clipboard-pasting hotkeys (`Win+*`, `Alt+F4`,
-/// `Ctrl+Shift+Esc`, `Ctrl+V`) so tainted turns can never launch Run/cmd or paste untrusted payloads!
+/// Escalates OS-level / shell-launching / clipboard-pasting hotkeys (`Win+*`, `Alt+F4`, `Alt+Tab`,
+/// `Ctrl+Esc`, `Ctrl+Shift+Esc`, `Ctrl+V`/`Ctrl+C`, `Shift+Insert`) so tainted turns can never
+/// launch Start/Run/Task Manager or paste untrusted payloads!
 pub fn classify_hotkey_risk(action: &DesktopActionKind) -> TargetClass {
     let DesktopActionKind::PressKey { vk, modifiers } = action else {
         return TargetClass::BenignUserApp;
@@ -634,8 +678,9 @@ pub fn classify_hotkey_risk(action: &DesktopActionKind) -> TargetClass {
     let has_shift = modifiers.iter().any(|&m| m == 0x10 || m == 0xA0 || m == 0xA1);
     if has_win
         || (has_alt && (*vk == 0x73 || *vk == 0x09)) // Alt+F4, Alt+Tab
-        || (has_ctrl && has_shift && *vk == 0x1B) // Ctrl+Shift+Esc (Task Manager)
+        || (has_ctrl && *vk == 0x1B) // Ctrl+Esc (Start Menu) & Ctrl+Shift+Esc (Task Manager)
         || (has_ctrl && (*vk == 0x56 || *vk == 0x43)) // Ctrl+V / Ctrl+C
+        || (has_shift && *vk == 0x2D) // Shift+Insert (paste clipboard)
     {
         return TargetClass::SystemSettingsOrSecurity;
     }
@@ -643,7 +688,7 @@ pub fn classify_hotkey_risk(action: &DesktopActionKind) -> TargetClass {
 }
 
 /// Server-side target-class escalation: inspects BOTH foreground + under-cursor window titles
-/// and payload, strictly escalating toward stricter `TargetClass`es (never downgrading!).
+/// and full payload, strictly escalating toward stricter `TargetClass`es (never downgrading!).
 pub fn classify_live_target(
     hint: TargetClass,
     target_sig: &str,
@@ -651,11 +696,10 @@ pub fn classify_live_target(
     payload: &str,
 ) -> TargetClass {
     let combined = format!("{target_sig} {target_label} {payload}").to_ascii_lowercase();
-    let sig_low = target_sig.trim().to_ascii_lowercase();
-    let is_run_dialog = sig_low == "run"
-        || sig_low.ends_with("at_xy:run")
-        || sig_low.contains("fg:run |")
-        || combined.contains("run dialog");
+    let is_run_dialog = target_sig.split('|').any(|part| {
+        let title = part.trim().splitn(3, ':').nth(2).unwrap_or("").trim();
+        title.eq_ignore_ascii_case("run")
+    }) || combined.contains("run dialog");
 
     let inferred = if [
         "1password", "bitwarden", "keepass", "lastpass", "credential", "keychain", "password",
@@ -668,13 +712,14 @@ pub fn classify_live_target(
     } else if is_run_dialog
         || [
             "terminal", "powershell", "pwsh", "cmd.exe", "command prompt", "bash", "wsl",
-            "wezterm", "alacritty", "iterm", "konsole", "ubuntu", "tmux", "wt.exe",
+            "wezterm", "alacritty", "iterm", "konsole", "ubuntu", "tmux", "wt.exe", "mintty",
+            "kitty", "ghostty", "zsh", "fish",
         ]
         .iter()
         .any(|k| combined.contains(k))
         || combined
             .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|w| matches!(w, "cmd" | "powershell" | "pwsh" | "bash"))
+            .any(|w| matches!(w, "cmd" | "powershell" | "pwsh" | "bash" | "wt"))
     {
         TargetClass::TerminalOrShell
     } else if [
@@ -783,24 +828,35 @@ pub fn detect_human_takeover(expected: (i32, i32), observed: (i32, i32), thresho
     dx.hypot(dy) >= threshold_px.max(1) as f32
 }
 
-fn classify_action(action: &DesktopActionKind) -> (Capability, String) {
+/// Returns `(Capability, full_untruncated_policy_payload, human_display_summary)`.
+fn classify_action(action: &DesktopActionKind) -> (Capability, String, String) {
     match action {
-        DesktopActionKind::Move { x, y } => (Capability::DesktopClick, format!("move({x},{y})")),
-        DesktopActionKind::Click { x, y, button, double } => (
-            Capability::DesktopClick,
-            format!("{}click({button}@{x},{y})", if *double { "double_" } else { "" }),
-        ),
-        DesktopActionKind::Scroll { x, y, delta_y } => {
-            (Capability::DesktopClick, format!("scroll({delta_y}@{x},{y})"))
+        DesktopActionKind::Move { x, y } => {
+            let s = format!("move({x},{y})");
+            (Capability::DesktopClick, s.clone(), s)
         }
-        DesktopActionKind::TypeText { text } => (
-            Capability::DesktopType,
-            format!("type({} chars): {}", text.chars().count(), text.chars().take(48).collect::<String>()),
-        ),
-        DesktopActionKind::PressKey { vk, modifiers } => (
-            Capability::DesktopType,
-            format!("key(vk=0x{vk:02X}, mods={modifiers:?})"),
-        ),
+        DesktopActionKind::Click { x, y, button, double } => {
+            let s = format!("{}click({button}@{x},{y})", if *double { "double_" } else { "" });
+            (Capability::DesktopClick, s.clone(), s)
+        }
+        DesktopActionKind::Scroll { x, y, delta_y } => {
+            let s = format!("scroll({delta_y}@{x},{y})");
+            (Capability::DesktopClick, s.clone(), s)
+        }
+        DesktopActionKind::TypeText { text } => {
+            let n = text.chars().count();
+            let display = if n > 120 {
+                let head: String = text.chars().take(120).collect();
+                format!("type({n} chars, truncated): {head}...")
+            } else {
+                format!("type({n} chars): {text}")
+            };
+            (Capability::DesktopType, text.clone(), display)
+        }
+        DesktopActionKind::PressKey { vk, modifiers } => {
+            let s = format!("key(vk=0x{vk:02X}, mods={modifiers:?})");
+            (Capability::DesktopType, s.clone(), s)
+        }
     }
 }
 
@@ -1260,8 +1316,14 @@ mod tests {
             .unwrap_err();
         assert!(bg_1p.contains("SECRET_ACCESS_BLOCKED"), "got: {bg_1p}");
 
-        // 3. Risky OS hotkeys (Win+R, Ctrl+V, Alt+F4) MUST require confirmation even on Notepad!
-        for (vk, mods) in [(0x52u16, vec![0x5Bu16]), (0x56, vec![0x11]), (0x73, vec![0x12])] {
+        // 3. Risky OS hotkeys (Win+R, Ctrl+V, Alt+F4, Ctrl+Esc, Shift+Insert) MUST require confirmation!
+        for (vk, mods) in [
+            (0x52u16, vec![0x5Bu16]),
+            (0x56, vec![0x11]),
+            (0x73, vec![0x12]),
+            (0x1B, vec![0x11]),
+            (0x2D, vec![0x10]),
+        ] {
             let hk = exec
                 .execute(
                     ActionRequest {
@@ -1275,6 +1337,44 @@ mod tests {
                 .unwrap();
             assert_eq!(hk["status"], "confirmation_required");
         }
+
+        // 3b. Non-modifier VK smuggled inside `modifiers` (e.g. [Ctrl, V]) MUST be rejected!
+        assert!(exec
+            .execute(
+                ActionRequest {
+                    action: DesktopActionKind::PressKey { vk: 0x10, modifiers: vec![0x11, 0x56] },
+                    target_label: "Notepad".into(),
+                    target_class: TargetClass::BenignUserApp,
+                    dry_run: true,
+                },
+                &plat,
+            )
+            .is_err());
+
+        // 3c. Long leading-space padding before `rm -rf /` MUST still be caught by policy (no 48-char truncation bypass)!
+        let padded_rm = format!("{}rm -rf /", " ".repeat(64));
+        let deny_pad = exec
+            .execute(
+                ActionRequest {
+                    action: DesktopActionKind::TypeText { text: padded_rm },
+                    target_label: "Notepad".into(),
+                    target_class: TargetClass::BenignUserApp,
+                    dry_run: true,
+                },
+                &plat,
+            )
+            .unwrap_err();
+        assert!(deny_pad.contains("TAINTED_DESTRUCTIVE_BLOCK"), "got: {deny_pad}");
+
+        // 3d. Two windows with identical titles but different HWNDs trigger TOCTOU protection!
+        let notepad_b = MultiWinPlat {
+            fg: 99,
+            windows: vec![VisibleWindow { hwnd: 99, title: "Notepad".into(), rect: [0, 0, 800, 600] }],
+        };
+        assert_ne!(
+            live_target_signature(&DesktopActionKind::TypeText { text: "a".into() }, &plat),
+            live_target_signature(&DesktopActionKind::TypeText { text: "a".into() }, &notepad_b)
+        );
 
         // 4. Typing "cmd" into Run dialog requires confirmation (never PolicyVerdict::Allow!)
         let run_plat = MultiWinPlat {

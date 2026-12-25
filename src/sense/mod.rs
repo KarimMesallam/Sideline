@@ -420,6 +420,9 @@ impl SenseService {
                         Ok(None) => {
                             if forced {
                                 svc.capture_gen.fetch_add(1, Ordering::Release);
+                            } else {
+                                // Prevent tight poll loop on mouse-only updates or tiny dirty rects
+                                std::thread::sleep(Duration::from_millis(50));
                             }
                         }
                         Err(_) => {

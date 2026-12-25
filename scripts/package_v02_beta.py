@@ -31,44 +31,49 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def parse_pe_imported_dlls(raw: bytes) -> list[str]:
-    """Parses the real PE IMAGE_IMPORT_DESCRIPTOR table (PE32/PE32+) without external deps."""
+def parse_pe_headers(raw: bytes) -> tuple[list[str], list[str]]:
+    """Parses real PE32/PE32+ section names and IMAGE_IMPORT_DESCRIPTOR DLL names."""
     if len(raw) < 64 or raw[:2] != b"MZ":
-        return []
+        return [], []
     pe_off = struct.unpack_from("<I", raw, 0x3C)[0]
     if pe_off + 24 > len(raw) or raw[pe_off : pe_off + 4] != b"PE\x00\x00":
-        return []
+        return [], []
     num_sections = struct.unpack_from("<H", raw, pe_off + 6)[0]
     opt_size = struct.unpack_from("<H", raw, pe_off + 20)[0]
     opt_off = pe_off + 24
+    if opt_off + 2 > len(raw):
+        return [], []
     magic = struct.unpack_from("<H", raw, opt_off)[0]
-    # DataDirectory[1] (Import Table) offset: PE32 = opt+104, PE32+ = opt+120
     imp_dir_off = opt_off + (120 if magic == 0x20B else 104)
     if imp_dir_off + 8 > len(raw):
-        return []
+        return [], []
     imp_rva, _imp_sz = struct.unpack_from("<II", raw, imp_dir_off)
-    if imp_rva == 0:
-        return []
 
     sec_off = opt_off + opt_size
+    sec_names: list[str] = []
     sections: list[tuple[int, int, int]] = []
     for i in range(num_sections):
         s = sec_off + i * 40
         if s + 40 > len(raw):
             break
-        vsize, vaddr, raw_sz, raw_ptr = struct.unpack_from("<IIII", raw, s + 8)
-        sections.append((vaddr, max(vsize, raw_sz), raw_ptr))
+        sname = raw[s : s + 8].split(b"\x00", 1)[0].decode("ascii", errors="replace").upper()
+        sec_names.append(sname)
+        _vsize, vaddr, raw_sz, raw_ptr = struct.unpack_from("<IIII", raw, s + 8)
+        sections.append((vaddr, raw_sz, raw_ptr))
+
+    if imp_rva == 0:
+        return sec_names, []
 
     def rva_to_off(rva: int) -> int | None:
-        for vaddr, span, raw_ptr in sections:
-            if vaddr <= rva < vaddr + span:
+        for vaddr, raw_sz, raw_ptr in sections:
+            if vaddr <= rva < vaddr + raw_sz:
                 off = raw_ptr + (rva - vaddr)
                 return off if off < len(raw) else None
         return None
 
     desc_off = rva_to_off(imp_rva)
     if desc_off is None:
-        return []
+        return sec_names, []
     dlls: list[str] = []
     while desc_off + 20 <= len(raw):
         oft, _ts, _fc, name_rva, ft = struct.unpack_from("<IIIII", raw, desc_off)
@@ -80,13 +85,13 @@ def parse_pe_imported_dlls(raw: bytes) -> list[str]:
             if end > name_off:
                 dlls.append(raw[name_off:end].decode("ascii", errors="replace").lower())
         desc_off += 20
-    return dlls
+    return sec_names, dlls
 
 
 def check_pe_hygiene(exe_path: Path) -> dict[str, object]:
     raw = exe_path.read_bytes()
-    has_upx = b"UPX0" in raw or b"UPX1" in raw or b"UPX!" in raw
-    imported = parse_pe_imported_dlls(raw)
+    sec_names, imported = parse_pe_headers(raw)
+    has_upx = any(n.startswith("UPX") for n in sec_names)
     uses_dynamic_ucrt = any(
         d.startswith("api-ms-win-crt-") or d in ("ucrtbase.dll", "vcruntime140.dll", "vcruntime140_1.dll")
         for d in imported

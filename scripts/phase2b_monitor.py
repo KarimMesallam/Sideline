@@ -548,7 +548,7 @@ async function pollTurns(force){
     const r = await fetch('/api/turns?limit=12', {cache:'no-store'});
     const d = await r.json();
     const list = d.turns || [];
-    const sig = list.map(t => t.turn_id + ':' + t.e2e_ms).join(',');
+    const sig = list.map(t => `${t.turn_id}:${t.e2e_ms}:${(t.images||[]).length}`).join(',');
     if (force || sig !== lastTurnSig) {
       const newestPrev = turnsData[0]?.turn_id;
       turnsData = list;
@@ -697,12 +697,13 @@ def main() -> int:
             parsed = urllib.parse.urlsplit(self.path)
             qs = urllib.parse.parse_qs(parsed.query)
             if parsed.path == "/api/state":
-                after = int((qs.get("after") or ["0"])[0]) if (qs.get("after") or ["0"])[0].isdigit() else 0
+                after_raw = (qs.get("after") or ["0"])[0]
+                after = int(after_raw) if (after_raw.isascii() and after_raw.isdigit()) else 0
                 body = json.dumps(build_state(scratch_dir, after)).encode("utf-8")
                 self._send(200, "application/json", body)
             elif parsed.path == "/api/turns":
                 lim_raw = (qs.get("limit") or ["12"])[0]
-                lim = min(max(int(lim_raw), 1), 24) if lim_raw.isdigit() else 12
+                lim = min(max(int(lim_raw), 1), 24) if (lim_raw.isascii() and lim_raw.isdigit()) else 12
                 try:
                     res = sideline_fetch(18901, f"/debug/turns?limit={lim}")
                     self._send(200, "application/json", json.dumps(res or {"ok": True, "turns": []}).encode("utf-8"))
@@ -711,7 +712,7 @@ def main() -> int:
             elif parsed.path == "/api/turn_image":
                 turn_raw = (qs.get("turn") or ["0"])[0]
                 idx_raw = (qs.get("idx") or ["0"])[0]
-                if not (turn_raw.isdigit() and idx_raw.isdigit()):
+                if not (turn_raw.isascii() and turn_raw.isdigit() and idx_raw.isascii() and idx_raw.isdigit()):
                     self._send(400, "application/json", b'{"error":"invalid turn or idx"}')
                     return
                 try:

@@ -620,7 +620,15 @@ impl BrainService {
             route,
             TemporalRoute::LiveScreen | TemporalRoute::MultiFrameLookback
         );
-        let (desktop_activity, drm_blackout) = self.sense.activity_and_drm();
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let (desktop_activity, mut drm_blackout) = self.sense.activity_and_drm();
+        #[cfg(windows)]
+        if !drm_blackout
+            && let Some(fh) = self.plat.foreground_window().filter(|&h| h != 0 && h != self_hwnd)
+            && crate::sense::dxgi::window_has_display_affinity(fh)
+        {
+            drm_blackout = true;
+        }
         let want_win_list = should_attach_window_list(&query, want_image);
         let win_list = if want_win_list
             && (win_inventory.total_windows > 0 || !win_inventory.uncertainty.is_empty())
@@ -910,8 +918,8 @@ impl BrainService {
             user_payload.push('\n');
         }
         let attachments_text = self.sense.attachments_text_prompt(3000);
-        // Only copy/base64-encode attached images when vision is actually enabled on this turn!
-        let attachments_imgs = if cfg.include_screen_image && route != TemporalRoute::TextOnly {
+        // Gate image attachment encoding strictly on `want_image` so `TextOnly` and `RecallText` stay zero-vision!
+        let attachments_imgs = if want_image {
             self.sense.attachments_images(2)
         } else {
             Vec::new()
@@ -1184,6 +1192,30 @@ impl BrainService {
 
                 if let Some(ok_fb) = failover_res {
                     ok_fb
+                } else if !is_retryable_failover || endpoint_class != EndpointClass::LocalLoopback {
+                    // Never mask 400/401/403 or hosted cloud auth errors as "Offline mode"!
+                    self.log_event("BRAIN", "error", format!("turn=#{turn_id} failed ({primary_err})"));
+                    self.audio.mark_failed("Request failed");
+                    self.inner.lock().unwrap_or_else(|e| e.into_inner()).telemetry.record(TurnTrace {
+                        turn_id,
+                        ts_epoch_ms: crate::sense::memory::now_epoch_ms(),
+                        model: cfg.model.clone(),
+                        endpoint_class,
+                        streaming: false,
+                        attached_screen: frame_b64.is_some(),
+                        frame_bytes,
+                        outcome: TurnOutcome::Error,
+                        capture_ms,
+                        context_ms,
+                        ttft_ms: ttft_ms.get(),
+                        llm_total_ms,
+                        render_ms: 0,
+                        e2e_ms: t_start.elapsed().as_millis() as u64,
+                        pointers_requested: 0,
+                        pointers_rendered: 0,
+                        parsed_json: false,
+                    });
+                    return Err(primary_err);
                 } else {
                     // Phase 4B Step 2: Offline RAM-Timeline Keyword Search Fallback!
                     // Records outcome=Timeout/Error cleanly in telemetry (never contaminates LLM p50/p95),
