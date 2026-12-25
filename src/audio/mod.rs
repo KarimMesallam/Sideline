@@ -19,7 +19,7 @@ use speech::{speak_text, SttConfig, TtsConfig};
 #[cfg(windows)]
 use speech::transcribe_wav;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use vad::{match_wake_word, now_ms, TranscriptLog};
 #[cfg(windows)]
@@ -27,6 +27,42 @@ use vad::{encode_wav_16k_mono, VadEvent, VadTracker};
 
 pub type UtteranceCallback = Arc<dyn Fn(String, String) + Send + Sync>; // (speaker, query)
 pub type PillLevelCallback = Arc<dyn Fn(&str, &str, f32) + Send + Sync>; // (state, text, level)
+
+const DEFAULT_FOLLOW_UP_WINDOW_MS: u64 = 15_000;
+const TIMEOUT_BANNER_MS: u64 = 2_500;
+const FAILED_BANNER_MS: u64 = 3_500;
+const CANCELLED_BANNER_MS: u64 = 1_500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceState {
+    Idle,
+    WakeArmed,
+    Listening,
+    Processing,
+    Speaking,
+    Timeout,
+    Failed,
+    Cancelled,
+}
+
+impl VoiceState {
+    pub fn pill_state(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::WakeArmed | Self::Listening => "listening",
+            Self::Processing => "thinking",
+            Self::Speaking => "speaking",
+            Self::Timeout => "timeout",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct AudioConfigPatch {
@@ -42,6 +78,7 @@ pub struct AudioConfigPatch {
     pub tts_url: Option<String>,
     pub tts_voice: Option<String>,
     pub turn_silence_ms: Option<u32>,
+    pub follow_up_window_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -55,9 +92,13 @@ pub struct AudioStatus {
     pub mic_level: f32,
     pub speaking: bool,
     pub follow_up_active: bool,
+    pub voice_state: VoiceState,
+    pub state_detail: String,
+    pub queued_utterances: usize,
     pub stt_url: String,
     pub tts_mode: String,
     pub turn_silence_ms: u32,
+    pub follow_up_window_ms: u64,
     pub transcript_count: usize,
     pub last_error: Option<String>,
 }
@@ -70,7 +111,12 @@ pub struct AudioState {
     pub continuous_listen: bool,
     pub wake_word: String,
     pub mic_level: f32,
+    pub voice_state: VoiceState,
+    pub state_detail: String,
+    pub state_reset_at: Option<Instant>,
     pub follow_up_until: Option<Instant>,
+    pub follow_up_window_ms: u64,
+    pub queued_utterances: usize,
     pub stt: SttConfig,
     pub tts: TtsConfig,
     pub turn_silence_ms: u32,
@@ -88,7 +134,12 @@ impl Default for AudioState {
             continuous_listen: false,
             wake_word: "sideline".into(),
             mic_level: 0.0,
+            voice_state: VoiceState::Idle,
+            state_detail: String::new(),
+            state_reset_at: None,
             follow_up_until: None,
+            follow_up_window_ms: DEFAULT_FOLLOW_UP_WINDOW_MS,
+            queued_utterances: 0,
             stt: SttConfig::default(),
             tts: TtsConfig::default(),
             turn_silence_ms: 820,
@@ -120,12 +171,105 @@ impl AudioService {
     }
 
     pub fn set_callbacks(&self, on_query: UtteranceCallback, on_pill: PillLevelCallback) {
-        *self.on_query.lock().unwrap() = Some(on_query);
-        *self.on_pill.lock().unwrap() = Some(on_pill);
+        *lock_unpoisoned(&self.on_query) = Some(on_query);
+        *lock_unpoisoned(&self.on_pill) = Some(on_pill);
+    }
+
+    fn emit_pill(&self, state: VoiceState, text: &str, level: f32) {
+        if let Some(pill) = lock_unpoisoned(&self.on_pill).clone() {
+            pill(state.pill_state(), text, level);
+        }
+    }
+
+    fn transition_state(
+        &self,
+        state: VoiceState,
+        detail: impl Into<String>,
+        level: f32,
+        reset_after: Option<Duration>,
+    ) {
+        let detail = detail.into();
+        {
+            let mut st = lock_unpoisoned(&self.inner);
+            st.voice_state = state;
+            st.state_detail = detail.clone();
+            st.state_reset_at = reset_after.map(|d| Instant::now() + d);
+        }
+        self.emit_pill(state, &detail, level);
+    }
+
+    pub fn mark_processing(&self, detail: &str) {
+        self.transition_state(VoiceState::Processing, detail, 0.38, None);
+    }
+
+    pub fn mark_idle(&self) {
+        self.transition_state(VoiceState::Idle, "", 0.0, None);
+    }
+
+    pub fn mark_timeout(&self, detail: &str) {
+        lock_unpoisoned(&self.inner).follow_up_until = None;
+        self.transition_state(
+            VoiceState::Timeout,
+            detail,
+            0.25,
+            Some(Duration::from_millis(TIMEOUT_BANNER_MS)),
+        );
+    }
+
+    pub fn mark_failed(&self, detail: &str) {
+        {
+            let mut st = lock_unpoisoned(&self.inner);
+            st.follow_up_until = None;
+            st.last_error = Some(detail.to_string());
+        }
+        self.transition_state(
+            VoiceState::Failed,
+            detail,
+            0.25,
+            Some(Duration::from_millis(FAILED_BANNER_MS)),
+        );
+    }
+
+    /// Advances deadline-based state transitions (`WakeArmed`/`Listening` -> `Timeout`,
+    /// and terminal `Timeout`/`Failed`/`Cancelled` banners -> `Idle`).
+    pub fn tick(&self, now: Instant) {
+        let next = {
+            let mut st = lock_unpoisoned(&self.inner);
+            match st.voice_state {
+                VoiceState::WakeArmed | VoiceState::Listening => {
+                    if st.queued_utterances == 0
+                        && st.follow_up_until.is_some_and(|t| now >= t)
+                    {
+                        st.follow_up_until = None;
+                        st.voice_state = VoiceState::Timeout;
+                        st.state_detail = "Listening timed out".into();
+                        st.state_reset_at = Some(now + Duration::from_millis(TIMEOUT_BANNER_MS));
+                        Some((VoiceState::Timeout, st.state_detail.clone(), 0.22))
+                    } else {
+                        None
+                    }
+                }
+                VoiceState::Timeout | VoiceState::Failed | VoiceState::Cancelled => {
+                    if st.state_reset_at.is_some_and(|t| now >= t) {
+                        st.voice_state = VoiceState::Idle;
+                        st.state_detail.clear();
+                        st.state_reset_at = None;
+                        Some((VoiceState::Idle, String::new(), 0.0))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some((vs, detail, level)) = next {
+            self.emit_pill(vs, &detail, level);
+        }
     }
 
     pub fn status(&self) -> AudioStatus {
-        let st = self.inner.lock().unwrap();
+        self.tick(Instant::now());
+        let st = lock_unpoisoned(&self.inner);
         let follow = st
             .follow_up_until
             .is_some_and(|t| Instant::now() < t);
@@ -139,16 +283,20 @@ impl AudioService {
             mic_level: st.mic_level,
             speaking: self.speaking.load(Ordering::Relaxed),
             follow_up_active: follow,
+            voice_state: st.voice_state,
+            state_detail: st.state_detail.clone(),
+            queued_utterances: st.queued_utterances,
             stt_url: st.stt.url.clone(),
             tts_mode: st.tts.mode.clone(),
             turn_silence_ms: st.turn_silence_ms,
+            follow_up_window_ms: st.follow_up_window_ms,
             transcript_count: st.transcripts.entries.len(),
             last_error: st.last_error.clone(),
         }
     }
 
     pub fn apply_config(&self, patch: AudioConfigPatch) -> Value {
-        let mut st = self.inner.lock().unwrap();
+        let mut st = lock_unpoisoned(&self.inner);
         if let Some(v) = patch.enabled {
             st.enabled = v;
         }
@@ -191,76 +339,122 @@ impl AudioService {
         if let Some(v) = patch.turn_silence_ms {
             st.turn_silence_ms = v.clamp(300, 2500);
         }
+        if let Some(v) = patch.follow_up_window_ms {
+            st.follow_up_window_ms = v.clamp(500, 60_000);
+        }
         drop(st);
         json!({ "ok": true, "audio": self.status() })
     }
 
-    /// Instant `< 50 ms` barge-in cutoff for any in-progress TTS playback.
+    /// Instant `< 50 ms` barge-in cutoff for any in-progress TTS playback or armed listening window.
     pub fn barge_in(&self) {
         self.cancel_tts.store(true, Ordering::Release);
+        let was_active = {
+            let mut st = lock_unpoisoned(&self.inner);
+            let active = self.speaking.load(Ordering::Relaxed)
+                || matches!(
+                    st.voice_state,
+                    VoiceState::WakeArmed
+                        | VoiceState::Listening
+                        | VoiceState::Speaking
+                        | VoiceState::Processing
+                );
+            st.follow_up_until = None;
+            active
+        };
+        if was_active {
+            self.transition_state(
+                VoiceState::Cancelled,
+                "Cancelled",
+                0.20,
+                Some(Duration::from_millis(CANCELLED_BANNER_MS)),
+            );
+        }
     }
 
-    pub fn open_follow_up_window(&self, secs: u64) {
-        self.inner.lock().unwrap().follow_up_until =
-            Some(Instant::now() + Duration::from_secs(secs));
+    pub fn open_follow_up_window_ms(&self, ms: u64) {
+        lock_unpoisoned(&self.inner).follow_up_until =
+            Some(Instant::now() + Duration::from_millis(ms.max(100)));
+    }
+
+    pub fn tts_is_audible(&self) -> bool {
+        lock_unpoisoned(&self.inner).tts.mode != "visual_only"
     }
 
     pub fn speak_async(self: &Arc<Self>, text: String) {
         let svc = Arc::clone(self);
         self.cancel_tts.store(false, Ordering::Release);
+        let cfg = lock_unpoisoned(&self.inner).tts.clone();
+        if cfg.mode == "visual_only" {
+            self.mark_idle();
+            return;
+        }
+        self.transition_state(VoiceState::Speaking, "Speaking...", 0.72, None);
         std::thread::spawn(move || {
-            let cfg = svc.inner.lock().unwrap().tts.clone();
-            if cfg.mode == "visual_only" {
-                return;
-            }
             svc.speaking.store(true, Ordering::Relaxed);
-            let _ = speak_text(&cfg, &text, &svc.cancel_tts);
+            let res = speak_text(&cfg, &text, &svc.cancel_tts);
             svc.speaking.store(false, Ordering::Relaxed);
+            if svc.cancel_tts.load(Ordering::Acquire) {
+                svc.transition_state(
+                    VoiceState::Cancelled,
+                    "Speech interrupted",
+                    0.20,
+                    Some(Duration::from_millis(CANCELLED_BANNER_MS)),
+                );
+            } else if let Err(e) = res {
+                svc.mark_failed(&format!("TTS failed: {e}"));
+            } else {
+                svc.mark_idle();
+            }
         });
     }
 
     pub fn recent_transcript_prompt(&self, max_chars: usize) -> String {
-        self.inner
-            .lock()
-            .unwrap()
+        lock_unpoisoned(&self.inner)
             .transcripts
             .format_prompt(now_ms(), max_chars)
     }
 
     pub fn wipe_transcripts(&self, last_seconds: Option<u64>) -> usize {
-        self.inner.lock().unwrap().transcripts.wipe(last_seconds, now_ms())
+        lock_unpoisoned(&self.inner)
+            .transcripts
+            .wipe(last_seconds, now_ms())
     }
 
     /// Handles a transcribed utterance from either `"You"` (mic) or `"Speaker"` (system loopback).
     pub fn handle_transcribed_text(&self, speaker: &str, text: &str) -> Option<String> {
+        self.tick(Instant::now());
         let clean = text.trim();
         if clean.is_empty() {
             return None;
         }
-        let (wake, continuous, in_follow_up) = {
-            let mut st = self.inner.lock().unwrap();
+        let (wake, continuous, in_follow_up, window_ms) = {
+            let mut st = lock_unpoisoned(&self.inner);
             st.transcripts.push(speaker, clean, now_ms());
             let follow = st.follow_up_until.is_some_and(|t| Instant::now() < t);
-            (st.wake_word.clone(), st.continuous_listen, follow)
+            (
+                st.wake_word.clone(),
+                st.continuous_listen,
+                follow,
+                st.follow_up_window_ms,
+            )
         };
 
         if speaker == "Speaker" {
             // Remote meeting/lecture audio goes into rolling transcript (and triggers callback in continuous meeting mode)
             if continuous
-                && let Some(cb) = self.on_query.lock().unwrap().clone() {
+                && let Some(cb) = lock_unpoisoned(&self.on_query).clone() {
                     cb("Speaker".into(), clean.to_string());
                 }
             return None;
         }
 
-        // Mic utterance: trigger on wake word OR active 15s follow-up window OR continuous mode
+        // Mic utterance: trigger on wake word OR active follow-up window OR continuous mode
         let query = if let Some(rest) = match_wake_word(clean, &wake) {
             if rest.is_empty() {
-                // Bare "Sideline" -> open follow-up window & light up pill!
-                self.open_follow_up_window(15);
-                if let Some(pill) = self.on_pill.lock().unwrap().clone() {
-                    pill("listening", "Listening...", 0.45);
-                }
+                // Bare "Sideline" -> arm follow-up window & show Listening pill with automatic timeout!
+                self.open_follow_up_window_ms(window_ms);
+                self.transition_state(VoiceState::WakeArmed, "Listening...", 0.45, None);
                 return Some(String::new());
             }
             Some(rest)
@@ -271,12 +465,59 @@ impl AudioService {
         };
 
         if let Some(ref q) = query {
-            self.open_follow_up_window(15);
-            if let Some(cb) = self.on_query.lock().unwrap().clone() {
+            self.open_follow_up_window_ms(window_ms);
+            self.transition_state(VoiceState::Processing, "Thinking...", 0.38, None);
+            if let Some(cb) = lock_unpoisoned(&self.on_query).clone() {
                 cb("You".into(), q.clone());
             }
         }
         query
+    }
+
+    /// Processes an STT outcome from the ordered FIFO mic queue, ensuring STT errors
+    /// never leave the assistant stuck in `WakeArmed` / `Listening`.
+    pub fn handle_mic_stt_result(&self, res: Result<String, String>) -> Option<String> {
+        match res {
+            Ok(txt) if !txt.trim().is_empty() => {
+                lock_unpoisoned(&self.inner).last_error = None;
+                self.handle_transcribed_text("You", &txt)
+            }
+            Ok(_) => {
+                self.tick(Instant::now());
+                None
+            }
+            Err(e) => {
+                let armed = {
+                    let mut st = lock_unpoisoned(&self.inner);
+                    st.last_error = Some(e.clone());
+                    matches!(st.voice_state, VoiceState::WakeArmed | VoiceState::Listening)
+                };
+                if armed {
+                    self.mark_failed("Speech recognition failed");
+                }
+                None
+            }
+        }
+    }
+
+    /// Runs a batch of raw utterances strictly in FIFO order through `transcribe`,
+    /// matching the dedicated single-worker mic STT channel semantics.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn process_mic_queue_fifo<T, F>(&self, items: Vec<T>, mut transcribe: F) -> Vec<Option<String>>
+    where
+        F: FnMut(T) -> Result<String, String>,
+    {
+        lock_unpoisoned(&self.inner).queued_utterances = items.len();
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let res = transcribe(item);
+            {
+                let mut st = lock_unpoisoned(&self.inner);
+                st.queued_utterances = st.queued_utterances.saturating_sub(1);
+            }
+            out.push(self.handle_mic_stt_result(res));
+        }
+        out
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -285,10 +526,45 @@ impl AudioService {
         self.barge_in();
     }
 
-    /// Background audio loop managing WASAPI Mic + optional WASAPI System Loopback streams.
+    /// Background audio loop managing WASAPI Mic + optional WASAPI System Loopback streams
+    /// with ordered per-channel FIFO STT workers (prevents separated wake/question reordering).
     #[cfg(windows)]
     pub fn spawn_worker(self: &Arc<Self>) {
         let svc = Arc::clone(self);
+
+        // Dedicated FIFO Mic STT worker: Utterance 1 ("Sideline") always completes before Utterance 2!
+        let (mic_stt_tx, mic_stt_rx) = std::sync::mpsc::sync_channel::<(SttConfig, Vec<u8>)>(8);
+        let svc_mic_stt = Arc::clone(&svc);
+        std::thread::spawn(move || {
+            while let Ok((cfg, wav)) = mic_stt_rx.recv() {
+                if svc_mic_stt.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let res = transcribe_wav(&cfg, &wav);
+                {
+                    let mut st = lock_unpoisoned(&svc_mic_stt.inner);
+                    st.queued_utterances = st.queued_utterances.saturating_sub(1);
+                }
+                svc_mic_stt.handle_mic_stt_result(res);
+            }
+        });
+
+        // Dedicated FIFO Loopback STT worker (isolated so remote audio never stalls mic wake/question)
+        let (lb_stt_tx, lb_stt_rx) = std::sync::mpsc::sync_channel::<(SttConfig, Vec<u8>)>(8);
+        let svc_lb_stt = Arc::clone(&svc);
+        std::thread::spawn(move || {
+            while let Ok((cfg, wav)) = lb_stt_rx.recv() {
+                if svc_lb_stt.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Ok(txt) = transcribe_wav(&cfg, &wav)
+                    && !txt.trim().is_empty()
+                {
+                    svc_lb_stt.handle_transcribed_text("Speaker", &txt);
+                }
+            }
+        });
+
         std::thread::spawn(move || {
             let mut mic_stream: Option<cpal::Stream> = None;
             let mut mic_rx: Option<std::sync::mpsc::Receiver<Vec<i16>>> = None;
@@ -299,8 +575,10 @@ impl AudioService {
             let mut lb_vad = VadTracker::new(950);
 
             while !svc.stop.load(Ordering::Relaxed) {
+                svc.tick(Instant::now());
+
                 let (enabled, lb_enabled, turn_ms, stt_cfg) = {
-                    let st = svc.inner.lock().unwrap();
+                    let st = lock_unpoisoned(&svc.inner);
                     (st.enabled, st.loopback_enabled, st.turn_silence_ms, st.stt.clone())
                 };
                 mic_vad.set_turn_silence_ms(turn_ms);
@@ -312,19 +590,19 @@ impl AudioService {
                         Ok(s) => {
                             mic_stream = Some(s);
                             mic_rx = Some(rx);
-                            let mut st = svc.inner.lock().unwrap();
+                            let mut st = lock_unpoisoned(&svc.inner);
                             st.mic_active = true;
                             st.last_error = None;
                         }
                         Err(e) => {
-                            svc.inner.lock().unwrap().last_error = Some(e);
+                            lock_unpoisoned(&svc.inner).last_error = Some(e);
                             std::thread::sleep(Duration::from_millis(800));
                         }
                     }
                 } else if !enabled && mic_stream.is_some() {
                     mic_stream = None;
                     mic_rx = None;
-                    let mut st = svc.inner.lock().unwrap();
+                    let mut st = lock_unpoisoned(&svc.inner);
                     st.mic_active = false;
                     st.mic_level = 0.0;
                 }
@@ -336,16 +614,16 @@ impl AudioService {
                         Ok(s) => {
                             lb_stream = Some(s);
                             lb_rx = Some(rx);
-                            svc.inner.lock().unwrap().loopback_active = true;
+                            lock_unpoisoned(&svc.inner).loopback_active = true;
                         }
                         Err(e) => {
-                            svc.inner.lock().unwrap().last_error = Some(e);
+                            lock_unpoisoned(&svc.inner).last_error = Some(e);
                         }
                     }
                 } else if (!enabled || !lb_enabled) && lb_stream.is_some() {
                     lb_stream = None;
                     lb_rx = None;
-                    svc.inner.lock().unwrap().loopback_active = false;
+                    lock_unpoisoned(&svc.inner).loopback_active = false;
                 }
 
                 if !enabled {
@@ -361,25 +639,37 @@ impl AudioService {
                                 VadEvent::SpeechStart => {
                                     if svc.speaking.load(Ordering::Relaxed) {
                                         svc.barge_in();
+                                    } else {
+                                        let was_armed = {
+                                            let mut st = lock_unpoisoned(&svc.inner);
+                                            if st.voice_state == VoiceState::WakeArmed {
+                                                let wms = st.follow_up_window_ms;
+                                                st.voice_state = VoiceState::Listening;
+                                                st.state_detail = "Listening...".into();
+                                                st.follow_up_until =
+                                                    Some(Instant::now() + Duration::from_millis(wms));
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        };
+                                        if was_armed {
+                                            svc.emit_pill(VoiceState::Listening, "Listening...", 0.65);
+                                        }
                                     }
                                 }
                                 VadEvent::UtteranceReady(utt) => {
                                     let wav = encode_wav_16k_mono(&utt);
-                                    let svc_c = Arc::clone(&svc);
-                                    let cfg_c = stt_cfg.clone();
-                                    std::thread::spawn(move || match transcribe_wav(&cfg_c, &wav) {
-                                        Ok(txt) if !txt.is_empty() => {
-                                            svc_c.handle_transcribed_text("You", &txt);
-                                        }
-                                        Ok(_) => {}
-                                        Err(e) => {
-                                            svc_c.inner.lock().unwrap().last_error = Some(e);
-                                        }
-                                    });
+                                    if mic_stt_tx.try_send((stt_cfg.clone(), wav)).is_ok() {
+                                        lock_unpoisoned(&svc.inner).queued_utterances += 1;
+                                    } else {
+                                        lock_unpoisoned(&svc.inner).last_error =
+                                            Some("Mic STT queue full; utterance dropped".into());
+                                    }
                                 }
                             }
                         }
-                        svc.inner.lock().unwrap().mic_level = mic_vad.last_level;
+                        lock_unpoisoned(&svc.inner).mic_level = mic_vad.last_level;
                     }
                 }
 
@@ -389,15 +679,7 @@ impl AudioService {
                         for ev in lb_vad.push_samples(&pcm) {
                             if let VadEvent::UtteranceReady(utt) = ev {
                                 let wav = encode_wav_16k_mono(&utt);
-                                let svc_c = Arc::clone(&svc);
-                                let cfg_c = stt_cfg.clone();
-                                std::thread::spawn(move || {
-                                    if let Ok(txt) = transcribe_wav(&cfg_c, &wav)
-                                        && !txt.is_empty()
-                                    {
-                                        svc_c.handle_transcribed_text("Speaker", &txt);
-                                    }
-                                });
+                                let _ = lb_stt_tx.try_send((stt_cfg.clone(), wav));
                             }
                         }
                     }
@@ -406,5 +688,98 @@ impl AudioService {
                 std::thread::sleep(Duration::from_millis(18));
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn separated_wake_word_and_question_succeed_over_20_fifo_trials() {
+        let svc = AudioService::new();
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cap_c = Arc::clone(&captured);
+        let pills = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let pills_c = Arc::clone(&pills);
+        svc.set_callbacks(
+            Arc::new(move |speaker, q| {
+                if speaker == "You" {
+                    lock_unpoisoned(&cap_c).push(q);
+                }
+            }),
+            Arc::new(move |st, txt, _| {
+                lock_unpoisoned(&pills_c).push((st.to_string(), txt.to_string()));
+            }),
+        );
+
+        // 20 separated-wake smoke trials: Utterance 1 ("Sideline") followed by Utterance 2 (question),
+        // even when Utterance 1 simulates slower STT turnaround than Utterance 2.
+        for i in 0..20 {
+            svc.mark_idle();
+            lock_unpoisoned(&svc.inner).follow_up_until = None;
+            let expected = format!("question number {i}");
+            let res = svc.process_mic_queue_fifo(
+                vec![("Sideline", 5u64), (expected.as_str(), 0u64)],
+                |(txt, delay_ms)| {
+                    if delay_ms > 0 {
+                        std::thread::sleep(Duration::from_millis(delay_ms));
+                    }
+                    Ok(txt.to_string())
+                },
+            );
+            assert_eq!(res[0].as_deref(), Some(""));
+            assert_eq!(res[1].as_deref(), Some(expected.as_str()));
+            assert_eq!(svc.status().voice_state, VoiceState::Processing);
+        }
+        assert_eq!(lock_unpoisoned(&captured).len(), 20);
+        assert_eq!(svc.status().queued_utterances, 0);
+    }
+
+    #[test]
+    fn bare_wake_times_out_recovers_on_stt_error_and_cancels_on_barge_in() {
+        let svc = AudioService::new();
+        let pills = Arc::new(Mutex::new(Vec::<String>::new()));
+        let pills_c = Arc::clone(&pills);
+        svc.set_callbacks(
+            Arc::new(|_, _| {}),
+            Arc::new(move |st, _, _| lock_unpoisoned(&pills_c).push(st.to_string())),
+        );
+
+        // 1. Bare wake -> WakeArmed -> deadline passes -> Timeout -> reset -> Idle
+        svc.apply_config(AudioConfigPatch {
+            follow_up_window_ms: Some(500),
+            ..Default::default()
+        });
+        assert_eq!(svc.handle_transcribed_text("You", "Sideline"), Some(String::new()));
+        assert_eq!(svc.status().voice_state, VoiceState::WakeArmed);
+
+        let after_deadline = Instant::now() + Duration::from_millis(600);
+        svc.tick(after_deadline);
+        assert_eq!(lock_unpoisoned(&svc.inner).voice_state, VoiceState::Timeout);
+
+        svc.tick(after_deadline + Duration::from_millis(TIMEOUT_BANNER_MS + 100));
+        assert_eq!(lock_unpoisoned(&svc.inner).voice_state, VoiceState::Idle);
+
+        // 2. Armed wake + STT error -> Failed (never stuck in Listening) -> Idle
+        assert_eq!(svc.handle_transcribed_text("You", "Sideline"), Some(String::new()));
+        assert_eq!(svc.handle_mic_stt_result(Err("502 bad gateway".into())), None);
+        assert_eq!(lock_unpoisoned(&svc.inner).voice_state, VoiceState::Failed);
+        assert!(lock_unpoisoned(&svc.inner).follow_up_until.is_none());
+        svc.tick(Instant::now() + Duration::from_millis(FAILED_BANNER_MS + 100));
+        assert_eq!(lock_unpoisoned(&svc.inner).voice_state, VoiceState::Idle);
+
+        // 3. Armed wake + barge_in -> Cancelled -> Idle
+        assert_eq!(svc.handle_transcribed_text("You", "Sideline"), Some(String::new()));
+        svc.barge_in();
+        assert_eq!(lock_unpoisoned(&svc.inner).voice_state, VoiceState::Cancelled);
+        svc.tick(Instant::now() + Duration::from_millis(CANCELLED_BANNER_MS + 100));
+        assert_eq!(lock_unpoisoned(&svc.inner).voice_state, VoiceState::Idle);
+
+        let log = lock_unpoisoned(&pills);
+        assert!(log.iter().any(|s| s == "listening"));
+        assert!(log.iter().any(|s| s == "timeout"));
+        assert!(log.iter().any(|s| s == "failed"));
+        assert!(log.iter().any(|s| s == "cancelled"));
     }
 }

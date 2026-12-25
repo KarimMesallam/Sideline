@@ -90,16 +90,35 @@ def intersect_area(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -
 
 
 class SidelineClient:
-    def __init__(self, base: str):
+    def __init__(self, base: str, port: int):
         self.base = base.rstrip("/")
+        self.port = port
+        self.token: str | None = None
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
+    def load_token(self) -> str | None:
+        for env_key in ("LOCALAPPDATA", "APPDATA"):
+            base = os.environ.get(env_key)
+            if base:
+                p = Path(base) / "sideline" / f"session-{self.port}.token"
+                if p.exists():
+                    self.token = p.read_text(encoding="utf-8").strip()
+                    return self.token
+        return self.token
+
     def req(self, method: str, path: str, body: dict | None = None, timeout: int = 6) -> dict:
+        if not self.token:
+            self.load_token()
         data = json.dumps(body).encode("utf-8") if body is not None else None
+        headers: dict[str, str] = {}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        if self.token:
+            headers["X-Sideline-Token"] = self.token
         r = urllib.request.Request(
             self.base + path,
             data=data,
-            headers={"Content-Type": "application/json"} if data is not None else {},
+            headers=headers,
             method=method,
         )
         return json.loads(self.opener.open(r, timeout=timeout).read().decode("utf-8"))
@@ -217,7 +236,7 @@ def main() -> int:
 
     t_boot = time.perf_counter()
     daemon = subprocess.Popen([str(exe), "serve", "--port", str(port)], cwd=str(exe.parent))
-    client = SidelineClient(f"http://127.0.0.1:{port}")
+    client = SidelineClient(f"http://127.0.0.1:{port}", port)
 
     deadline = time.monotonic() + 6.0
     health = None
@@ -234,9 +253,25 @@ def main() -> int:
 
     app = QApplication(sys.argv)
     try:
-        # Check 0: /settings HTML + full system font enumeration + capture privacy toggle
-        html = client.opener.open(f"http://127.0.0.1:{port}/settings", timeout=3).read().decode("utf-8")
+        # Check 0: /settings HTML + loopback Origin/Token security + full system font enumeration + capture privacy toggle
+        # 0a: Unauthenticated API must return 401 with zero Access-Control-Allow-Origin; foreign Origin -> 403
+        for sec_path, sec_hdrs, expected_code in [
+            ("/context/frame", {}, 401),
+            ("/health", {"Origin": "https://evil.example", "X-Sideline-Token": client.token or ""}, 403),
+            ("/settings", {"Sec-Fetch-Site": "cross-site"}, 403),
+        ]:
+            try:
+                client.opener.open(urllib.request.Request(f"http://127.0.0.1:{port}{sec_path}", headers=sec_hdrs), timeout=3)
+                raise AssertionError(f"Expected HTTP {expected_code} for {sec_path} with {sec_hdrs}")
+            except urllib.error.HTTPError as he:
+                assert he.code == expected_code, f"Expected {expected_code}, got {he.code} for {sec_path}"
+                assert "access-control-allow-origin" not in {k.lower() for k in he.headers.keys()}, "Wildcard CORS header leaked!"
+
+        settings_resp = client.opener.open(f"http://127.0.0.1:{port}/settings", timeout=3)
+        assert settings_resp.headers.get("X-Frame-Options") == "DENY"
+        html = settings_resp.read().decode("utf-8")
         assert "Sideline" in html and "Status Pill Demo" in html and "font_search" in html
+        assert client.token and client.token in html, "Expected per-boot session token injected into /settings"
         fonts = client.fonts()
         assert len(fonts) >= 20 and any(f.lower() == "segoe ui" for f in fonts), f"Expected full Windows fonts, got {len(fonts)}"
         # Temporarily disable exclude_from_capture so QGuiApplication can visually capture the overlay renders
@@ -251,7 +286,7 @@ def main() -> int:
             pulse_enabled=True,
         )
         assert cfg_res["config"]["exclude_from_capture"] is False
-        print(f"PASS check0_settings_and_fonts: /settings={len(html)}B installed_fonts={len(fonts)}")
+        print(f"PASS check0_security_settings_and_fonts: auth=401/403_locked /settings={len(html)}B installed_fonts={len(fonts)}")
 
         # Check 0b: Configurable Quick Ask shortcut + real Win32 OS conflict detection!
         # Register a temporary conflicting hotkey (Ctrl+Alt+Shift+F11) on this test process,
@@ -455,6 +490,34 @@ def main() -> int:
         assert sc4_res["hl-a"]["visible"] is True, f"Expected visible after restore, got {sc4_res['hl-a']}"
         print("PASS check4_minimize_restore: ok")
 
+        # Check 4b: Live 50-cycle Minimize -> Maximize -> Restore stress test (zero panics / daemon stays healthy)
+        SW_MAXIMIZE = 3
+        for _ in range(50):
+            user32.ShowWindow(wt.HWND(hwnd), SW_MINIMIZE)
+            user32.ShowWindow(wt.HWND(hwnd), SW_MAXIMIZE)
+            user32.ShowWindow(wt.HWND(hwnd), SW_RESTORE)
+        _pump(app, 350)
+        assert client.health()["status"] == "ok"
+        sc4b = {it["id"]: it for it in client.scene()["items"]}
+        assert sc4b["hl-a"]["visible"] is True, f"Expected visible after 50 min/max cycles, got {sc4b['hl-a']}"
+        print("PASS check4b_minmax_50_cycle_stress: 50 live min->max->restore cycles, 0 panics")
+
+        # Check 4c: Live Windows 11 Task View window/app inventory includes minimized window + grouped apps (never truncated to 8)
+        user32.ShowWindow(wt.HWND(hwnd), SW_MINIMIZE)
+        _pump(app, 250)
+        win_resp = client.req("GET", "/windows")
+        inv = win_resp["inventory"]
+        assert inv["total_windows"] >= 1 and inv["total_apps"] >= 1, f"Unexpected inventory: {inv}"
+        assert any(w["hwnd"] == hwnd and w["minimized"] is True for w in inv["windows"]), (
+            "Task View inventory missed our minimized controlled window!"
+        )
+        user32.ShowWindow(wt.HWND(hwnd), SW_RESTORE)
+        _pump(app, 200)
+        print(
+            f"PASS check4c_task_view_inventory: total_windows={inv['total_windows']} total_apps={inv['total_apps']} "
+            f"minimized={inv['minimized_windows']} other_desktop={inv['other_desktop_windows']} uipi={inv['uipi_blocked_windows']}"
+        )
+
         # Check 5: Close auto-cleanup
         win.close()
         win.deleteLater()
@@ -603,9 +666,23 @@ def main() -> int:
         assert w_res["sense"]["keyframes"] == 0 and w_res["sense"]["ram_bytes"] == 0
         print(f"PASS check11_dxgi_sense_and_wipe: frame={frame_res['width']}x{frame_res['height']} ({frame_res['bytes']}B JPEG), timeline_len={len(ctx_res['timeline_text'])}, wipe=0B")
 
-        # Check 12: Phase 2 Audio Wake-Word & Dual-Speaker Transcript + Phase 3 Modes + Auto-Discovery + Live Glimmer 512K Vision Q&A!
+        # Check 12: Phase 2 Audio Wake-Word State Machine & Dual-Speaker Transcript + Phase 3 Modes + Auto-Discovery + Live Glimmer 512K Vision Q&A!
         tu = client.req("POST", "/audio/test_utterance", {"speaker": "Speaker", "text": "Can we ship Sideline today?"})
         assert tu["audio"]["transcript_count"] >= 1
+        # Verify bare wake -> wake_armed -> timeout -> idle (never stuck on Listening!)
+        client.req("POST", "/audio/config", {"follow_up_window_ms": 500})
+        wk = client.req("POST", "/audio/test_utterance", {"speaker": "You", "text": "Sideline"})
+        assert wk["audio"]["voice_state"] == "wake_armed"
+        time.sleep(0.65)
+        st_to = client.req("GET", "/audio/status")["audio"]
+        assert st_to["voice_state"] in ("timeout", "idle"), f"Expected timeout/idle after deadline, got {st_to}"
+        # Verify barge-in cancels armed wake cleanly
+        client.req("POST", "/audio/config", {"follow_up_window_ms": 15000})
+        client.req("POST", "/audio/test_utterance", {"speaker": "You", "text": "Sideline"})
+        client.req("POST", "/audio/barge_in", {})
+        st_can = client.req("GET", "/audio/status")["audio"]
+        assert st_can["voice_state"] in ("cancelled", "idle") and st_can["follow_up_active"] is False
+        print("PASS check12a_voice_state_machine: wake_armed->timeout & barge_in->cancelled verified")
         # Switch to Meeting Copilot and verify hard invariants (visual_only + exclude_from_capture + loopback_enabled)
         m_meet = client.req("POST", "/modes/active", {"id": "meeting"})
         assert m_meet["active_mode"]["id"] == "meeting"

@@ -624,22 +624,24 @@ impl OverlayState {
         let eff_sz = self.screen_adapted_font(wa);
         let screen_cap_w = Self::screen_cap_width(wa);
         let title_first = req.title.unwrap_or_default();
-        let max_bubble_w = (self.cfg.max_card_width + 40).min(screen_cap_w);
+        let max_bubble_w = (self.cfg.max_card_width + 40).min(screen_cap_w).max(64);
         let stack_width = if let Some(w) = req.width {
-            w.clamp(64, screen_cap_w)
+            w.clamp(64, screen_cap_w.max(64))
         } else if let Some(anchor) = self.threads.get(&thread) {
             let mut max_w = anchor.width.min(max_bubble_w);
             for m in &msgs {
                 max_w = max_w.max(self.measure_card_at("", m, "bubble", None, eff_sz, wa, plat).0);
             }
-            max_w.clamp(Self::compact_min_width("bubble", "", eff_sz), max_bubble_w)
+            let min_bw = Self::compact_min_width("bubble", "", eff_sz).min(max_bubble_w);
+            max_w.clamp(min_bw, max_bubble_w)
         } else {
-            let mut max_w = Self::compact_min_width("bubble", &title_first, eff_sz);
+            let min_bw = Self::compact_min_width("bubble", &title_first, eff_sz).min(max_bubble_w);
+            let mut max_w = min_bw;
             for (i, m) in msgs.iter().enumerate() {
                 let t = if i == 0 { title_first.as_str() } else { "" };
                 max_w = max_w.max(self.measure_card_at(t, m, "bubble", None, eff_sz, wa, plat).0);
             }
-            max_w.clamp(Self::compact_min_width("bubble", &title_first, eff_sz), max_bubble_w)
+            max_w.clamp(min_bw, max_bubble_w)
         };
 
         // Pick & lock quiet screen zone on brand-new thread
@@ -1130,8 +1132,8 @@ impl OverlayState {
                     explicit_width: None,
                     position: "auto".into(),
                 });
-                let screen_cap_w = Self::screen_cap_width(wa_default);
-                let max_bubble_w = (self.cfg.max_card_width + 40).min(screen_cap_w);
+                let screen_cap_w = Self::screen_cap_width(wa_default).max(64);
+                let max_bubble_w = (self.cfg.max_card_width + 40).min(screen_cap_w).max(64);
                 let max_stack_h = ((wa_default.h as f32) * 0.78) as i32;
 
                 // Adapt font size & live content-fitted width so the stack responds immediately to
@@ -1388,7 +1390,9 @@ impl OverlayState {
             }
 
             // --- Window-anchored mode ---
-            let hwnd = ann.hwnd.unwrap();
+            let Some(hwnd) = ann.hwnd else {
+                continue;
+            };
             let winfo = win_cache
                 .entry(hwnd)
                 .or_insert_with(|| plat.window_info(hwnd))
@@ -1398,14 +1402,16 @@ impl OverlayState {
                 continue;
             }
             let wr = winfo.rect;
+            let degenerate_min = wr.w <= 0 || wr.h <= 0 || wr.x <= -30_000 || wr.y <= -30_000;
             let target_rect = Rect::new(
-                wr.x + ann.rel_target.x,
-                wr.y + ann.rel_target.y,
-                ann.rel_target.w,
-                ann.rel_target.h,
+                wr.x.saturating_add(ann.rel_target.x),
+                wr.y.saturating_add(ann.rel_target.y),
+                ann.rel_target.w.max(1),
+                ann.rel_target.h.max(1),
             );
 
-            if !winfo.visible || winfo.minimized {
+            if !winfo.visible || winfo.minimized || degenerate_min {
+                ann.locked_focal = None;
                 solved.push(SolvedItem {
                     ann_id: ann.id.clone(),
                     kind: ann.kind.clone(),
@@ -1426,7 +1432,7 @@ impl OverlayState {
                     anim_card: ann.anim_card,
                     visible: false,
                     occluded: false,
-                    minimized: winfo.minimized,
+                    minimized: winfo.minimized || degenerate_min,
                     revealed_chars: rev,
                     effective_font_size: eff_sz,
                     centered: false,
@@ -1568,16 +1574,17 @@ impl OverlayState {
             }
         }
         for (wa, indices) in by_monitor {
-            if indices.len() <= 1 {
+            let valid: Vec<(usize, Rect)> = indices
+                .into_iter()
+                .filter_map(|i| solved[i].placement.as_ref().map(|p| (i, p.card_rect)))
+                .collect();
+            if valid.len() <= 1 {
                 continue;
             }
-            let raw_cards: Vec<Rect> = indices
-                .iter()
-                .map(|&i| solved[i].placement.as_ref().unwrap().card_rect)
-                .collect();
-            let all_targets: Vec<Rect> = indices.iter().map(|&i| solved[i].target_rect).collect();
+            let raw_cards: Vec<Rect> = valid.iter().map(|&(_, r)| r).collect();
+            let all_targets: Vec<Rect> = valid.iter().map(|&(i, _)| solved[i].target_rect).collect();
             let relaxed = resolve_card_overlaps(&raw_cards, &all_targets, wa, gutter, 12, 24);
-            for (idx_pos, &si) in indices.iter().enumerate() {
+            for (idx_pos, &(si, _)) in valid.iter().enumerate() {
                 let new_r = relaxed[idx_pos];
                 let item = &mut solved[si];
                 if let Some(ref mut pl) = item.placement
@@ -2395,5 +2402,74 @@ mod tests {
         let cr_grew = grew["card_rect"].as_array().unwrap();
         assert!(cr_grew[2].as_i64().unwrap() > w_short && cr_grew[2].as_i64().unwrap() <= 560);
         assert_eq!(grew["centered"], false);
+    }
+
+    #[test]
+    fn fifty_cycle_minimize_maximize_and_degenerate_rect_stress_has_zero_panics() {
+        let p = std::env::temp_dir().join(format!("so-minmax-50-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let plat = MockPlatform::new(Rect::new(400, 200, 700, 500));
+        let mut st = OverlayState::new(p);
+        st.upsert(
+            PointRequest {
+                id: Some("mm-1".into()),
+                hwnd: Some(42),
+                target_rect: Some([480, 260, 140, 36]),
+                text: Some("Anchored callout across minimize/maximize cycles.".into()),
+                ..Default::default()
+            },
+            &plat,
+        )
+        .unwrap();
+        st.say(
+            SayRequest {
+                thread: Some("mm-bub".into()),
+                text: Some("4.".into()),
+                ..Default::default()
+            },
+            &plat,
+        )
+        .unwrap();
+
+        for i in 0..50 {
+            // Minimized iconic rect (-32000, -32000)
+            *plat.win_rect.lock().unwrap() = if i % 2 == 0 {
+                Rect::new(-32000, -32000, 160, 28)
+            } else {
+                Rect::new(0, 0, 0, 0)
+            };
+            *plat.visible.lock().unwrap() = true; // even if IsWindowVisible transiently true!
+            let sc_min = st.debug_scene(&plat);
+            let it_min = sc_min["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["id"] == "mm-1")
+                .unwrap();
+            assert_eq!(it_min["visible"], false);
+
+            // Maximized full work-area jump
+            *plat.win_rect.lock().unwrap() = Rect::new(0, 0, 1920, 1040);
+            *plat.visible.lock().unwrap() = true;
+            let sc_max = st.debug_scene(&plat);
+            let it_max = sc_max["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["id"] == "mm-1")
+                .unwrap();
+            assert_eq!(it_max["visible"], true);
+
+            // Normal restored rect
+            *plat.win_rect.lock().unwrap() = Rect::new(400, 200, 700, 500);
+            let sc_norm = st.debug_scene(&plat);
+            let it_norm = sc_norm["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["id"] == "mm-1")
+                .unwrap();
+            assert_eq!(it_norm["visible"], true);
+        }
     }
 }

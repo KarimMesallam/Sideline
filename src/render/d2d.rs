@@ -175,6 +175,7 @@ struct D2DRenderer {
 
 impl D2DRenderer {
     fn new(vrect: Rect, font_family: &str, font_size: f32) -> Result<Self, String> {
+        let vrect = Rect::new(vrect.x, vrect.y, vrect.w.max(1), vrect.h.max(1));
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let factory: ID2D1Factory =
@@ -343,6 +344,9 @@ impl D2DRenderer {
         primary_wa: Rect,
         cfg: &VisualConfig,
     ) {
+        if self.vrect.w <= 0 || self.vrect.h <= 0 {
+            return;
+        }
         let bind_rc = RECT {
             left: 0,
             top: 0,
@@ -880,19 +884,23 @@ impl D2DRenderer {
     ) {
         let th = theme_colors(theme);
         let rgb = match status.state.as_str() {
-            "listening" => (56, 189, 248),  // sky
-            "thinking" => (251, 191, 36),   // amber
-            "speaking" => (52, 211, 153),   // emerald
-            "paused" => (248, 113, 113),    // rose
+            "listening" | "wake_armed" => (56, 189, 248), // sky
+            "thinking" | "processing" => (251, 191, 36),  // amber
+            "speaking" => (52, 211, 153),                 // emerald
+            "timeout" | "cancelled" => (251, 191, 36),    // amber
+            "failed" | "paused" => (248, 113, 113),       // rose
             _ => return,
         };
         let label = if !status.text.is_empty() {
             status.text.clone()
         } else {
             match status.state.as_str() {
-                "listening" => "Listening...".into(),
-                "thinking" => "Thinking...".into(),
+                "listening" | "wake_armed" => "Listening...".into(),
+                "thinking" | "processing" => "Thinking...".into(),
                 "speaking" => "Speaking...".into(),
+                "timeout" => "Timed out".into(),
+                "failed" => "Request failed".into(),
+                "cancelled" => "Cancelled".into(),
                 "paused" => "Sideline Paused".into(),
                 _ => String::new(),
             }
@@ -939,7 +947,7 @@ impl D2DRenderer {
             let bx0 = rc.left + 18.0;
             let mid_y = (rc.top + rc.bottom) * 0.5;
             for i in 0..5 {
-                let h = if status.state == "paused" {
+                let h = if matches!(status.state.as_str(), "paused" | "timeout" | "failed" | "cancelled") {
                     4.0
                 } else {
                     let wave = ((t + i as f32 * 0.9).sin() * 0.5 + 0.5) * base_amp;
@@ -1169,9 +1177,9 @@ pub fn run_windows_overlay(port: u16, open_settings: bool) -> Result<(), String>
     }
     .map_err(|e| format!("CreateWindowExW: {e}"))?;
 
-    state.lock().unwrap().self_hwnd = hwnd.0 as isize as i64;
+    state.lock().unwrap_or_else(|e| e.into_inner()).self_hwnd = hwnd.0 as isize as i64;
     let (init_fam, init_font, mut last_exclude, init_sense_mode, mut last_quick_ask_hk) = {
-        let st = state.lock().unwrap();
+        let st = state.lock().unwrap_or_else(|e| e.into_inner());
         (
             st.cfg.font_family.clone(),
             st.cfg.font_size,
@@ -1190,7 +1198,7 @@ pub fn run_windows_overlay(port: u16, open_settings: bool) -> Result<(), String>
     }
     {
         let hk_st = register_quick_ask_hotkey(hwnd, &last_quick_ask_hk);
-        let mut st = state.lock().unwrap();
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         st.quick_ask_hotkey_status = hk_st;
         st.hotkey_gen += 1;
     }
@@ -1263,14 +1271,14 @@ pub fn run_windows_overlay(port: u16, open_settings: bool) -> Result<(), String>
                     let _ = std::process::Command::new("cmd").args(["/C", "start", "", &url]).spawn();
                 }
                 TRAY_CMD_CLEAR => {
-                    let mut st = state.lock().unwrap();
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                     st.clear();
                     st.status.state = "idle".into();
                     st.status.text.clear();
                     DIRTY_FLAG.store(true, Ordering::Relaxed);
                 }
                 TRAY_CMD_PRIVACY => {
-                    let mut st = state.lock().unwrap();
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                     st.cfg.exclude_from_capture = !st.cfg.exclude_from_capture;
                     let _ = st.cfg.save_to(&st.cfg_path);
                     DIRTY_FLAG.store(true, Ordering::Relaxed);
@@ -1306,11 +1314,13 @@ pub fn run_windows_overlay(port: u16, open_settings: bool) -> Result<(), String>
             // WM_TIMER
             let timer_id = msg.wParam.0;
             if timer_id == TIMER_HOUSEKEEPING_ID {
+                // Advance voice listening timeouts & terminal banner resets even when mic is off.
+                audio.tick(Instant::now());
                 // Auto-switch Mode Profile if foreground window matches an app rule (e.g. Zoom -> Meeting Copilot)
-                let active_app = sense.mem.lock().unwrap().active_app.clone();
+                let active_app = sense.mem.lock().unwrap_or_else(|e| e.into_inner()).active_app.clone();
                 if !active_app.is_empty() {
                     let target_mode = {
-                        let g = brain.inner.lock().unwrap();
+                        let g = brain.inner.lock().unwrap_or_else(|e| e.into_inner());
                         g.modes
                             .match_auto_switch(&active_app)
                             .filter(|m| m != &g.modes.active_id)
@@ -1319,7 +1329,7 @@ pub fn run_windows_overlay(port: u16, open_settings: bool) -> Result<(), String>
                         let _ = brain.apply_mode(&m);
                     }
                 }
-                let st = state.lock().unwrap();
+                let st = state.lock().unwrap_or_else(|e| e.into_inner());
                 if !st.annotations.is_empty() || st.status.state != "idle" {
                     DIRTY_FLAG.store(true, Ordering::Relaxed);
                 }
@@ -1328,7 +1338,7 @@ pub fn run_windows_overlay(port: u16, open_settings: bool) -> Result<(), String>
             if timer_id == TIMER_ANIM_ID {
                 let is_dirty = DIRTY_FLAG.swap(false, Ordering::Relaxed);
                 let now = Instant::now();
-                let mut st = state.lock().unwrap();
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                 if st.cfg.exclude_from_capture != last_exclude {
                     last_exclude = st.cfg.exclude_from_capture;
                     apply_capture_affinity(hwnd, last_exclude);
@@ -1365,6 +1375,7 @@ pub fn run_windows_overlay(port: u16, open_settings: bool) -> Result<(), String>
 
     audio.shutdown();
     sense.shutdown();
+    crate::http::remove_session_token(addr.port());
     unsafe {
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_CLEAR_ID);
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_QUICK_ASK_ID);

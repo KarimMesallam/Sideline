@@ -347,6 +347,7 @@ fn cmd_serve(port: u16, args: &[String]) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     println!("[sideline] headless stub listening on http://{addr} (settings: http://{addr}/settings)");
     let _ = rx.recv();
+    http::remove_session_token(addr.port());
     Ok(())
 }
 

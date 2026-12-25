@@ -138,8 +138,8 @@ impl BrainService {
     }
 
     fn set_pill(&self, st: &str, text: &str, level: f32) {
-        let mode_id = self.inner.lock().unwrap().modes.active_id.clone();
-        self.overlay.lock().unwrap().update_status(StatusRequest {
+        let mode_id = self.inner.lock().unwrap_or_else(|e| e.into_inner()).modes.active_id.clone();
+        self.overlay.lock().unwrap_or_else(|e| e.into_inner()).update_status(StatusRequest {
             state: Some(st.into()),
             mode: Some(mode_id),
             text: Some(text.into()),
@@ -150,7 +150,7 @@ impl BrainService {
 
     pub fn status_json(&self) -> Value {
         let proactive_ready = self.can_emit_proactive_whisper(Instant::now());
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut safe_cfg = g.cfg.clone();
         if !safe_cfg.api_key.is_empty() {
             safe_cfg.api_key = "••••••••".into();
@@ -173,7 +173,7 @@ impl BrainService {
     }
 
     pub fn update_config(&self, patch: BrainConfigPatch) -> Value {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(v) = patch.base_url {
             let trimmed = v.trim().to_string();
             if !trimmed.is_empty() {
@@ -215,7 +215,7 @@ impl BrainService {
     /// Switches active Mode Profile and immediately applies all its sensing/audio/privacy invariants!
     pub fn apply_mode(&self, id: &str) -> Result<Value, String> {
         let profile = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let p = g.modes.set_active(id)?;
             let _ = g.modes.save_to(&g.modes_path);
             p
@@ -226,38 +226,38 @@ impl BrainService {
 
     pub fn upsert_mode(&self, profile: ModeProfile) -> Value {
         let saved = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let p = g.modes.upsert_profile(profile);
             let _ = g.modes.save_to(&g.modes_path);
             p
         };
-        if self.inner.lock().unwrap().modes.active_id == saved.id {
+        if self.inner.lock().unwrap_or_else(|e| e.into_inner()).modes.active_id == saved.id {
             self.enforce_profile_invariants(&saved);
         }
         json!({ "ok": true, "profile": saved })
     }
 
     pub fn set_auto_switch(&self, enabled: bool) -> Value {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.modes.auto_switch = enabled;
         let _ = g.modes.save_to(&g.modes_path);
         json!({ "ok": true, "auto_switch": enabled })
     }
 
     pub fn reset_history(&self) -> Value {
-        self.inner.lock().unwrap().history.clear();
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).history.clear();
         json!({ "ok": true })
     }
 
     fn enforce_profile_invariants(&self, p: &ModeProfile) {
         // 1. Sensing mode
-        self.sense.mem.lock().unwrap().mode = SenseMode::from_str_lossy(&p.sense_mode);
+        self.sense.mem.lock().unwrap_or_else(|e| e.into_inner()).mode = SenseMode::from_str_lossy(&p.sense_mode);
         // 2. Capture exclusion invariant (e.g. Meeting Copilot ALWAYS hidden from screen share!)
         if p.force_exclude_from_capture {
-            self.overlay.lock().unwrap().cfg.exclude_from_capture = true;
+            self.overlay.lock().unwrap_or_else(|e| e.into_inner()).cfg.exclude_from_capture = true;
         }
         // 3. Audio input & output invariants
-        let mut au = self.audio.inner.lock().unwrap();
+        let mut au = self.audio.inner.lock().unwrap_or_else(|e| e.into_inner());
         match p.audio_in.as_str() {
             "mic_and_loopback" => {
                 au.loopback_enabled = true;
@@ -286,7 +286,7 @@ impl BrainService {
 
     /// Evaluates whether a `Quiet` proactive whisper is currently permitted by flow protection.
     pub fn can_emit_proactive_whisper(&self, now: Instant) -> bool {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let prof = g.modes.active();
         if prof.proactivity == "off" || g.busy {
             return false;
@@ -294,7 +294,7 @@ impl BrainService {
         if now.saturating_duration_since(g.last_proactive).as_secs() < g.proactive_backoff_secs {
             return false;
         }
-        let sm = self.sense.mem.lock().unwrap().metrics();
+        let sm = self.sense.mem.lock().unwrap_or_else(|e| e.into_inner()).metrics();
         if sm.paused || sm.privacy_blocked || sm.user_idle_ms < 3000 {
             return false;
         }
@@ -314,13 +314,13 @@ impl BrainService {
         }
 
         let (cfg, profile, history) = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.busy = true;
             (g.cfg.clone(), g.modes.active(), g.history.clone())
         };
 
         let preview: String = query.chars().take(42).collect();
-        self.set_pill("thinking", &preview, 0.38);
+        self.audio.mark_processing(&preview);
 
         // Gather rich local context (timeline + audio transcript + fresh clean screenshot)
         let timeline = self
@@ -331,14 +331,13 @@ impl BrainService {
             .unwrap_or("")
             .to_string();
         let transcript = self.audio.recent_transcript_prompt(2500);
-        let self_hwnd = self.overlay.lock().unwrap().self_hwnd;
-        let wins = self.plat.list_visible_windows(self_hwnd);
-        let win_list: String = wins
-            .iter()
-            .take(8)
-            .map(|w| format!("- {} (hwnd={})", w.title, w.hwnd))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let self_hwnd = self.overlay.lock().unwrap_or_else(|e| e.into_inner()).self_hwnd;
+        let win_inventory = self.plat.task_window_inventory(self_hwnd);
+        let win_list = if win_inventory.total_windows > 0 || !win_inventory.uncertainty.is_empty() {
+            win_inventory.format_prompt()
+        } else {
+            String::new()
+        };
 
         let frame_b64 = if req.attach_screen && cfg.include_screen_image {
             let f = self.sense.latest_frame_json(true);
@@ -369,20 +368,24 @@ impl BrainService {
             user_payload.push('\n');
         }
         if !win_list.is_empty() {
-            user_payload.push_str("<open_windows>\n");
             user_payload.push_str(&win_list);
-            user_payload.push_str("\n</open_windows>\n");
+            user_payload.push('\n');
         }
         user_payload.push_str("User question: ");
         user_payload.push_str(&query);
 
         let llm_res = query_brain(&cfg, &system_prompt, &history, &user_payload, frame_b64.as_deref());
-        self.inner.lock().unwrap().busy = false;
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
 
         let (reply, raw_text) = match llm_res {
             Ok(v) => v,
             Err(e) => {
-                self.set_pill("idle", "", 0.0);
+                let low = e.to_ascii_lowercase();
+                if low.contains("timed out") || low.contains("timeout") {
+                    self.audio.mark_timeout("Request timed out");
+                } else {
+                    self.audio.mark_failed("Request failed");
+                }
                 return Err(e);
             }
         };
@@ -398,7 +401,7 @@ impl BrainService {
 
         // Render spatial bubbles + pointers directly in-process (< 1 ms!)
         let reply_seq = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.reply_seq += 1;
             g.reply_seq
         };
@@ -413,7 +416,7 @@ impl BrainService {
 
         // Save concise turn to rolling conversation memory
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.history.push(ChatTurn { role: "user".into(), content: query });
             let summary = if !reply.bubbles.is_empty() {
                 reply.bubbles.join(" ")
@@ -427,15 +430,16 @@ impl BrainService {
             }
         }
 
-        // Speak if active mode allows voice output
+        // Speak if active mode & TTS config allow voice output; otherwise return pill to idle.
         if profile.audio_out != "visual_only"
+            && self.audio.tts_is_audible()
             && let Some(ref spoken) = reply.speak
             && !spoken.trim().is_empty()
         {
-            self.set_pill("speaking", "Speaking...", 0.72);
             self.audio.speak_async(spoken.clone());
+        } else {
+            self.audio.mark_idle();
         }
-        self.set_pill("idle", "", 0.0);
 
         Ok(json!({
             "ok": true,
@@ -456,7 +460,7 @@ impl BrainService {
         ttl_ms: Option<u64>,
         reply_seq: u64,
     ) {
-        let mut st = self.overlay.lock().unwrap();
+        let mut st = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
         if clear_first {
             // Preserve `until_dismissed` items across subsequent requests; replace only transient ones.
             st.clear_for_next_request();
@@ -642,15 +646,15 @@ mod tests {
         let brain = BrainService::new(ov, Arc::new(DummyPlat), Arc::clone(&sense), audio, Arc::new(|| {}));
 
         // User actively typing (idle 500ms < 3000ms) -> blocked!
-        sense.mem.lock().unwrap().user_idle_ms = 500;
+        sense.mem.lock().unwrap_or_else(|e| e.into_inner()).user_idle_ms = 500;
         assert!(!brain.can_emit_proactive_whisper(Instant::now()));
 
         // User paused > 3s -> allowed!
-        sense.mem.lock().unwrap().user_idle_ms = 4000;
+        sense.mem.lock().unwrap_or_else(|e| e.into_inner()).user_idle_ms = 4000;
         assert!(brain.can_emit_proactive_whisper(Instant::now()));
 
         // Privacy blocked (1Password) -> blocked!
-        sense.mem.lock().unwrap().privacy_blocked = true;
+        sense.mem.lock().unwrap_or_else(|e| e.into_inner()).privacy_blocked = true;
         assert!(!brain.can_emit_proactive_whisper(Instant::now()));
     }
 
@@ -734,7 +738,7 @@ mod tests {
             audio,
             Arc::new(|| {}),
         );
-        let ambient = brain.inner.lock().unwrap().modes.active();
+        let ambient = brain.inner.lock().unwrap_or_else(|e| e.into_inner()).modes.active();
 
         // Turn 1: pinned reply (until_dismissed)
         let r1 = SpatialReply {
@@ -763,7 +767,7 @@ mod tests {
             ttl_ms: None,
         };
         brain.render_spatial_reply(&r2, &ambient, true, Retention::UntilNext, None, 2);
-        assert_eq!(ov.lock().unwrap().annotations.len(), 3);
+        assert_eq!(ov.lock().unwrap_or_else(|e| e.into_inner()).annotations.len(), 3);
 
         // Turn 3: timed reply -> replaces Turn 2's until_next, STILL preserves Turn 1's pinned items!
         let r3 = SpatialReply {
@@ -774,7 +778,7 @@ mod tests {
             ttl_ms: None,
         };
         brain.render_spatial_reply(&r3, &ambient, true, Retention::Timed, Some(15_000), 3);
-        let st = ov.lock().unwrap();
+        let st = ov.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(st.annotations.len(), 3);
         assert_eq!(
             st.annotations.iter().filter(|a| a.retention == Retention::UntilDismissed).count(),

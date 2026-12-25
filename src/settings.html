@@ -197,6 +197,15 @@
 </div>
 
 <script>
+const SIDELINE_TOKEN = "__SIDELINE_SESSION_TOKEN__";
+const _origFetch = window.fetch.bind(window);
+window.fetch = (input, init = {}) => {
+  const headers = new Headers(init.headers || {});
+  if (SIDELINE_TOKEN && SIDELINE_TOKEN !== "__SIDELINE_SESSION_" + "TOKEN__") {
+    headers.set("X-Sideline-Token", SIDELINE_TOKEN);
+  }
+  return _origFetch(input, { ...init, headers });
+};
 const $ = id => document.getElementById(id);
 const keys = ["stream_cps","font_size","card_opacity","curve_strength","entrance_ms","gutter","max_card_width"];
 

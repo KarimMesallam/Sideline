@@ -4,7 +4,7 @@
 use crate::audio::{AudioConfigPatch, AudioService};
 use crate::brain::modes::ModeProfile;
 use crate::brain::{AskRequest, BrainConfigPatch, BrainService};
-use crate::config::ConfigPatch;
+use crate::config::{ConfigPatch, VisualConfig};
 use crate::mcp::DaemonTransport;
 use crate::platform::Platform;
 use crate::sense::{SenseModeRequest, SenseService, SenseWipeRequest};
@@ -12,9 +12,148 @@ use crate::state::{AckRequest, OverlayState, PatchRequest, PointRequest, SayRequ
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 const SETTINGS_HTML: &str = include_str!("settings.html");
+const TOKEN_PLACEHOLDER: &str = "__SIDELINE_SESSION_TOKEN__";
+
+pub fn token_file_path(port: u16) -> PathBuf {
+    if let Ok(local) = std::env::var("LOCALAPPDATA")
+        && !local.trim().is_empty()
+    {
+        return PathBuf::from(local).join("sideline").join(format!("session-{port}.token"));
+    }
+    let dir = VisualConfig::default_path()
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    dir.join(format!("session-{port}.token"))
+}
+
+pub fn generate_session_token() -> String {
+    let mut bytes = [0u8; 32];
+    #[cfg(windows)]
+    {
+        use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+        let status = unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+        assert!(status.is_ok(), "OS CSPRNG BCryptGenRandom failed: {status:?}");
+    }
+    #[cfg(not(windows))]
+    {
+        let mut f = std::fs::File::open("/dev/urandom").expect("open /dev/urandom");
+        f.read_exact(&mut bytes).expect("read /dev/urandom");
+    }
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub fn write_session_token(port: u16, token: &str) -> std::io::Result<PathBuf> {
+    let path = token_file_path(port);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)?;
+        f.write_all(token.as_bytes())?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&path, token.as_bytes())?;
+    }
+    Ok(path)
+}
+
+pub fn read_session_token(port: u16) -> Option<String> {
+    std::fs::read_to_string(token_file_path(port))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn remove_session_token(port: u16) {
+    let _ = std::fs::remove_file(token_file_path(port));
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_allowed_host(host: &str, port: u16) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == format!("127.0.0.1:{port}")
+        || h == format!("localhost:{port}")
+        || h == format!("[::1]:{port}")
+}
+
+fn is_allowed_origin(origin: &str, port: u16) -> bool {
+    let o = origin.trim().to_ascii_lowercase();
+    o == format!("http://127.0.0.1:{port}")
+        || o == format!("http://localhost:{port}")
+        || o == format!("http://[::1]:{port}")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_loopback_request(
+    method: &str,
+    path: &str,
+    port: u16,
+    host_hdr: Option<&str>,
+    origin_hdr: Option<&str>,
+    fetch_site_hdr: Option<&str>,
+    token_hdr: Option<&str>,
+    expected_token: &str,
+) -> Result<(), (u16, &'static str)> {
+    if let Some(h) = host_hdr
+        && !is_allowed_host(h, port)
+    {
+        return Err((403, "forbidden host"));
+    }
+    if let Some(o) = origin_hdr
+        && !is_allowed_origin(o, port)
+    {
+        return Err((403, "forbidden origin"));
+    }
+    if let Some(s) = fetch_site_hdr {
+        let low = s.trim().to_ascii_lowercase();
+        if low != "same-origin" && low != "none" {
+            return Err((403, "cross-site request blocked"));
+        }
+    }
+    if method == "OPTIONS" {
+        return Ok(());
+    }
+    if method == "GET" && (path == "/" || path == "/settings") {
+        return Ok(());
+    }
+    let Some(tok) = token_hdr.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err((401, "missing X-Sideline-Token"));
+    };
+    if !ct_eq(tok, expected_token) {
+        return Err((401, "invalid X-Sideline-Token"));
+    }
+    Ok(())
+}
 
 #[derive(Clone)]
 pub struct ServerDeps {
@@ -30,11 +169,25 @@ pub struct ServerDeps {
 pub struct LoopbackClient {
     pub host: String,
     pub port: u16,
+    pub token: Option<String>,
 }
 
 impl LoopbackClient {
     pub fn new(port: u16) -> Self {
-        Self { host: "127.0.0.1".into(), port }
+        Self {
+            host: "127.0.0.1".into(),
+            port,
+            token: read_session_token(port),
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn with_token(port: u16, token: String) -> Self {
+        Self {
+            host: "127.0.0.1".into(),
+            port,
+            token: Some(token),
+        }
     }
 }
 
@@ -44,8 +197,13 @@ impl DaemonTransport for LoopbackClient {
             .map_err(|e| format!("cannot connect to sideline daemon on {}:{} ({e})", self.host, self.port))?;
         let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(4)));
         let payload = body.map(|b| serde_json::to_vec(b).unwrap_or_default()).unwrap_or_default();
+        let token = self.token.clone().or_else(|| read_session_token(self.port));
+        let token_hdr = token
+            .as_deref()
+            .map(|t| format!("X-Sideline-Token: {t}\r\n"))
+            .unwrap_or_default();
         let req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\n{token_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             self.host,
             self.port,
             payload.len()
@@ -82,20 +240,40 @@ impl DaemonTransport for LoopbackClient {
 }
 
 pub fn spawn_http_server(host: &str, port: u16, deps: ServerDeps) -> std::io::Result<std::net::SocketAddr> {
+    let token = generate_session_token();
+    let addr = spawn_http_server_with_token(host, port, deps, token.clone())?;
+    let _ = write_session_token(addr.port(), &token);
+    Ok(addr)
+}
+
+pub(crate) fn spawn_http_server_with_token(
+    host: &str,
+    port: u16,
+    deps: ServerDeps,
+    token: String,
+) -> std::io::Result<std::net::SocketAddr> {
     let listener = TcpListener::bind((host, port))?;
     let addr = listener.local_addr()?;
+    let bound_port = addr.port();
+    let tok = Arc::new(token);
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let d = deps.clone();
+            let t = Arc::clone(&tok);
             std::thread::spawn(move || {
-                let _ = handle_conn(stream, d);
+                let _ = handle_conn(stream, d, bound_port, &t);
             });
         }
     });
     Ok(addr)
 }
 
-fn handle_conn(mut stream: TcpStream, deps: ServerDeps) -> std::io::Result<()> {
+fn handle_conn(
+    mut stream: TcpStream,
+    deps: ServerDeps,
+    bound_port: u16,
+    expected_token: &str,
+) -> std::io::Result<()> {
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut req_line = String::new();
@@ -111,6 +289,10 @@ fn handle_conn(mut stream: TcpStream, deps: ServerDeps) -> std::io::Result<()> {
     let (path, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
 
     let mut content_len: usize = 0;
+    let mut host_hdr: Option<String> = None;
+    let mut origin_hdr: Option<String> = None;
+    let mut fetch_site_hdr: Option<String> = None;
+    let mut token_hdr: Option<String> = None;
     let mut header_line = String::new();
     loop {
         header_line.clear();
@@ -118,10 +300,20 @@ fn handle_conn(mut stream: TcpStream, deps: ServerDeps) -> std::io::Result<()> {
         if n == 0 || header_line == "\r\n" || header_line == "\n" {
             break;
         }
-        if let Some((k, v)) = header_line.split_once(':')
-            && k.eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().unwrap_or(0);
+        if let Some((k, v)) = header_line.split_once(':') {
+            let val = v.trim();
+            if k.eq_ignore_ascii_case("content-length") {
+                content_len = val.parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("host") {
+                host_hdr = Some(val.to_string());
+            } else if k.eq_ignore_ascii_case("origin") {
+                origin_hdr = Some(val.to_string());
+            } else if k.eq_ignore_ascii_case("sec-fetch-site") {
+                fetch_site_hdr = Some(val.to_string());
+            } else if k.eq_ignore_ascii_case("x-sideline-token") {
+                token_hdr = Some(val.to_string());
             }
+        }
     }
 
     let mut body = vec![0u8; content_len.min(1024 * 1024)];
@@ -129,12 +321,27 @@ fn handle_conn(mut stream: TcpStream, deps: ServerDeps) -> std::io::Result<()> {
         reader.read_exact(&mut body)?;
     }
 
+    if let Err((code, msg)) = validate_loopback_request(
+        method,
+        path,
+        bound_port,
+        host_hdr.as_deref(),
+        origin_hdr.as_deref(),
+        fetch_site_hdr.as_deref(),
+        token_hdr.as_deref(),
+        expected_token,
+    ) {
+        let out = serde_json::to_vec(&json!({ "error": msg })).unwrap_or_else(|_| b"{}".to_vec());
+        return write_resp(&mut stream, code, "application/json", &out);
+    }
+
     if method == "OPTIONS" {
         return write_resp(&mut stream, 204, "text/plain", b"");
     }
 
     if method == "GET" && (path == "/" || path == "/settings") {
-        return write_resp(&mut stream, 200, "text/html; charset=utf-8", SETTINGS_HTML.as_bytes());
+        let html = SETTINGS_HTML.replace(TOKEN_PLACEHOLDER, expected_token);
+        return write_resp(&mut stream, 200, "text/html; charset=utf-8", html.as_bytes());
     }
 
     let (status, val) = route_api(method, path, query, &body, &deps);
@@ -152,8 +359,8 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
     let on_shutdown = &deps.on_shutdown;
     match (method, path) {
         ("GET", "/health") => {
-            let st = state.lock().unwrap();
-            let sm = sense.mem.lock().unwrap().metrics();
+            let st = state.lock().unwrap_or_else(|e| e.into_inner());
+            let sm = sense.mem.lock().unwrap_or_else(|e| e.into_inner()).metrics();
             (
                 200,
                 json!({
@@ -172,7 +379,7 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
         ("POST", "/sense/mode") => match serde_json::from_slice::<SenseModeRequest>(body) {
             Ok(req) => {
                 if let Some(ref m) = req.mode {
-                    let mut st = state.lock().unwrap();
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                     st.cfg.sense_mode = m.clone();
                     st.cfg = st.cfg.clone().clamp();
                 }
@@ -250,17 +457,23 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
             (200, sense.latest_frame_json(fresh))
         }
         ("GET", "/windows") => {
-            let self_hwnd = state.lock().unwrap().self_hwnd;
-            (200, json!({ "windows": plat.list_visible_windows(self_hwnd) }))
+            let self_hwnd = state.lock().unwrap_or_else(|e| e.into_inner()).self_hwnd;
+            (
+                200,
+                json!({
+                    "windows": plat.list_visible_windows(self_hwnd),
+                    "inventory": plat.task_window_inventory(self_hwnd),
+                }),
+            )
         }
         ("GET", "/fonts") => (200, json!({ "fonts": plat.list_fonts() })),
         ("GET", "/status") => {
-            let st = state.lock().unwrap();
+            let st = state.lock().unwrap_or_else(|e| e.into_inner());
             (200, json!({ "ok": true, "status": st.status }))
         }
         ("POST", "/status") => match serde_json::from_slice::<StatusRequest>(body) {
             Ok(req) => {
-                let mut st = state.lock().unwrap();
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                 let pill = st.update_status(req);
                 drop(st);
                 on_dirty();
@@ -269,12 +482,12 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
             Err(e) => (400, json!({ "error": format!("invalid json: {e}") })),
         },
         ("GET", "/debug/scene") => {
-            let mut st = state.lock().unwrap();
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             (200, st.debug_scene(plat))
         }
         ("POST", "/annotations") | ("POST", "/point") => match serde_json::from_slice::<PointRequest>(body) {
             Ok(req) => {
-                let mut st = state.lock().unwrap();
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                 match st.upsert(req, plat) {
                     Ok(v) => {
                         drop(st);
@@ -288,7 +501,7 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
         },
         ("POST", "/say") => match serde_json::from_slice::<SayRequest>(body) {
             Ok(req) => {
-                let mut st = state.lock().unwrap();
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                 match st.say(req, plat) {
                     Ok(v) => {
                         drop(st);
@@ -302,7 +515,7 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
         },
         ("POST", "/config") => match serde_json::from_slice::<ConfigPatch>(body) {
             Ok(patch) => {
-                let mut st = state.lock().unwrap();
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                 let before_gen = st.hotkey_gen;
                 let want_hk = patch.quick_ask_hotkey.is_some();
                 match st.update_config(&patch) {
@@ -311,13 +524,13 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
                         on_dirty();
                         if want_hk {
                             for _ in 0..25 {
-                                if state.lock().unwrap().hotkey_gen > before_gen {
+                                if state.lock().unwrap_or_else(|e| e.into_inner()).hotkey_gen > before_gen {
                                     break;
                                 }
                                 std::thread::sleep(std::time::Duration::from_millis(10));
                             }
                         }
-                        let hk_status = state.lock().unwrap().quick_ask_hotkey_status.clone();
+                        let hk_status = state.lock().unwrap_or_else(|e| e.into_inner()).quick_ask_hotkey_status.clone();
                         (200, json!({ "ok": true, "config": cfg, "quick_ask_hotkey_status": hk_status }))
                     }
                     Err(e) => (400, json!({ "error": e })),
@@ -326,7 +539,7 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
             Err(e) => (400, json!({ "error": format!("invalid json: {e}") })),
         },
         ("POST", "/config/reset") => {
-            let mut st = state.lock().unwrap();
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             let before_gen = st.hotkey_gen;
             st.cfg = crate::config::VisualConfig::default();
             st.hotkey_dirty = true;
@@ -335,16 +548,16 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
             drop(st);
             on_dirty();
             for _ in 0..25 {
-                if state.lock().unwrap().hotkey_gen > before_gen {
+                if state.lock().unwrap_or_else(|e| e.into_inner()).hotkey_gen > before_gen {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            let hk_status = state.lock().unwrap().quick_ask_hotkey_status.clone();
+            let hk_status = state.lock().unwrap_or_else(|e| e.into_inner()).quick_ask_hotkey_status.clone();
             (200, json!({ "ok": true, "config": cfg, "quick_ask_hotkey_status": hk_status }))
         }
         ("DELETE", "/annotations") => {
-            let v = state.lock().unwrap().clear();
+            let v = state.lock().unwrap_or_else(|e| e.into_inner()).clear();
             on_dirty();
             (200, v)
         }
@@ -357,7 +570,7 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
                     Err(e) => return (400, json!({ "error": format!("invalid json: {e}") })),
                 }
             };
-            let v = state.lock().unwrap().acknowledge(&req);
+            let v = state.lock().unwrap_or_else(|e| e.into_inner()).acknowledge(&req);
             on_dirty();
             (200, v)
         }
@@ -369,7 +582,7 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
             let id = &path["/annotations/".len()..];
             match serde_json::from_slice::<PatchRequest>(body) {
                 Ok(req) => {
-                    let mut st = state.lock().unwrap();
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                     match st.patch(id, req) {
                         Ok(v) => {
                             drop(st);
@@ -384,13 +597,13 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
         }
         _ if method == "DELETE" && path.starts_with("/annotations/") => {
             let id = &path["/annotations/".len()..];
-            let v = state.lock().unwrap().remove(id);
+            let v = state.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
             on_dirty();
             (200, v)
         }
         _ if method == "DELETE" && path.starts_with("/threads/") => {
             let th = &path["/threads/".len()..];
-            let v = state.lock().unwrap().remove_thread(th);
+            let v = state.lock().unwrap_or_else(|e| e.into_inner()).remove_thread(th);
             on_dirty();
             (200, v)
         }
@@ -403,11 +616,13 @@ fn write_resp(stream: &mut TcpStream, code: u16, content_type: &str, body: &[u8]
         200 => "OK",
         204 => "No Content",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         _ => "Error",
     };
     let head = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes())?;
@@ -415,4 +630,128 @@ fn write_resp(stream: &mut TcpStream, code: u16, content_type: &str, body: &[u8]
         stream.write_all(body)?;
     }
     stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_validator_blocks_cross_origin_dns_rebind_and_missing_token() {
+        let tok = "a1b2c3d4";
+        // Missing token on API -> 401
+        assert_eq!(
+            validate_loopback_request("GET", "/context/frame", 18901, Some("127.0.0.1:18901"), None, None, None, tok),
+            Err((401, "missing X-Sideline-Token"))
+        );
+        // Wrong token -> 401
+        assert_eq!(
+            validate_loopback_request("GET", "/context/frame", 18901, Some("127.0.0.1:18901"), None, None, Some("wrong"), tok),
+            Err((401, "invalid X-Sideline-Token"))
+        );
+        // Foreign Origin -> 403
+        assert_eq!(
+            validate_loopback_request("GET", "/context/frame", 18901, Some("127.0.0.1:18901"), Some("https://evil.example"), None, Some(tok), tok),
+            Err((403, "forbidden origin"))
+        );
+        // Cross-site Sec-Fetch-Site -> 403 (even on /settings!)
+        assert_eq!(
+            validate_loopback_request("GET", "/settings", 18901, Some("127.0.0.1:18901"), None, Some("cross-site"), None, tok),
+            Err((403, "cross-site request blocked"))
+        );
+        // DNS rebinding Host -> 403
+        assert_eq!(
+            validate_loopback_request("GET", "/health", 18901, Some("rebind.attacker.com:18901"), None, None, Some(tok), tok),
+            Err((403, "forbidden host"))
+        );
+        // Direct browser open to /settings (Sec-Fetch-Site: none, no Origin) -> OK
+        assert_eq!(
+            validate_loopback_request("GET", "/settings", 18901, Some("127.0.0.1:18901"), None, Some("none"), None, tok),
+            Ok(())
+        );
+        // Same-origin /settings API call with valid token -> OK
+        assert_eq!(
+            validate_loopback_request("POST", "/ask", 18901, Some("127.0.0.1:18901"), Some("http://127.0.0.1:18901"), Some("same-origin"), Some(tok), tok),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn generate_session_token_is_64_hex_and_unique() {
+        let t1 = generate_session_token();
+        let t2 = generate_session_token();
+        assert_eq!(t1.len(), 64);
+        assert!(t1.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(t1, t2);
+    }
+
+    #[test]
+    fn live_loopback_server_enforces_token_origin_and_drops_wildcard_cors() {
+        use crate::platform::mac::StubPlatform;
+        use crate::sense::memory::SenseMode;
+        let cfg_p = std::env::temp_dir().join(format!("so-http-sec-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&cfg_p);
+        let state = Arc::new(Mutex::new(OverlayState::new(cfg_p)));
+        let plat: Arc<dyn Platform> = Arc::new(StubPlatform);
+        let sense = SenseService::new(SenseMode::OnDemand);
+        let audio = AudioService::new();
+        let on_dirty: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let brain = BrainService::new(
+            Arc::clone(&state),
+            Arc::clone(&plat),
+            Arc::clone(&sense),
+            Arc::clone(&audio),
+            Arc::clone(&on_dirty),
+        );
+        let tok = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567".to_string();
+        let addr = spawn_http_server_with_token(
+            "127.0.0.1",
+            0,
+            ServerDeps {
+                state,
+                plat,
+                sense,
+                audio,
+                brain,
+                on_dirty,
+                on_shutdown: Arc::new(|| {}),
+            },
+            tok.clone(),
+        )
+        .unwrap();
+
+        let send_raw = |raw: &str| -> String {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(raw.as_bytes()).unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+
+        // 1. Unauthenticated /context/frame -> 401 and ZERO Access-Control-Allow-Origin
+        let r1 = send_raw(&format!("GET /context/frame HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", addr.port()));
+        assert!(r1.starts_with("HTTP/1.1 401"), "expected 401, got {r1}");
+        assert!(!r1.to_ascii_lowercase().contains("access-control-allow-origin"));
+
+        // 2. Cross-origin request even with token -> 403
+        let r2 = send_raw(&format!(
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://evil.test\r\nX-Sideline-Token: {tok}\r\nConnection: close\r\n\r\n",
+            addr.port()
+        ));
+        assert!(r2.starts_with("HTTP/1.1 403"), "expected 403, got {r2}");
+
+        // 3. Direct /settings fetch -> 200 with injected token & frame-ancestors 'none'
+        let r3 = send_raw(&format!(
+            "GET /settings HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nSec-Fetch-Site: none\r\nConnection: close\r\n\r\n",
+            addr.port()
+        ));
+        assert!(r3.starts_with("HTTP/1.1 200"), "expected 200, got {}", &r3[..80.min(r3.len())]);
+        assert!(r3.contains(&tok));
+        assert!(r3.contains("X-Frame-Options: DENY"));
+
+        // 4. Authenticated LoopbackClient -> 200 OK
+        let client = LoopbackClient::with_token(addr.port(), tok);
+        let h = client.request("GET", "/health", None).unwrap();
+        assert_eq!(h["status"], "ok");
+    }
 }

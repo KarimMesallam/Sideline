@@ -272,10 +272,15 @@ impl DxgiSensor {
             let mut stex = None;
             unsafe { self.device.CreateTexture2D(&sdesc, None, Some(&mut stex)) }
                 .map_err(|e| format!("CreateTexture2D staging: {e}"))?;
-            self.staging = Some((w, h, stex.unwrap()));
+            let stex = stex.ok_or_else(|| "CreateTexture2D returned null staging texture".to_string())?;
+            self.staging = Some((w, h, stex));
         }
 
-        let staging_tex = &self.staging.as_ref().unwrap().2;
+        let staging_tex = &self
+            .staging
+            .as_ref()
+            .ok_or_else(|| "staging texture unavailable".to_string())?
+            .2;
         unsafe {
             self.context.CopyResource(staging_tex, &tex);
         }
@@ -288,6 +293,12 @@ impl DxgiSensor {
         .map_err(|e| format!("Map staging: {e}"))?;
 
         let pitch = mapped.RowPitch as usize;
+        if mapped.pData.is_null() || pitch < (w as usize).saturating_mul(4) {
+            unsafe {
+                self.context.Unmap(staging_tex, 0);
+            }
+            return Ok(None);
+        }
         let bgra_slice = unsafe {
             std::slice::from_raw_parts(mapped.pData as *const u8, pitch * h as usize)
         };
@@ -418,8 +429,8 @@ fn create_duplication() -> Result<(ID3D11Device, ID3D11DeviceContext, IDXGIOutpu
         )
     }
     .map_err(|e| format!("D3D11CreateDevice: {e}"))?;
-    let device = device.unwrap();
-    let context = context.unwrap();
+    let device = device.ok_or_else(|| "D3D11CreateDevice returned null device".to_string())?;
+    let context = context.ok_or_else(|| "D3D11CreateDevice returned null context".to_string())?;
 
     let factory: IDXGIFactory1 =
         unsafe { CreateDXGIFactory1() }.map_err(|e| format!("CreateDXGIFactory1: {e}"))?;

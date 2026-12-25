@@ -2,13 +2,16 @@
 //! emptiness sampling, and SetWinEventHook live tracking).
 
 use crate::layout::{BusyGrid, Rect};
-use crate::platform::{Platform, VisibleWindow, WindowInfo};
+use crate::platform::{
+    is_task_view_window, resolve_app_identity, Platform, TaskWindow, TaskWindowCandidate,
+    VisibleWindow, WindowAccess, WindowInfo, WindowInventory,
+};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::time::Instant;
-use windows::core::{w, BOOL, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::core::{w, GUID, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, PROPERTYKEY, RECT};
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -22,18 +25,39 @@ use windows::Win32::Graphics::Gdi::{
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     SRCCOPY,
 };
+use windows::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+};
+use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowRect,
-    GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, PostMessageW, EVENT_OBJECT_DESTROY,
-    EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND,
+    EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow,
+    GetLastActivePopup, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
-    EVENT_SYSTEM_MOVESIZESTART, GWL_EXSTYLE, OBJID_WINDOW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    EVENT_SYSTEM_MOVESIZESTART, GA_ROOTOWNER, GWL_EXSTYLE, GW_OWNER, OBJID_WINDOW,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+};
+use windows::core::BOOL;
+
+const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+    pid: 5,
 };
 
 pub const WM_OVERLAY_DIRTY: u32 = 0x0401; // WM_USER + 1
@@ -45,7 +69,7 @@ pub fn enable_dpi_awareness() {
     }
 }
 
-fn is_cloaked(hwnd: HWND) -> bool {
+fn cloaked_flags(hwnd: HWND) -> u32 {
     let mut cloaked: u32 = 0;
     let hr = unsafe {
         DwmGetWindowAttribute(
@@ -55,7 +79,148 @@ fn is_cloaked(hwnd: HWND) -> bool {
             std::mem::size_of::<u32>() as u32,
         )
     };
-    hr.is_ok() && cloaked != 0
+    if hr.is_ok() { cloaked } else { 0 }
+}
+
+fn is_cloaked(hwnd: HWND) -> bool {
+    cloaked_flags(hwnd) != 0
+}
+
+fn window_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+}
+
+fn window_property_aumid(hwnd: HWND) -> Option<String> {
+    let store: IPropertyStore = unsafe { SHGetPropertyStoreForWindow(hwnd) }.ok()?;
+    let pv = unsafe { store.GetValue(&PKEY_APP_USER_MODEL_ID) }.ok()?;
+    let s = pv.to_string();
+    let clean = s.trim();
+    if clean.is_empty() { None } else { Some(clean.to_string()) }
+}
+
+fn unwrap_application_frame_pid(hwnd: HWND, host_pid: u32) -> u32 {
+    struct ChildCtx {
+        host_pid: u32,
+        child_pid: u32,
+    }
+    unsafe extern "system" fn cb(child: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam.0 as *mut ChildCtx) };
+        let mut pid = 0u32;
+        unsafe {
+            let _ = GetWindowThreadProcessId(child, Some(&mut pid));
+        }
+        if pid != 0 && pid != ctx.host_pid {
+            ctx.child_pid = pid;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut ctx = ChildCtx {
+        host_pid,
+        child_pid: 0,
+    };
+    unsafe {
+        let _ = EnumChildWindows(Some(hwnd), Some(cb), LPARAM(&mut ctx as *mut ChildCtx as isize));
+    }
+    if ctx.child_pid != 0 { ctx.child_pid } else { host_pid }
+}
+
+fn token_integrity_rid(proc_handle: HANDLE) -> Option<u32> {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token).is_err() {
+            return None;
+        }
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut needed);
+        let rid = if needed > 0 && needed < 4096 {
+            let mut buf = vec![0u8; needed as usize];
+            if GetTokenInformation(
+                token,
+                TokenIntegrityLevel,
+                Some(buf.as_mut_ptr() as *mut c_void),
+                needed,
+                &mut needed,
+            )
+            .is_ok()
+            {
+                let tml = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+                let sid = tml.Label.Sid;
+                if !sid.is_invalid() {
+                    let count_ptr = GetSidSubAuthorityCount(sid);
+                    if !count_ptr.is_null() && *count_ptr > 0 {
+                        let sub_ptr = GetSidSubAuthority(sid, (*count_ptr - 1) as u32);
+                        if !sub_ptr.is_null() { Some(*sub_ptr) } else { None }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _ = CloseHandle(token);
+        rid
+    }
+}
+
+fn inspect_process_identity(pid: u32, self_rid: u32) -> (Option<String>, Option<String>, WindowAccess) {
+    if pid == 0 {
+        return (None, None, WindowAccess::MetadataRestricted);
+    }
+    unsafe {
+        let Ok(hproc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return (None, None, WindowAccess::ReadOnlyUipiBlocked);
+        };
+
+        let mut aumid_len = 0u32;
+        let _ = GetApplicationUserModelId(hproc, &mut aumid_len, None);
+        let proc_aumid = if aumid_len > 1 && aumid_len <= 512 {
+            let mut buf = vec![0u16; aumid_len as usize];
+            if GetApplicationUserModelId(hproc, &mut aumid_len, Some(PWSTR(buf.as_mut_ptr()))).0 == 0 {
+                let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+                if s.is_empty() { None } else { Some(s) }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut path_buf = [0u16; 512];
+        let mut path_len = path_buf.len() as u32;
+        let exe_path = if QueryFullProcessImageNameW(
+            hproc,
+            PROCESS_NAME_WIN32,
+            PWSTR(path_buf.as_mut_ptr()),
+            &mut path_len,
+        )
+        .is_ok()
+        {
+            Some(String::from_utf16_lossy(&path_buf[..path_len as usize]))
+        } else {
+            None
+        };
+
+        let access = match token_integrity_rid(hproc) {
+            Some(rid) if rid > self_rid => WindowAccess::ReadOnlyUipiBlocked,
+            Some(_) => WindowAccess::Full,
+            None => WindowAccess::MetadataRestricted,
+        };
+        let _ = CloseHandle(hproc);
+        (proc_aumid, exe_path, access)
+    }
 }
 
 fn dwm_rect(hwnd: HWND) -> Option<Rect> {
@@ -339,6 +504,122 @@ impl Platform for WinPlatform {
         ctx.out
     }
 
+    fn task_window_inventory(&self, ignore_hwnd: i64) -> WindowInventory {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let vdm: Option<IVirtualDesktopManager> = unsafe {
+            CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_INPROC_SERVER).ok()
+        };
+        let mut uncertainty = Vec::new();
+        if vdm.is_none() {
+            uncertainty.push(
+                "Virtual desktop manager unavailable; windows on other virtual desktops may be omitted".into(),
+            );
+        }
+        let self_rid = token_integrity_rid(unsafe { GetCurrentProcess() }).unwrap_or(0x2000);
+
+        struct TaskCtx {
+            ignore: i64,
+            self_rid: u32,
+            vdm: Option<IVirtualDesktopManager>,
+            out: Vec<TaskWindow>,
+        }
+
+        unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = unsafe { &mut *(lparam.0 as *mut TaskCtx) };
+            let h = hwnd.0 as isize as i64;
+            if h == ctx.ignore {
+                return BOOL(1);
+            }
+            unsafe {
+                let visible = IsWindowVisible(hwnd).as_bool();
+                if !visible {
+                    return BOOL(1);
+                }
+                let mut tbuf = [0u16; 256];
+                let tlen = GetWindowTextW(hwnd, &mut tbuf);
+                if tlen <= 0 {
+                    return BOOL(1);
+                }
+                let title = String::from_utf16_lossy(&tbuf[..tlen as usize]).trim().to_string();
+                if title.is_empty() {
+                    return BOOL(1);
+                }
+                let class_name = window_class_name(hwnd);
+                let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
+                let has_owner = !owner.0.is_null();
+                let root_owner = GetAncestor(hwnd, GA_ROOTOWNER);
+                let is_root_owner_popup =
+                    !root_owner.0.is_null() && GetLastActivePopup(root_owner) == hwnd;
+                let cflags = cloaked_flags(hwnd);
+                let on_current = ctx
+                    .vdm
+                    .as_ref()
+                    .and_then(|m| m.IsWindowOnCurrentVirtualDesktop(hwnd).ok())
+                    .map(|b| b.as_bool());
+
+                let cand = TaskWindowCandidate {
+                    is_visible: visible,
+                    title: &title,
+                    class_name: &class_name,
+                    ex_style,
+                    has_owner,
+                    is_root_owner_popup,
+                    cloaked_flags: cflags,
+                    on_current_desktop: on_current,
+                };
+                if !is_task_view_window(&cand) {
+                    return BOOL(1);
+                }
+
+                let mut host_pid = 0u32;
+                let _ = GetWindowThreadProcessId(hwnd, Some(&mut host_pid));
+                let target_pid = if class_name == "ApplicationFrameWindow" {
+                    unwrap_application_frame_pid(hwnd, host_pid)
+                } else {
+                    host_pid
+                };
+
+                let win_aumid = window_property_aumid(hwnd);
+                let (proc_aumid, exe_path, access) = inspect_process_identity(target_pid, ctx.self_rid);
+                let (app_id, app_name, exe_name) = resolve_app_identity(
+                    win_aumid.as_deref(),
+                    proc_aumid.as_deref(),
+                    exe_path.as_deref(),
+                );
+                let minimized = IsIconic(hwnd).as_bool();
+                let rect = dwm_rect(hwnd).unwrap_or(Rect::new(0, 0, 0, 0)).to_arr();
+                ctx.out.push(TaskWindow {
+                    hwnd: h,
+                    title,
+                    rect,
+                    pid: target_pid,
+                    app_id,
+                    app_name,
+                    exe_name,
+                    minimized,
+                    on_current_desktop: on_current.unwrap_or(cflags == 0),
+                    cloaked_flags: cflags,
+                    access,
+                });
+            }
+            BOOL(1)
+        }
+
+        let mut ctx = TaskCtx {
+            ignore: ignore_hwnd,
+            self_rid,
+            vdm,
+            out: Vec::new(),
+        };
+        unsafe {
+            let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut TaskCtx as isize));
+        }
+        WindowInventory::from_windows(ctx.out, uncertainty)
+    }
+
     fn foreground_window(&self) -> Option<i64> {
         let h = unsafe { GetForegroundWindow() };
         let v = h.0 as isize as i64;
@@ -348,7 +629,7 @@ impl Platform for WinPlatform {
     fn sample_visual_busy_grid(&self, work_area: Rect) -> Option<BusyGrid> {
         let now = Instant::now();
         {
-            let guard = self.busy_cache.lock().unwrap();
+            let guard = self.busy_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((ts, cached_wa, ref grid)) = *guard
                 && cached_wa == work_area && now.saturating_duration_since(ts).as_millis() < 1500 {
                     return Some(grid.clone());
@@ -449,7 +730,7 @@ impl Platform for WinPlatform {
             ReleaseDC(None, screen_dc);
 
             if let Some(ref g) = grid {
-                *self.busy_cache.lock().unwrap() = Some((now, work_area, g.clone()));
+                *self.busy_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, work_area, g.clone()));
             }
             grid
         }

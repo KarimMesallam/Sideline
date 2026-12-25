@@ -53,12 +53,12 @@ impl SenseService {
     }
 
     pub fn status_json(&self) -> Value {
-        let m: SenseMetrics = self.mem.lock().unwrap().metrics();
+        let m: SenseMetrics = self.mem.lock().unwrap_or_else(|e| e.into_inner()).metrics();
         json!({ "ok": true, "sense": m })
     }
 
     pub fn recent_context_json(&self, max_chars: usize) -> Value {
-        let mem = self.mem.lock().unwrap();
+        let mem = self.mem.lock().unwrap_or_else(|e| e.into_inner());
         let now = now_epoch_ms();
         let timeline = mem.format_timeline_prompt(now, max_chars);
         let latest_id = mem.latest_frame().map(|k| k.frame_id);
@@ -100,7 +100,7 @@ impl SenseService {
                 std::thread::sleep(Duration::from_millis(15));
             }
         }
-        let mem = self.mem.lock().unwrap();
+        let mem = self.mem.lock().unwrap_or_else(|e| e.into_inner());
         match mem.latest_frame() {
             Some(k) => {
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&k.jpeg_bytes);
@@ -121,7 +121,7 @@ impl SenseService {
     }
 
     pub fn set_mode(&self, req: SenseModeRequest) -> Value {
-        let mut mem = self.mem.lock().unwrap();
+        let mut mem = self.mem.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref m) = req.mode {
             mem.mode = SenseMode::from_str_lossy(m);
         }
@@ -132,7 +132,7 @@ impl SenseService {
     }
 
     pub fn wipe(&self, req: SenseWipeRequest) -> Value {
-        let mut mem = self.mem.lock().unwrap();
+        let mut mem = self.mem.lock().unwrap_or_else(|e| e.into_inner());
         let removed = mem.wipe(req.last_seconds, now_epoch_ms());
         json!({ "ok": true, "removed": removed, "sense": mem.metrics() })
     }
@@ -160,7 +160,7 @@ impl SenseService {
 
             while !svc.stop.load(Ordering::Relaxed) {
                 let (mode, paused) = {
-                    let mem = svc.mem.lock().unwrap();
+                    let mem = svc.mem.lock().unwrap_or_else(|e| e.into_inner());
                     (mem.mode, mem.paused)
                 };
                 let forced = svc.capture_now.swap(false, Ordering::Relaxed);
@@ -190,7 +190,7 @@ impl SenseService {
                 }
 
                 let capture_allowed = {
-                    let mut mem = svc.mem.lock().unwrap();
+                    let mut mem = svc.mem.lock().unwrap_or_else(|e| e.into_inner());
                     mem.user_idle_ms = idle_ms;
                     if !fg_title.is_empty() {
                         mem.record_focus(fg_hwnd, &fg_title, now_epoch_ms())
@@ -212,7 +212,7 @@ impl SenseService {
                 if forced || focus_changed || min_interval_ok {
                     match sensor.poll_frame(120, min_dirty, should_ocr, forced) {
                         Ok(Some(frame)) => {
-                            let mut mem = svc.mem.lock().unwrap();
+                            let mut mem = svc.mem.lock().unwrap_or_else(|e| e.into_inner());
                             mem.dirty_events += 1;
                             let title = if fg_title.is_empty() {
                                 "Desktop".to_string()
