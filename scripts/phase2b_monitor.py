@@ -300,7 +300,7 @@ HTML = """<!doctype html>
     <div class="tabs">
       <button id="tab_turns" class="active" onclick="setTab('turns')">Turns &amp; Screenshots</button>
       <button id="tab_events" onclick="setTab('events')">Live Events</button>
-      <button id="tab_screen" onclick="setTab('screen')">RAM Screen Frame</button>
+      <button id="tab_screen" onclick="setTab('screen')">RAM Lookback Gallery</button>
       <button id="tab_8082" onclick="setTab('8082')">:8082 VLM</button>
       <button id="tab_8083" onclick="setTab('8083')">:8083 Grounder</button>
       <button id="tab_tel" onclick="setTab('tel')">Telemetry</button>
@@ -319,11 +319,14 @@ HTML = """<!doctype html>
   <div id="turns_box" class="pane">Loading turn history &amp; screenshots...</div>
   <div id="log_box" class="pane" style="display:none">Connecting to Sideline live stream...</div>
   <div id="screen_box" class="pane" style="display:none">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-      <span style="font-size:12px;color:var(--muted)">Latest Always-On RAM keyframe (zero extra GPU/capture cost)</span>
-      <button onclick="refreshLiveScreen()">Refresh Frame</button>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+      <span id="kf_summary" style="font-size:12px;color:var(--muted)">Loading RAM lookback gallery...</span>
+      <div style="display:flex;gap:6px;align-items:center">
+        <input id="kf_filter" type="search" placeholder="Filter app or OCR..." oninput="renderKeyframes()" style="background:#0d141f;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 8px;font-size:12px;width:180px" />
+        <button onclick="refreshKeyframes()">Refresh Gallery</button>
+      </div>
     </div>
-    <img id="live_ram_img" style="max-width:100%;border-radius:8px;border:1px solid #223247" alt="No RAM frame captured yet" />
+    <div id="kf_grid" class="img-grid"></div>
   </div>
 </div>
 
@@ -340,6 +343,7 @@ let lastSeq = 0;
 let allEvents = [];
 let lastData = null;
 let turnsData = [];
+let keyframesData = [];
 let openTurns = new Set();
 let lastTurnSig = '';
 const $ = id => document.getElementById(id);
@@ -381,11 +385,41 @@ function setTab(t){
   $('screen_box').style.display = t==='screen' ? '' : 'none';
   $('ev_filters').style.display = t==='events' ? 'inline-flex' : 'none';
   if (t==='turns') pollTurns(true);
-  else if (t==='screen') refreshLiveScreen();
+  else if (t==='screen') refreshKeyframes();
   else renderLog(true);
 }
-function refreshLiveScreen(){
-  $('live_ram_img').src = '/api/live_frame.jpg?t=' + Date.now();
+async function refreshKeyframes(){
+  try {
+    const d = await fetch('/api/keyframes?limit=80').then(r=>r.json());
+    keyframesData = d.keyframes || [];
+    const mb = ((d.ram_bytes || 0) / 1048576).toFixed(2);
+    $('kf_summary').textContent = `${d.total || keyframesData.length} lookback keyframes in RAM · ${mb} MB (tap any frame to zoom)`;
+    renderKeyframes();
+  } catch (e) {
+    $('kf_summary').textContent = 'Failed to load RAM keyframes: ' + e;
+  }
+}
+function renderKeyframes(){
+  const grid = $('kf_grid');
+  const q = ($('kf_filter').value || '').trim().toLowerCase();
+  const list = q ? keyframesData.filter(k => (k.app_title||'').toLowerCase().includes(q) || (k.ocr_snippet||'').toLowerCase().includes(q)) : keyframesData;
+  if (!list.length) {
+    grid.innerHTML = '<div style="color:var(--muted);padding:14px">No RAM lookback keyframes yet. Switch tabs/apps with Always-On enabled and tap Refresh Gallery.</div>';
+    return;
+  }
+  grid.innerHTML = list.map(k => {
+    const src = '/api/keyframe_image?id=' + k.frame_id;
+    const kb = Math.round((k.bytes || 0) / 1024);
+    const ago = k.ago_s < 60 ? `${k.ago_s}s ago` : `${Math.floor(k.ago_s/60)}m ${k.ago_s%60}s ago`;
+    const cap = `#${k.frame_id} · ${ago} · ${k.app_title} (${k.width}x${k.height}, ${kb} KB)`;
+    const ocrHtml = k.ocr_snippet ? `<div style="padding:5px 8px;font-size:11px;color:#94a3b8;border-top:1px solid #1a2636;max-height:56px;overflow:hidden">${esc(k.ocr_snippet)}</div>` : '';
+    return `<div class="img-wrap">
+      <div class="img-cap"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:72%" title="${esc(k.app_title)}"><b>#${k.frame_id}</b> ${esc(k.app_title)}</span><span>${esc(ago)} · ${kb} KB</span></div>
+      <div class="img-stage" data-src="${src}" data-cap="${esc(cap)}" onclick="openLightbox(this.dataset.src,this.dataset.cap)">
+        <img src="${src}" loading="lazy" alt="${esc(k.app_title)}" />
+      </div>${ocrHtml}
+    </div>`;
+  }).join('');
 }
 function setFilter(f){
   filter = f;
@@ -725,6 +759,27 @@ def main() -> int:
                 except Exception:
                     pass
                 self._send(404, "application/json", b'{"error":"image not found"}')
+            elif parsed.path == "/api/keyframes":
+                lim_raw = (qs.get("limit") or ["60"])[0]
+                lim = min(max(int(lim_raw), 1), 120) if (lim_raw.isascii() and lim_raw.isdigit()) else 60
+                try:
+                    res = sideline_fetch(18901, f"/debug/keyframes?limit={lim}")
+                    self._send(200, "application/json", json.dumps(res or {"ok": True, "keyframes": []}).encode("utf-8"))
+                except Exception as e:
+                    self._send(200, "application/json", json.dumps({"ok": False, "keyframes": [], "error": str(e)}).encode("utf-8"))
+            elif parsed.path == "/api/keyframe_image":
+                id_raw = (qs.get("id") or ["0"])[0]
+                if not (id_raw.isascii() and id_raw.isdigit()):
+                    self._send(400, "application/json", b'{"error":"invalid id"}')
+                    return
+                try:
+                    res = sideline_fetch_raw(18901, f"/debug/keyframe_image?id={int(id_raw)}")
+                    if res:
+                        self._send(200, res[1], res[0])
+                        return
+                except Exception:
+                    pass
+                self._send(404, "application/json", b'{"error":"keyframe not found"}')
             elif parsed.path == "/api/live_frame.jpg":
                 try:
                     res = sideline_fetch_raw(18901, "/debug/live_frame")

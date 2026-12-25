@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_MAX_RAM_BYTES: usize = 128 * 1024 * 1024;
-pub const DEFAULT_RETENTION_SECS: u64 = 1800; // 30 minutes
+pub const DEFAULT_RETENTION_SECS: u64 = 7200; // 2 hours tiered pyramid (0-5m full, 5-30m thinned, 30-120m 1/app), paused while idle
 pub const DHASH_DEDUPE_MAX_DIST: u32 = 4;
 
 pub const DEFAULT_PRIVACY_PATTERNS: &[&str] = &[
@@ -373,26 +373,89 @@ impl EpisodicMemory {
     }
 
     pub fn evict_if_needed(&mut self, now_ms: u64) {
-        let cutoff = now_ms.saturating_sub(self.retention_ms);
-        while let Some(front) = self.keyframes.front() {
-            if front.ts_ms < cutoff || self.approx_bytes > self.max_ram_bytes {
-                if let Some(k) = self.keyframes.pop_front() {
-                    self.approx_bytes = self
-                        .approx_bytes
-                        .saturating_sub(k.jpeg_bytes.len() + k.app_title.len() + 64);
+        // Idle-aware aging: when the user is away (>= 60s idle), pause time-based eviction so
+        // stepping away for coffee never wipes recent active work out of RAM! Hard RAM ceiling
+        // (`max_ram_bytes`) is ALWAYS enforced regardless of idle state.
+        let idle_paused = self.user_idle_ms >= 60_000;
+        if !idle_paused {
+            let cutoff = now_ms.saturating_sub(self.retention_ms);
+            let tier1_cutoff = now_ms.saturating_sub(5 * 60 * 1000); // 0..5 min: full density
+            let tier2_cutoff = now_ms.saturating_sub(30 * 60 * 1000); // 5..30 min: thinned; 30..120m: 1/app/5m
+
+            // Tiered RAM pyramid thinning on older keyframes (keeps distinct apps & major changes!)
+            if self.keyframes.len() > 24 {
+                let mut kept: VecDeque<Keyframe> = VecDeque::with_capacity(self.keyframes.len());
+                let mut last_kept_by_app: std::collections::HashMap<String, (u64, u64)> =
+                    std::collections::HashMap::new();
+                for kf in self.keyframes.drain(..) {
+                    if kf.ts_ms < cutoff {
+                        continue;
+                    }
+                    let keep = if kf.ts_ms >= tier1_cutoff {
+                        true
+                    } else if kf.ts_ms >= tier2_cutoff {
+                        // 5..30 min: keep if >= 30s since last kept in same app OR major visual jump (dHash >= 10)
+                        match last_kept_by_app.get(&kf.app_title) {
+                            Some(&(prev_ts, prev_hash)) => {
+                                kf.ts_ms.saturating_sub(prev_ts) >= 30_000
+                                    || dhash_distance(prev_hash, kf.dhash) >= 10
+                            }
+                            None => true,
+                        }
+                    } else {
+                        // 30..120 min: keep 1 representative keyframe per app per 5-min window
+                        match last_kept_by_app.get(&kf.app_title) {
+                            Some(&(prev_ts, _)) => kf.ts_ms.saturating_sub(prev_ts) >= 300_000,
+                            None => true,
+                        }
+                    };
+                    if keep {
+                        last_kept_by_app.insert(kf.app_title.clone(), (kf.ts_ms, kf.dhash));
+                        kept.push_back(kf);
+                    }
                 }
-            } else {
-                break;
+                self.keyframes = kept;
+                self.recalc_bytes();
+            }
+
+            while let Some(front) = self.keyframes.front() {
+                if front.ts_ms < cutoff {
+                    if let Some(k) = self.keyframes.pop_front() {
+                        self.approx_bytes = self
+                            .approx_bytes
+                            .saturating_sub(k.jpeg_bytes.len() + k.app_title.len() + 64);
+                    }
+                } else {
+                    break;
+                }
+            }
+            while let Some(front) = self.sessions.front() {
+                if front.end_ts_ms < cutoff {
+                    if let Some(s) = self.sessions.pop_front() {
+                        let s_bytes: usize = 256
+                            + s.app_title.len() * 2
+                            + s.deltas.iter().map(|d| d.summary.len() + 48).sum::<usize>();
+                        self.approx_bytes = self.approx_bytes.saturating_sub(s_bytes);
+                    }
+                } else {
+                    break;
+                }
             }
         }
-        while let Some(front) = self.sessions.front() {
-            if front.end_ts_ms < cutoff || (self.sessions.len() > 1 && self.approx_bytes > self.max_ram_bytes) {
-                if let Some(s) = self.sessions.pop_front() {
-                    let s_bytes: usize = 256
-                        + s.app_title.len() * 2
-                        + s.deltas.iter().map(|d| d.summary.len() + 48).sum::<usize>();
-                    self.approx_bytes = self.approx_bytes.saturating_sub(s_bytes);
-                }
+
+        // Unconditional hard RAM ceiling enforcement
+        while self.approx_bytes > self.max_ram_bytes {
+            if let Some(k) = self.keyframes.pop_front() {
+                self.approx_bytes = self
+                    .approx_bytes
+                    .saturating_sub(k.jpeg_bytes.len() + k.app_title.len() + 64);
+            } else if self.sessions.len() > 1
+                && let Some(s) = self.sessions.pop_front()
+            {
+                let s_bytes: usize = 256
+                    + s.app_title.len() * 2
+                    + s.deltas.iter().map(|d| d.summary.len() + 48).sum::<usize>();
+                self.approx_bytes = self.approx_bytes.saturating_sub(s_bytes);
             } else {
                 break;
             }
@@ -441,6 +504,48 @@ impl EpisodicMemory {
 
     pub fn latest_frame(&self) -> Option<&Keyframe> {
         self.keyframes.back()
+    }
+
+    pub fn keyframe_by_id(&self, frame_id: u64) -> Option<&Keyframe> {
+        self.keyframes.iter().find(|k| k.frame_id == frame_id)
+    }
+
+    pub fn list_keyframes_json(&self, now_ms: u64, limit: usize) -> serde_json::Value {
+        let lim = limit.clamp(1, 120);
+        let items: Vec<serde_json::Value> = self
+            .keyframes
+            .iter()
+            .rev()
+            .take(lim)
+            .map(|kf| {
+                let ago_s = now_ms.saturating_sub(kf.ts_ms) / 1000;
+                let ocr_snip = self
+                    .sessions
+                    .iter()
+                    .rev()
+                    .flat_map(|s| s.deltas.iter().rev())
+                    .find(|d| d.frame_id == Some(kf.frame_id) && d.kind == "ocr")
+                    .map(|d| compact_whitespace(&d.summary, 240));
+                serde_json::json!({
+                    "frame_id": kf.frame_id,
+                    "ts_ms": kf.ts_ms,
+                    "ago_s": ago_s,
+                    "app_title": kf.app_title,
+                    "width": kf.width,
+                    "height": kf.height,
+                    "bytes": kf.jpeg_bytes.len(),
+                    "dhash": format!("{:016x}", kf.dhash),
+                    "ocr_snippet": ocr_snip,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "ok": true,
+            "total": self.keyframes.len(),
+            "ram_bytes": self.approx_bytes,
+            "max_ram_bytes": self.max_ram_bytes,
+            "keyframes": items,
+        })
     }
 
     pub fn metrics(&self) -> SenseMetrics {
@@ -984,5 +1089,41 @@ mod tests {
         mem.record_drm_blackout(4, "Netflix - Chrome", 40_000);
         assert!(mem.drm_blackout);
         assert_eq!(mem.activity, ActivityKind::DrmBlackout);
+    }
+
+    #[test]
+    fn idle_aware_retention_preserves_work_and_tiered_pyramid_thins_old_duplicates() {
+        let mut mem = EpisodicMemory::new(SenseMode::AlwaysOn, DEFAULT_MAX_RAM_BYTES, DEFAULT_RETENTION_SECS);
+        mem.paused = false;
+        // Populate 30 frames from 10..20 minutes ago in Chrome (same app, small dHash changes < 10)
+        let now = 2_000_000u64;
+        for i in 0..30u64 {
+            let ts = now - (15 * 60 * 1000) + i * 5_000;
+            // dHash differs by 5 bits from previous (> 4 so record_frame stores it, < 10 so tier-2 thins it!)
+            let hash = if i % 2 == 0 { 0x0000_0000_0000_0000 } else { 0x0000_0000_0000_001F };
+            mem.record_frame(1, "Chrome - Docs", 960, 540, hash, vec![1u8; 512], 5.0, None, ts, false);
+        }
+        // Plus 1 distinct app frame in the same 5..30 min window
+        mem.record_frame(2, "VS Code", 960, 540, 0xFFFF_FFFF_0000_0000, vec![2u8; 512], 5.0, Some("fn test".into()), now - 10 * 60 * 1000, false);
+
+        // 1. While idle >= 60s, time-based eviction is paused even past retention_ms!
+        mem.user_idle_ms = 120_000;
+        let before_idle = mem.keyframes.len();
+        mem.evict_if_needed(now + 10_000_000);
+        assert_eq!(mem.keyframes.len(), before_idle, "idle user must not lose active RAM keyframes");
+
+        // 2. When active again, tiered pyramid thins redundant 5..30m same-app frames (< 30s apart, dHash < 10)
+        //    while preserving the distinct VS Code frame!
+        mem.user_idle_ms = 0;
+        mem.evict_if_needed(now);
+        assert!(mem.keyframes.len() < before_idle, "tiered pyramid should thin dense 5..30m same-app frames");
+        assert!(mem.keyframes.iter().any(|k| k.app_title == "VS Code"));
+
+        // 3. Keyframe gallery JSON returns valid metadata + OCR snippet
+        let gallery = mem.list_keyframes_json(now, 50);
+        assert_eq!(gallery["ok"], true);
+        let arr = gallery["keyframes"].as_array().unwrap();
+        assert_eq!(arr.len(), mem.keyframes.len());
+        assert!(arr.iter().any(|k| k["app_title"] == "VS Code" && k["ocr_snippet"] == "fn test"));
     }
 }

@@ -384,6 +384,18 @@ fn handle_conn(
         };
     }
 
+    if method == "GET" && path == "/debug/keyframe_image" {
+        let frame_id = query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("id="))
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        return match deps.sense.keyframe_jpeg_bytes(frame_id) {
+            Some(bytes) => write_resp(&mut stream, 200, "image/jpeg", &bytes),
+            None => write_resp(&mut stream, 404, "application/json", br#"{"error":"keyframe not found"}"#),
+        };
+    }
+
     let (status, val) = route_api(method, path, query, &body, &deps);
     let out = serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec());
     write_resp(&mut stream, status, "application/json", &out)
@@ -550,6 +562,14 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(12);
             (200, brain.debug_turns_json(limit))
+        }
+        ("GET", "/debug/keyframes") => {
+            let limit = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("limit="))
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(60);
+            (200, sense.keyframes_list_json(limit))
         }
         ("DELETE", "/debug/events") => (200, brain.clear_debug_events()),
         ("POST", "/ask") => match serde_json::from_slice::<AskRequest>(body) {

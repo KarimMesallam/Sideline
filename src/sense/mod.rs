@@ -169,6 +169,21 @@ impl SenseService {
             .map(|k| k.jpeg_bytes.clone())
     }
 
+    pub fn keyframe_jpeg_bytes(&self, frame_id: u64) -> Option<Vec<u8>> {
+        self.mem
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keyframe_by_id(frame_id)
+            .map(|k| k.jpeg_bytes.clone())
+    }
+
+    pub fn keyframes_list_json(&self, limit: usize) -> Value {
+        self.mem
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .list_keyframes_json(now_epoch_ms(), limit)
+    }
+
     pub fn activity_and_drm(&self) -> (memory::ActivityKind, bool) {
         let mem = self.mem.lock().unwrap_or_else(|e| e.into_inner());
         (mem.activity, mem.drm_blackout)
@@ -297,6 +312,8 @@ impl SenseService {
             let mut last_fg_title = String::new();
             let mut last_dirty_bbox: Option<(i32, i32, i32, i32)> = None;
             let mut repeating_video_ticks: u32 = 0;
+            let mut switch_settle_at: Option<Instant> = None;
+            let mut scroll_settle_at: Option<Instant> = None;
 
             while !svc.stop.load(Ordering::Relaxed) {
                 let (mode, paused) = {
@@ -327,9 +344,21 @@ impl SenseService {
                 if focus_changed {
                     last_fg_hwnd = fg_hwnd;
                     last_fg_title = fg_title.clone();
-                    // Reset video throttle & stale DRM state cleanly on window switch!
+                    // Reset video throttle & stale DRM state cleanly on window switch, and schedule
+                    // a +300ms post-switch settle capture so blank loading flashes are replaced by
+                    // the rendered page!
                     repeating_video_ticks = 0;
                     last_dirty_bbox = None;
+                    switch_settle_at = Some(Instant::now() + Duration::from_millis(300));
+                    scroll_settle_at = None;
+                }
+                let settle_due = switch_settle_at.is_some_and(|t| Instant::now() >= t)
+                    || scroll_settle_at.is_some_and(|t| Instant::now() >= t);
+                if switch_settle_at.is_some_and(|t| Instant::now() >= t) {
+                    switch_settle_at = None;
+                }
+                if scroll_settle_at.is_some_and(|t| Instant::now() >= t) {
+                    scroll_settle_at = None;
                 }
 
                 let capture_allowed = {
@@ -357,15 +386,28 @@ impl SenseService {
                 }
 
                 // Event-driven DXGI wait (sleeps cleanly at 0% GPU/CPU when desktop is static)
-                let min_dirty = if focus_changed { 0.05 } else { 0.45 };
+                // - Post-switch / scroll settle (`settle_due`) captures the crisp settled page + OCR
+                // - VideoPlayback relaxes steady talking-head cadence to 8s (while breaking early on scene cuts)
+                let min_dirty = if focus_changed || settle_due { 0.05 } else { 0.45 };
                 let min_interval_ok = last_capture.elapsed() >= Duration::from_millis(900);
-                let in_video_throttle =
-                    repeating_video_ticks >= 4 && !focus_changed && last_video_kf.elapsed() < Duration::from_secs(5);
-                let should_ocr = forced || (!in_video_throttle && last_ocr.elapsed() >= Duration::from_millis(2400));
+                let in_video_throttle = repeating_video_ticks >= 4
+                    && !focus_changed
+                    && !settle_due
+                    && last_video_kf.elapsed() < Duration::from_secs(8);
+                let should_ocr = forced
+                    || settle_due
+                    || (!in_video_throttle && last_ocr.elapsed() >= Duration::from_millis(2400));
 
-                if forced || focus_changed || min_interval_ok {
+                if forced || focus_changed || settle_due || min_interval_ok {
                     match sensor.poll_frame(120, min_dirty, should_ocr, forced, fg_hwnd, in_video_throttle) {
                         Ok(Some(frame)) => {
+                            // Break video throttle early on major scene/slide cuts (>= 55% dirty after >= 2.5s)
+                            if in_video_throttle
+                                && frame.dirty_area_pct >= 55.0
+                                && last_video_kf.elapsed() >= Duration::from_millis(2500)
+                            {
+                                last_video_kf = Instant::now() - Duration::from_secs(10);
+                            }
                             let same_video_box = match (last_dirty_bbox, frame.dirty_bbox) {
                                 (Some(a), Some(b)) if frame.dirty_bbox_area_px >= 40_000 => {
                                     (a.0 - b.0).abs() <= 80
@@ -393,6 +435,9 @@ impl SenseService {
                                 frame.dirty_bbox_area_px,
                                 repeating_video_ticks,
                             );
+                            if activity == memory::ActivityKind::Scroll {
+                                scroll_settle_at = Some(Instant::now() + Duration::from_millis(350));
+                            }
 
                             let mut mem = svc.mem.lock().unwrap_or_else(|e| e.into_inner());
                             mem.dirty_events += 1;
