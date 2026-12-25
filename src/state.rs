@@ -429,9 +429,9 @@ impl OverlayState {
         if let Some((mw, mh)) =
             plat.measure_text(&self.cfg.font_family, font_size, false, clean, inner_w as f32)
         {
-            // Exact DirectWrite metrics + 12px horizontal headroom (for streaming caret & ClearType
-            // subpixel overhang) -> eliminates unnecessary extra line breaks in bubbles!
-            return ((mw.ceil() as i32 + 12).min(inner_w), mh.ceil() as i32);
+            // Match DirectWrite DrawText wrapping width 1:1 (only +2px subpixel rounding) so
+            // measured line count == rendered line count with zero phantom extra blank lines!
+            return ((mw.ceil() as i32 + 2).min(inner_w), mh.ceil() as i32);
         }
         // Calibrated Unicode-aware fallback (with emergency mid-word break for unbroken tokens).
         let base_char_w = (font_size * 0.50).max(6.0);
@@ -1072,9 +1072,19 @@ impl OverlayState {
                 ann.text.push_str(&chunk);
             }
         if let Some(full) = req.text {
+            // Preserve live reading-speed reveal cursor when SSE appends monotonically!
+            let monotonic_grow = !ann.text.is_empty() && full.starts_with(&ann.text);
             ann.text = full;
-            ann.revealed_base = 0;
-            ann.stream_started_at = now;
+            if monotonic_grow {
+                ann.revealed_base = cur_rev;
+                ann.stream_started_at = now;
+            } else {
+                ann.revealed_base = 0;
+                ann.stream_started_at = now;
+            }
+            if ann.kind == "bubble" {
+                ann.fixed_width = None;
+            }
         }
         if let Some(t) = req.title {
             ann.title = t;
@@ -1082,19 +1092,26 @@ impl OverlayState {
         if let Some(s) = req.style {
             ann.style = s;
         }
+        let cps = ann.stream_cps.unwrap_or(self.cfg.stream_cps);
+        let rem_chars = ann.text.chars().count().saturating_sub(ann.revealed_base);
+        let rem_stream_ms = if cps > 0.0 {
+            ((rem_chars as f32 / cps) * 1000.0) as u64
+        } else {
+            0
+        };
         if let Some(r) = parsed_ret {
             ann.retention = r;
             ann.expires_at = match r {
                 Retention::Timed => {
                     let ms = req.ttl_ms.filter(|&m| m > 0).unwrap_or(DEFAULT_TIMED_TTL_MS);
-                    Some(now + Duration::from_millis(ms))
+                    Some(now + Duration::from_millis(rem_stream_ms + ms))
                 }
                 Retention::UntilNext | Retention::UntilDismissed => None,
             };
         } else if let Some(ms) = req.ttl_ms {
             if ms > 0 {
                 ann.retention = Retention::Timed;
-                ann.expires_at = Some(now + Duration::from_millis(ms));
+                ann.expires_at = Some(now + Duration::from_millis(rem_stream_ms + ms));
             } else {
                 ann.expires_at = None;
                 if ann.retention == Retention::Timed {
