@@ -658,7 +658,7 @@ def main() -> int:
             self.end_headers()
             self.wfile.write(body)
 
-        def _validate_request(self, require_csrf: bool = False) -> bool:
+        def _validate_request(self, require_csrf: bool = False, is_api: bool = False) -> bool:
             host = (self.headers.get("Host") or "").strip().lower()
             host_only = host.split(":", 1)[0] if not host.startswith("[") else host.split("]", 1)[0] + "]"
             allowed_host = (
@@ -668,8 +668,10 @@ def main() -> int:
             if host and not allowed_host:
                 self._send(403, "application/json", b'{"error":"forbidden host"}')
                 return False
+            # Block cross-site API reads and all cross-site POST mutations, while allowing
+            # normal top-level link clicks (`GET /` from Telegram/Desk/browser bookmarks)!
             sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-            if sfs and sfs not in ("same-origin", "none"):
+            if (is_api or require_csrf) and sfs and sfs not in ("same-origin", "none"):
                 self._send(403, "application/json", b'{"error":"cross-site request blocked"}')
                 return False
             if require_csrf:
@@ -680,7 +682,7 @@ def main() -> int:
             return True
 
         def do_POST(self) -> None:
-            if not self._validate_request(require_csrf=True):
+            if not self._validate_request(require_csrf=True, is_api=True):
                 return
             if self.path.startswith("/api/clear"):
                 try:
@@ -692,9 +694,9 @@ def main() -> int:
             self._send(404, "application/json", b'{"error":"not found"}')
 
         def do_GET(self) -> None:
-            if not self._validate_request(require_csrf=False):
-                return
             parsed = urllib.parse.urlsplit(self.path)
+            if not self._validate_request(require_csrf=False, is_api=parsed.path.startswith("/api/")):
+                return
             qs = urllib.parse.parse_qs(parsed.query)
             if parsed.path == "/api/state":
                 after_raw = (qs.get("after") or ["0"])[0]
