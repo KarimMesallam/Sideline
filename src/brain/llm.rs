@@ -225,7 +225,7 @@ where
     // - Pin single KV slot (`id_slot: 0`, `cache_prompt: true`, NEVER `X-Conversation-Id` per #29498)
     // - Strict all-keys-required `json_schema` with first-key `"outcome"` epistemic anchor (bypasses #29006)
     // - `presence_penalty: 0.0` avoids loop/omission drift on Qwen3-VL; `return_progress: true` tracks prefill.
-    if cfg.base_url.contains("127.0.0.1") || cfg.base_url.contains("localhost") {
+    if sideline_policy::classify_endpoint(&cfg.base_url) == sideline_policy::EndpointClass::LocalLoopback {
         body["id_slot"] = json!(0);
         body["cache_prompt"] = json!(true);
         body["return_progress"] = json!(true);

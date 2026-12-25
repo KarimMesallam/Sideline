@@ -329,7 +329,13 @@ impl SenseService {
                     let mut mem = svc.mem.lock().unwrap_or_else(|e| e.into_inner());
                     mem.user_idle_ms = idle_ms;
                     if focus_changed {
-                        mem.drm_blackout = dxgi::window_has_display_affinity(fg_hwnd);
+                        let is_drm = dxgi::window_has_display_affinity(fg_hwnd);
+                        mem.drm_blackout = is_drm;
+                        mem.activity = if is_drm {
+                            memory::ActivityKind::DrmBlackout
+                        } else {
+                            memory::ActivityKind::TabSwitch
+                        };
                     }
                     if !fg_title.is_empty() {
                         mem.record_focus(fg_hwnd, &fg_title, now_epoch_ms())

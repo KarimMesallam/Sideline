@@ -247,24 +247,32 @@ impl TelemetryStore {
     }
 
     /// Strips retained attachment image blobs AND `<sideline_obs_..._user_attachments>` text blocks
-    /// from `debug_turns` when `DELETE /context/attachments` runs (consistent deletion semantics!).
+    /// from `debug_turns` when `DELETE /context/attachments` runs (advances cursor past earlier tags!).
     pub fn strip_attachment_images(&mut self) {
         for t in &mut self.debug_turns {
             t.images.retain(|im| !im.label.starts_with("[Attached image:"));
-            while let Some(start) = t.user_payload.find("<sideline_obs_") {
+            let mut pos = 0usize;
+            while pos < t.user_payload.len() {
+                let Some(rel) = t.user_payload[pos..].find("<sideline_obs_") else {
+                    break;
+                };
+                let start = pos + rel;
                 let tail = &t.user_payload[start..];
-                if let Some(gt) = tail.find('>')
-                    && tail[..gt].ends_with("_user_attachments")
-                {
-                    let tag_name = &tail[1..gt];
+                let Some(gt) = tail.find('>') else {
+                    break;
+                };
+                let tag_name = &tail[1..gt];
+                if tag_name.ends_with("_user_attachments") {
                     let close = format!("</{tag_name}>");
                     if let Some(end_rel) = tail.find(&close) {
+                        let repl = "[attachments deleted]";
                         t.user_payload
-                            .replace_range(start..start + end_rel + close.len(), "[attachments deleted]");
+                            .replace_range(start..start + end_rel + close.len(), repl);
+                        pos = start + repl.len();
                         continue;
                     }
                 }
-                break;
+                pos = start + gt + 1;
             }
         }
     }
@@ -504,7 +512,7 @@ mod tests {
                 outcome: TurnOutcome::Success,
                 error: None,
                 system_prompt: String::new(),
-                user_payload: String::new(),
+                user_payload: "<sideline_obs_abc_screen_timeline>\nfoo\n</sideline_obs_abc_screen_timeline>\n<sideline_obs_abc_user_attachments>\nsecret-att\n</sideline_obs_abc_user_attachments>".into(),
                 raw_llm_output: String::new(),
                 reply_json: json!({}),
                 images: vec![DebugTurnImage {
@@ -519,9 +527,10 @@ mod tests {
         }
         // Hard 8 MB cap evicts oldest turns so <= 2 turns (6 MB) remain!
         assert!(store.debug_turns.len() <= 2);
-        // Deleting attachments strips attachment images cleanly
+        // Deleting attachments strips BOTH attachment images AND user_attachments text even after screen_timeline!
         store.strip_attachment_images();
         assert!(store.debug_turns.iter().all(|t| t.images.is_empty()));
+        assert!(store.debug_turns.iter().all(|t| !t.user_payload.contains("secret-att") && t.user_payload.contains("screen_timeline")));
         // Time-scoped wipe removes recent turn(s)
         let wiped = store.wipe_debug_turns(Some(15), 65_000);
         assert!(wiped >= 1);

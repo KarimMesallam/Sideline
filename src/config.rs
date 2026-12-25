@@ -221,8 +221,8 @@ impl VisualConfig {
             _ => "obsidian".into(),
         };
         self.sense_mode = match self.sense_mode.trim().to_ascii_lowercase().as_str() {
-            "on_demand" | "ondemand" | "off" => "on_demand".into(),
-            _ => "always_on".into(),
+            "always_on" | "alwayson" | "on" => "always_on".into(),
+            _ => "on_demand".into(),
         };
         self.quick_ask_hotkey = match parse_hotkey(&self.quick_ask_hotkey) {
             Ok(p) => p.canonical,

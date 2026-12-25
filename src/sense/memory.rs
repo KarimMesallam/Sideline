@@ -70,8 +70,8 @@ pub enum SenseMode {
 impl SenseMode {
     pub fn from_str_lossy(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "on_demand" | "ondemand" | "off" => Self::OnDemand,
-            _ => Self::AlwaysOn,
+            "always_on" | "alwayson" | "on" => Self::AlwaysOn,
+            _ => Self::OnDemand,
         }
     }
 }
@@ -309,7 +309,8 @@ impl EpisodicMemory {
         ts_ms: u64,
         force: bool,
     ) -> Option<u64> {
-        if !force && (self.paused || self.is_title_private(app_title)) {
+        // NEVER persist frames/OCR for private titles or paused state into EpisodicMemory (even on force!)
+        if self.paused || self.is_title_private(app_title) {
             self.privacy_blocked = self.is_title_private(app_title);
             return None;
         }
@@ -322,7 +323,10 @@ impl EpisodicMemory {
             return None;
         }
 
-        let _ = self.record_focus(hwnd, app_title, ts_ms);
+        let focus_recorded = self.record_focus(hwnd, app_title, ts_ms);
+        if !focus_recorded {
+            return None;
+        }
         let fid = self.next_frame_id;
         self.next_frame_id += 1;
         let sz = jpeg_bytes.len() + app_title.len() + 64;
@@ -755,6 +759,14 @@ mod tests {
         assert!(mem.record_focus(3, "Visual Studio Code - main.rs", 12_000));
         assert!(!mem.privacy_blocked);
         assert_eq!(mem.sessions.len(), 1);
+
+        // Even with force=true, a private window must NEVER persist keyframes or pollute prior session OCR!
+        assert_eq!(
+            mem.record_frame(1, "1Password - Vault", 960, 540, 0xABCD, vec![1u8; 256], 10.0, Some("master password".into()), 13_000, true),
+            None
+        );
+        assert!(mem.keyframes.is_empty());
+        assert!(mem.search_episodes("master password", 14_000, 5).is_empty());
     }
 
     #[test]

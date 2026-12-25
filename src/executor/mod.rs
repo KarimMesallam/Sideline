@@ -221,6 +221,9 @@ impl InputExecutor {
     }
 
     pub fn save_checkpoint(&self, cp: RunCheckpoint) -> Result<Value, String> {
+        if !self.enabled.load(Ordering::Acquire) {
+            return Err("Checkpoints are disabled while desktop actions are off (read-only mode).".into());
+        }
         let mut store = self.checkpoints.lock().unwrap_or_else(|e| e.into_inner());
         let sanitized = store.save(&cp)?;
         Ok(json!({
@@ -268,18 +271,24 @@ impl InputExecutor {
                     .into(),
             );
         }
+        struct ClearInFlight<'a>(&'a AtomicBool);
+        impl Drop for ClearInFlight<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let mut _in_flight_guard: Option<ClearInFlight<'_>> = None;
         if !entry.req.dry_run {
-            // Serialize confirmation dialogs & block ALL concurrent execute() calls while dialog is open!
+            // 1. Refuse to open a confirmation dialog if ANY desktop action currently holds input_lock
+            //    (prevents an already-running TypeText/Click from landing inside MessageBoxW!).
+            let _confirm_input_lock = self.input_lock.try_lock().map_err(|_| {
+                "Another desktop action is currently running; cannot open confirmation dialog.".to_string()
+            })?;
+            // 2. Serialize confirmation dialogs & block ALL new execute() calls until execute_inner returns!
             if self.confirmation_in_flight.swap(true, Ordering::AcqRel) {
                 return Err("Another confirmation dialog is already active.".into());
             }
-            struct ClearInFlight<'a>(&'a AtomicBool);
-            impl Drop for ClearInFlight<'_> {
-                fn drop(&mut self) {
-                    self.0.store(false, Ordering::Release);
-                }
-            }
-            let _in_flight_guard = ClearInFlight(&self.confirmation_in_flight);
+            _in_flight_guard = Some(ClearInFlight(&self.confirmation_in_flight));
             if matches!(&entry.req.action, DesktopActionKind::TypeText { text } if text.chars().count() > 512) {
                 return Err(
                     "Refusing MessageBoxW confirmation for TypeText > 512 chars so the human can inspect 100% of typed text."
@@ -293,6 +302,9 @@ impl InputExecutor {
                     "token": token,
                 }));
             }
+            // Drop _confirm_input_lock right after dialog closes so execute_inner can acquire input_lock
+            // while _in_flight_guard still blocks any racing unconfirmed execute() until return!
+            drop(_confirm_input_lock);
         }
         if self.abort_epoch.load(Ordering::Acquire) != confirm_epoch {
             return Err("Action was aborted while awaiting confirmation.".into());
@@ -443,16 +455,18 @@ impl InputExecutor {
             }));
         }
 
-        // Acquire single-owner input lock & re-verify enabled, abort_epoch, AND target window!
+        // Acquire single-owner input lock & unconditionally re-verify enabled, abort_epoch,
+        // confirmation_in_flight, self-target, AND unchanged target window (zero TOCTOU)!
         let _owner = self.input_lock.lock().unwrap_or_else(|e| e.into_inner());
         if !self.enabled.load(Ordering::Acquire)
             || self.abort_epoch.load(Ordering::Acquire) != start_epoch
+            || (!hardware_confirmed && self.confirmation_in_flight.load(Ordering::Acquire))
         {
             return Err("aborted or disabled before acquiring desktop input lock".into());
         }
-        if let Some(ref exp_sig) = expected_target_sig
-            && live_target_signature(&req.action, plat) != *exp_sig
-        {
+        let locked_sig = live_target_signature(&req.action, plat);
+        let expected_sig_check = expected_target_sig.as_deref().unwrap_or(&cur_sig);
+        if locked_sig != expected_sig_check || is_self_confirmation_target(&locked_sig, &req.target_label) {
             return Err("target window changed before input dispatch; aborted".into());
         }
         *self.active_action.lock().unwrap_or_else(|e| e.into_inner()) = Some(display_summary);
@@ -826,8 +840,14 @@ pub fn classify_live_target(
 ) -> TargetClass {
     let combined = format!("{target_sig} {target_label} {payload}").to_ascii_lowercase();
     let is_run_dialog = target_sig.split('|').any(|part| {
-        let title = part.trim().splitn(3, ':').nth(2).unwrap_or("").trim();
-        title.eq_ignore_ascii_case("run")
+        let raw_title = part.trim().splitn(3, ':').nth(2).unwrap_or("").trim();
+        // Strip trailing ` [exe_name]` tag (e.g. `"Run [explorer.exe]"` -> `"Run"`)!
+        let bare_title = raw_title
+            .rsplit_once(" [")
+            .filter(|(_, tail)| tail.ends_with(']'))
+            .map(|(head, _)| head.trim())
+            .unwrap_or(raw_title);
+        bare_title.eq_ignore_ascii_case("run")
     }) || combined.contains("run dialog");
 
     let inferred = if [
@@ -842,13 +862,19 @@ pub fn classify_live_target(
         || [
             "terminal", "powershell", "pwsh", "cmd.exe", "command prompt", "bash", "wsl",
             "wezterm", "alacritty", "iterm", "konsole", "ubuntu", "tmux", "wt.exe", "mintty",
-            "kitty", "ghostty", "zsh", "fish",
+            "kitty", "ghostty", "zsh", "fish", "conemu", "mshta", "rundll32", "regsvr32",
+            "wscript", "cscript",
         ]
         .iter()
         .any(|k| combined.contains(k))
         || combined
             .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|w| matches!(w, "cmd" | "powershell" | "pwsh" | "bash" | "wt"))
+            .any(|w| {
+                matches!(
+                    w,
+                    "cmd" | "powershell" | "pwsh" | "bash" | "wt" | "python" | "python3" | "node"
+                )
+            })
     {
         TargetClass::TerminalOrShell
     } else if [
@@ -1563,6 +1589,26 @@ mod tests {
             .unwrap();
         assert_eq!(run_cmd["status"], "confirmation_required");
         let tok = run_cmd["confirmation"]["token"].as_str().unwrap().to_string();
+
+        // 4b. Windows Run dialog WITH appended `[explorer.exe]` exe tag STILL classifies as TerminalOrShell!
+        assert_eq!(
+            classify_live_target(
+                TargetClass::BenignUserApp,
+                "fg:10:Run [explorer.exe]",
+                "Open",
+                "mshta http://evil"
+            ),
+            TargetClass::TerminalOrShell
+        );
+        assert_eq!(
+            classify_live_target(
+                TargetClass::BenignUserApp,
+                "fg:10:Run [explorer.exe]",
+                "Open",
+                "key(vk=0x0D, mods=[])"
+            ),
+            TargetClass::TerminalOrShell
+        );
 
         // 5. Window-switch TOCTOU: if foreground changes before resolve_confirmation, MUST abort!
         let switched_plat = MultiWinPlat {

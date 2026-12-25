@@ -731,6 +731,8 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
                     Ok(cfg) => {
                         let excl = cfg.privacy_exclusions.clone();
                         let always_on_ok = cfg.consent.always_on_consented;
+                        let mic_ok = cfg.consent.mic_consented;
+                        let loopback_ok = cfg.consent.loopback_consented;
                         drop(st);
                         sense.set_user_exclusions(&excl);
                         if !always_on_ok {
@@ -739,6 +741,13 @@ fn route_api(method: &str, path: &str, query: &str, body: &[u8], deps: &ServerDe
                                 mem.mode = crate::sense::memory::SenseMode::OnDemand;
                                 mem.paused = true;
                             }
+                        }
+                        if !mic_ok || !loopback_ok {
+                            let _ = audio.apply_config(AudioConfigPatch {
+                                enabled: (!mic_ok).then_some(false),
+                                loopback_enabled: (!loopback_ok).then_some(false),
+                                ..Default::default()
+                            });
                         }
                         on_dirty();
                         if want_hk {

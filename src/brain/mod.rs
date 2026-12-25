@@ -625,8 +625,13 @@ impl BrainService {
             route,
             TemporalRoute::LiveScreen | TemporalRoute::MultiFrameLookback
         );
-        #[cfg_attr(not(windows), allow(unused_mut))]
         let (desktop_activity, mut drm_blackout) = self.sense.activity_and_drm();
+        {
+            let sm = self.sense.mem.lock().unwrap_or_else(|e| e.into_inner());
+            if sm.mode == SenseMode::OnDemand || sm.paused {
+                drm_blackout = false;
+            }
+        }
         #[cfg(windows)]
         if !drm_blackout
             && let Some(fh) = self.plat.foreground_window().filter(|&h| h != 0 && h != self_hwnd)
@@ -994,6 +999,9 @@ impl BrainService {
             &final_payload,
             &llm_images,
             |partial| {
+                if self.wipe_epoch.load(std::sync::atomic::Ordering::Acquire) != start_wipe_epoch {
+                    return;
+                }
                 if ttft_ms.get().is_none() {
                     let first_ms = t_start.elapsed().as_millis() as u64;
                     ttft_ms.set(Some(first_ms));
@@ -1055,6 +1063,9 @@ impl BrainService {
                 }
             },
             |idx, mut ptr| {
+                if self.wipe_epoch.load(std::sync::atomic::Ordering::Acquire) != start_wipe_epoch {
+                    return;
+                }
                 if !allow_live_ptr_stream || idx >= 12 {
                     return;
                 }
@@ -1144,12 +1155,18 @@ impl BrainService {
             }
             Err(primary_err) => {
                 // Phase 4B Step 1: Try automatic loopback-only failover ONLY on connectivity/5xx/timeout
-                // errors (never on 400 invalid request/context overflow!), capped at <= 2 fallbacks.
+                // errors (never on HTTP 4xx client/auth/payload errors!), capped at <= 2 fallbacks.
                 let err_low = primary_err.to_ascii_lowercase();
-                let is_retryable_failover = !err_low.contains("status code 400")
-                    && !err_low.contains("status code 401")
-                    && !err_low.contains("status code 403")
-                    && !err_low.contains("context");
+                let is_retryable_failover = ![
+                    "status code 400",
+                    "status code 401",
+                    "status code 403",
+                    "status code 404",
+                    "status code 413",
+                    "status code 422",
+                ]
+                .iter()
+                .any(|c| err_low.contains(c));
                 let mut failover_res = None;
                 if endpoint_class == EndpointClass::LocalLoopback && is_retryable_failover {
                     let mut tried = 0usize;
@@ -1223,6 +1240,10 @@ impl BrainService {
                     });
                     return Err(primary_err);
                 } else {
+                    // If Panic Pause & Wipe fired while primary/failover was in-flight, abandon silently!
+                    if self.wipe_epoch.load(std::sync::atomic::Ordering::Acquire) != start_wipe_epoch {
+                        return Err("Turn cancelled by Panic Pause & Wipe.".into());
+                    }
                     // Phase 4B Step 2: Offline RAM-Timeline Keyword Search Fallback!
                     // Records outcome=Timeout/Error cleanly in telemetry (never contaminates LLM p50/p95),
                     // while still giving the user useful offline RAM-memory results on screen.

@@ -578,7 +578,7 @@ async function poll(){
     const sn = sl.sense || {};
     $('sl_meta').innerHTML = sl.online
       ? `<b>Sideline :18901</b> <span class="pill ok">ONLINE</span> `
-        + `<span class="pill ${sl.mic_muted?'bad':(sl.mic_active?'ok':'off')}">Mic: ${sl.mic_muted?'MUTED':(sl.voice_state||'idle')}</span> `
+        + `<span class="pill ${sl.mic_muted?'bad':(sl.mic_active?'ok':'off')}">Mic: ${sl.mic_muted?'MUTED':esc(sl.voice_state||'idle')}</span> `
         + `<span class="pill info">Sense: ${esc(sn.mode||'—')} · ${esc(sn.activity||'idle')} · ${sn.keyframes||0} kf (${((sn.ram_bytes||0)/1048576).toFixed(1)}MB)</span> `
         + (sn.drm_blackout ? '<span class="pill bad">DRM</span> ' : '')
         + `<span class="pill ${sl.aec3_active?'ok':'off'}">AEC3</span> `
@@ -605,7 +605,7 @@ async function poll(){
         if (e.seq > lastSeq) {
           allEvents.push(e);
           lastSeq = e.seq;
-          if (e.stage === 'OVERLAY') gotNewOverlayDone = true;
+          if (e.stage === 'OVERLAY' || (e.msg && e.msg.includes('offline RAM fallback'))) gotNewOverlayDone = true;
         }
       }
       if (allEvents.length > 400) allEvents = allEvents.slice(-400);
