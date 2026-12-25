@@ -475,7 +475,7 @@ impl DxgiSensor {
         let (dirty_pct, dirty_bbox_area_px, dirty_bbox) = if metadata_bytes == 0 {
             (100.0, (w as u64).saturating_mul(h as u64), None)
         } else {
-            self.query_dirty_stats(w, h)
+            self.query_dirty_stats(w, h, metadata_bytes)
         };
         if !force && !fg_affinity_protected && dirty_pct < min_dirty_pct {
             return Ok(None);
@@ -652,32 +652,57 @@ impl DxgiSensor {
         }))
     }
 
-    fn query_dirty_stats(&mut self, w: u32, h: u32) -> (f32, u64, Option<DirtyBbox>) {
+    fn query_dirty_stats(
+        &mut self,
+        w: u32,
+        h: u32,
+        metadata_bytes: u32,
+    ) -> (f32, u64, Option<DirtyBbox>) {
+        // IMPORTANT (Win32 DXGI): `GetFrameDirtyRects` returns `E_INVALIDARG` when passed
+        // a NULL buffer pointer! Always size `dirty_buf` from `TotalMetadataBufferSize` up front
+        // and pass a non-null pointer so DXGI fills `req_bytes` reliably.
+        let rect_sz = std::mem::size_of::<RECT>().max(1);
+        let max_rects = ((metadata_bytes as usize).div_ceil(rect_sz)).clamp(1, 4096);
+        if self.dirty_buf.len() < max_rects {
+            self.dirty_buf.resize(max_rects, RECT::default());
+        }
+        let buf_bytes = (self.dirty_buf.len() * rect_sz) as u32;
         let mut req_bytes = 0u32;
-        unsafe {
-            let _ = self
-                .dupl
-                .GetFrameDirtyRects(0, std::ptr::null_mut(), &mut req_bytes);
-        }
-        if req_bytes == 0 {
-            return (0.0, 0, None);
-        }
-        let count = (req_bytes as usize) / std::mem::size_of::<RECT>();
-        self.dirty_buf.resize(count, RECT::default());
-        let ok = unsafe {
+        let res = unsafe {
             self.dupl
-                .GetFrameDirtyRects(req_bytes, self.dirty_buf.as_mut_ptr(), &mut req_bytes)
-                .is_ok()
+                .GetFrameDirtyRects(buf_bytes, self.dirty_buf.as_mut_ptr(), &mut req_bytes)
         };
-        if !ok {
-            return (100.0, (w as u64).saturating_mul(h as u64), None);
+        if let Err(e) = res {
+            if req_bytes > buf_bytes {
+                let needed = ((req_bytes as usize).div_ceil(rect_sz)).min(8192);
+                self.dirty_buf.resize(needed, RECT::default());
+                let retry_bytes = (self.dirty_buf.len() * rect_sz) as u32;
+                if unsafe {
+                    self.dupl
+                        .GetFrameDirtyRects(retry_bytes, self.dirty_buf.as_mut_ptr(), &mut req_bytes)
+                }
+                .is_err()
+                {
+                    return (100.0, (w as u64).saturating_mul(h as u64), None);
+                }
+            } else {
+                let _ = e;
+                return (100.0, (w as u64).saturating_mul(h as u64), None);
+            }
+        }
+        let count = ((req_bytes as usize) / rect_sz).min(self.dirty_buf.len());
+        if count == 0 {
+            // Frame had metadata (e.g. MoveRects from scrolling) without DirtyRects — treat as a
+            // real desktop change rather than dropping the frame!
+            let quarter = ((w as u64).saturating_mul(h as u64)) / 4;
+            return (25.0, quarter, None);
         }
         let mut area = 0u64;
         let mut min_l = i32::MAX;
         let mut min_t = i32::MAX;
         let mut max_r = i32::MIN;
         let mut max_b = i32::MIN;
-        for r in &self.dirty_buf {
+        for r in &self.dirty_buf[..count] {
             let rw = (r.right - r.left).max(0) as u64;
             let rh = (r.bottom - r.top).max(0) as u64;
             if rw > 0 && rh > 0 {

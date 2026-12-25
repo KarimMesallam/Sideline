@@ -218,18 +218,18 @@ where
         "model": cfg.model,
         "messages": messages,
         "max_tokens": cfg.max_tokens.clamp(128, 4096),
-        "temperature": cfg.temperature.clamp(0.0, 1.5),
+        "temperature": cfg.temperature.clamp(0.28, 1.5),
         "stream": true
     });
-    // Local llama.cpp / vLLM servers (R5 Part B hardening):
+    // Local llama.cpp / vLLM servers:
     // - Pin single KV slot (`id_slot: 0`, `cache_prompt: true`, NEVER `X-Conversation-Id` per #29498)
     // - Strict all-keys-required `json_schema` with first-key `"outcome"` epistemic anchor (bypasses #29006)
-    // - `presence_penalty: 0.0` avoids loop/omission drift on Qwen3-VL; `return_progress: true` tracks prefill.
+    // - Moderate `presence_penalty: 0.35` prevents verbatim copy-paste degeneration from prior turns.
     if sideline_policy::classify_endpoint(&cfg.base_url) == sideline_policy::EndpointClass::LocalLoopback {
         body["id_slot"] = json!(0);
         body["cache_prompt"] = json!(true);
         body["return_progress"] = json!(true);
-        body["presence_penalty"] = json!(0.0);
+        body["presence_penalty"] = json!(0.35);
         body["reasoning_effort"] = json!("minimal");
         body["chat_template_kwargs"] = json!({ "enable_thinking": false });
         body["response_format"] = json!({
